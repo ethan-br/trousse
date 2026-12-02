@@ -293,7 +293,35 @@ describe("local HTTP proxy", () => {
       expect((await fetch(`${base}/mcp/demo`)).status).toBe(401);
       expect((await fetch(`${base}/mcp/demo`, { headers: { authorization: "Bearer test-token", origin: "https://example.com" } })).status).toBe(403);
       const response = await fetch(`${base}/mcp/demo`, { headers: { authorization: "Bearer test-token" } }); expect(response.status).toBe(200);
+      const overridden = startHttpProxy({ mcps: { demo: { url: "https://base.example/mcp" } }, resolveMcp: (id, adapterId) => adapterId === "codex" && id === "demo" ? { url: "https://codex.example/mcp" } : undefined, vault: svc, loopbackToken: "test-token", fetcher: async (input) => new Response(String(input)) });
+      try {
+        const baseRoute = await fetch(`http://127.0.0.1:${overridden.port}/mcp/demo`, { headers: { authorization: "Bearer test-token" } });
+        const adapterRoute = await fetch(`http://127.0.0.1:${overridden.port}/mcp/codex/demo`, { headers: { authorization: "Bearer test-token" } });
+        expect(await baseRoute.text()).toBe("https://base.example/mcp");
+        expect(await adapterRoute.text()).toBe("https://codex.example/mcp");
+      } finally { overridden.stop(true); }
     } finally { server.stop(true); }
+  });
+  test("forwards the adapter OAuth token when its resource differs from the base MCP", async () => {
+    const file = path.join(os.tmpdir(), `proxy-adapter-oauth-${crypto.randomUUID()}`);
+    const vault = makeVaultService(file, generateVaultKey());
+    const base = "https://base.example/mcp";
+    const baseResource = "https://base.example/resource";
+    const codex = "https://codex.example/mcp";
+    const codexResource = "https://codex.example/resource";
+    const record = (resource: string, accessToken: string) => ({ accessToken, tokenType: "Bearer", resource, tokenEndpoint: "https://auth.example/token", registrationMode: "manual" as const, updatedAt: new Date().toISOString() });
+    await Effect.runPromise(vault.setOAuthToken("demo", record(baseResource, "base-token")));
+    await Effect.runPromise(vault.setOAuthToken("demo:codex", record(codexResource, "codex-token")));
+    const server = startHttpProxy({
+      mcps: { demo: { url: base, oauth: { mode: "proxy", resource: baseResource } } },
+      resolveMcp: (id, adapterId) => adapterId === "codex" && id === "demo" ? { url: codex, oauth: { mode: "proxy", resource: codexResource } } : undefined,
+      vault, loopbackToken: "local",
+      fetcher: async (_input, init) => new Response(new Headers(init?.headers).get("authorization") ?? "none"),
+    });
+    try {
+      expect(await (await fetch(`http://127.0.0.1:${server.port}/mcp/demo`, { headers: { authorization: "Bearer local" } })).text()).toBe("Bearer base-token");
+      expect(await (await fetch(`http://127.0.0.1:${server.port}/mcp/codex/demo`, { headers: { authorization: "Bearer local" } })).text()).toBe("Bearer codex-token");
+    } finally { server.stop(true); await rm(file, { force: true }); }
   });
   test("injects vault header references and preserves event-stream responses", async () => {
     const file = path.join(os.tmpdir(), `proxy-${crypto.randomUUID()}`); const vault = makeVaultService(file, generateVaultKey()); await Effect.runPromise(vault.setSecret("API_TOKEN", "secret-value"));

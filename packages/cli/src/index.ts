@@ -8,10 +8,10 @@ import cliPackage from "../package.json" with { type: "json" };
 import {
   adoptItems, applyPlan, atomicWriteFile, canonicalJsonString, discoverTargets, exportBundle,
   importBundle, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
-  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, containRoot, withStateLock, type EngineContext,
+  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, ADAPTER_IDS, containRoot, withStateLock, DEFAULT_PROXY_PORT, readProxyEndpoint, type AdapterId, type EngineContext,
 } from "@trousse/core";
 import { TrousseDaemon, createUiHandler, generateServiceManifest, protectWindowsState, recoverPendingUiTransactions, startLocalUiServer } from "@trousse/daemon";
-import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService } from "@trousse/proxy";
+import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService, oauthTokenId } from "@trousse/proxy";
 import { HubDatabase, joinHub, startHubServer, type HubFallbackContext } from "@trousse/sync";
 
 interface Args { readonly command: string; readonly positional: readonly string[]; readonly options: Readonly<Record<string, string | boolean>>; }
@@ -21,8 +21,8 @@ class CliArgumentError extends Error { readonly exitCode = 2; }
 const parseArgs = (argv: readonly string[]): Args => {
   const options: Record<string, string | boolean> = Object.create(null) as Record<string, string | boolean>;
   const positional: string[] = [];
-  const booleanFlags = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run"]);
-  const known = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "store", "config-dir", "state-dir", "machine", "config", "skills", "digest", "port", "host", "db", "passphrase-env", "public-origin", "public-url", "token", "token-env", "label", "hub-url"]);
+  const booleanFlags = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "trousse-managed"]);
+  const known = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "trousse-managed", "store", "config-dir", "state-dir", "machine", "config", "skills", "digest", "port", "host", "db", "passphrase-env", "public-origin", "public-url", "token", "token-env", "label", "hub-url", "adapter"]);
   for (let i = 0; i < argv.length; i += 1) {
     const value = argv[i]!;
     if (value === "-h") { options.help = true; continue; }
@@ -188,8 +188,8 @@ Commands:
   export FILE | import FILE
   ui [--port N] [--host 127.0.0.1] [--open]  Start the local Web UI
   daemon start|stop|status|install|uninstall [--port N]
-  auth MCP                               Authenticate an OAuth MCP
-  exec MCP                               Run a configured stdio MCP
+  auth MCP [--adapter ID]               Authenticate an OAuth MCP
+  exec MCP [--adapter ID]               Run a configured stdio MCP
   vault status|key|set NAME|delete NAME|list
   serve [--port N] [--host H] [--db PATH] [--passphrase-env ENV] [--trust-localhost]
         [--public-origin URL] [--public-url URL] [--trust-proxy]
@@ -241,8 +241,11 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
   if (args.command === "daemon") {
     const action = args.positional[0] ?? "status"; const statePath = path.join(stateDir, "daemon.json");
     if (action === "status" || action === "stop") { try { const state = JSON.parse(await fs.readFile(statePath, "utf8")) as { pid: number; port: number; proxyToken: string; startedAt: string }; let alive = false; try { process.kill(state.pid, 0); alive = true; } catch {} let identity = false; if (alive && typeof state.proxyToken === "string") { const response = await fetch(`http://127.0.0.1:${state.port}/__trousse/identity`, { headers: { authorization: `Bearer ${state.proxyToken}` }, signal: AbortSignal.timeout(1500) }).catch(() => undefined); identity = Boolean(response?.ok && (await response.json().catch(() => ({})) as { pid?: number }).pid === state.pid); } if (action === "stop") { if (identity) process.kill(state.pid, "SIGTERM"); print(args, { stopped: identity }); } else print(args, { running: identity, pid: identity ? state.pid : null, port: identity ? state.port : null, startedAt: identity ? state.startedAt : null, statePath }); } catch { print(args, action === "stop" ? { stopped: false } : { running: false, pid: null, port: null, startedAt: null, statePath }); } return true; }
+    const explicitPort = typeof args.options.port === "string";
+    const daemonPort = explicitPort ? port : (await readProxyEndpoint(stateDir))?.port ?? DEFAULT_PROXY_PORT;
+    const launchArgs = ["daemon", "start", "--store", storeRoot, "--state-dir", stateDir, "--machine", machineId, ...(explicitPort ? ["--port", String(port)] : [])];
     const compiled = (process.argv[1] ?? "").startsWith("/$bunfs/") || !["bun", "bun.exe"].includes(path.basename(process.execPath).toLowerCase());
-    const command = compiled ? [process.execPath, "daemon", "start", "--store", storeRoot, "--state-dir", stateDir, "--machine", machineId, "--port", String(port || 0)] : [process.execPath, process.argv[1] ?? "trousse", "daemon", "start", "--store", storeRoot, "--state-dir", stateDir, "--machine", machineId, "--port", String(port || 0)];
+    const command = compiled ? [process.execPath, ...launchArgs] : [process.execPath, process.argv[1] ?? "trousse", ...launchArgs];
     const manifest = generateServiceManifest({ command });
     if (action === "install") { if (args.options["dry-run"] === true) { print(args, { command, manifest: manifest.contents }); return true; } await fs.mkdir(path.dirname(manifest.path), { recursive: true }); await atomicWriteFile(manifest.path, manifest.contents, 0o600); for (const cmd of manifest.installCommands) await runServiceCommand(cmd); print(args, { installed: manifest.path }); return true; }
     if (action === "uninstall") { for (const cmd of manifest.uninstallCommands) await runServiceCommand(cmd).catch(() => undefined); await fs.rm(manifest.path, { force: true }); print(args, { uninstalled: true }); return true; }
@@ -251,7 +254,8 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     const storedCredentials = await readJsonIfPresent(path.join(stateDir, "hub-credentials.json")) as { hubUrl: string; machineId: string; token: string } | undefined;
     const sync = savedMachine?.sync;
     const credentials = storedCredentials ?? (sync?.mode === "hub" && sync.machineToken ? { hubUrl: sync.hubUrl, machineId, token: sync.machineToken } : undefined);
-    const daemon = new TrousseDaemon({ stateDir, mcps: async () => { const scope = await resolveScope(storeRoot, machineId); return Object.fromEntries(Object.entries(scope.mcps).filter(([, item]) => item.enabled).map(([id, item]) => [id, item.config])); }, vault: vault.api, proxyPort: port || 0, hub: credentials ? { ...credentials, cachePath: storeRoot } : undefined });
+    const loadScope = () => resolveScope(storeRoot, machineId);
+    const daemon = new TrousseDaemon({ stateDir, mcps: async () => { const scope = await loadScope(); return Object.fromEntries(Object.entries(scope.mcps).filter(([, item]) => item.enabled).map(([id, item]) => [id, item.config])); }, resolveMcp: async (id, adapterId) => { const item = (await loadScope()).mcps[id]; if (!item?.enabled) return undefined; if (adapterId && (ADAPTER_IDS as readonly string[]).includes(adapterId)) { const spec = item.specs[adapterId as AdapterId]; if (spec) return spec; } return item.config; }, vault: vault.api, proxyPort: daemonPort, hub: credentials ? { ...credentials, cachePath: storeRoot } : undefined });
     const handle = await daemon.start(); print(args, { running: true, port: handle.port, statePath: handle.statePath }); await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await daemon.stop(); return true;
   }
   if (args.command === "vault") {
@@ -266,8 +270,30 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
   if (args.command === "exec" || args.command === "auth") {
     const id = args.positional[0]; if (!id || !ID_PATTERN.test(id)) throw new CliArgumentError(`${args.command} requires a valid MCP id`);
     const scope = await resolveScope(storeRoot, machineId); const item = scope.mcps[id]; if (!item) throw new Error(`MCP not found: ${id}`);
-    if (args.command === "exec") { const names = item.config.env_refs ?? []; let secrets: Record<string, string> = {}; if (names.length) { const { api } = await vaultAccess(storeRoot, stateDir); secrets = Object.fromEntries(await Promise.all(names.map(async name => [name, await Effect.runPromise(api.getSecret(name)) ?? ""]))); } const code = await execStdioMcp(item.config, { secrets }); if (typeof code === "number") process.exitCode = code; return true; }
-    const { api } = await vaultAccess(storeRoot, stateDir); if (!item.config.url || !item.config.oauth) throw new Error("MCP does not use Trousse-managed OAuth"); const result = await authorizeOAuth(id, item.config.oauth.resource ?? item.config.url, api, { openAuthorizationUrl: browserOpen }); print(args, "status" in result ? result : { connected: true }); return true;
+    const adapterId = typeof args.options.adapter === "string" ? args.options.adapter : undefined;
+    if (adapterId && !(ADAPTER_IDS as readonly string[]).includes(adapterId)) throw new CliArgumentError("--adapter must be a known adapter id");
+    const spec = adapterId ? item.specs[adapterId as AdapterId] ?? item.config : item.config;
+    if (args.command === "exec") {
+      const names = spec.env_refs ?? [];
+      const secrets: Record<string, string> = {};
+      if (names.length) {
+        try {
+          const { api } = await vaultAccess(storeRoot, stateDir);
+          for (const name of names) {
+            const value = await Effect.runPromise(api.getSecret(name));
+            if (value !== undefined) secrets[name] = value;
+          }
+        } catch { /* A missing or locked vault leaves the shell environment as the fallback. */ }
+      }
+      const code = await execStdioMcp(spec, { secrets });
+      if (typeof code === "number") process.exitCode = code;
+      return true;
+    }
+    if (!spec.url || !spec.oauth) throw new Error("MCP does not use Trousse-managed OAuth");
+    const { api } = await vaultAccess(storeRoot, stateDir);
+    const result = await authorizeOAuth(oauthTokenId(id, adapterId, spec, item.config), spec.oauth.resource ?? spec.url, api, { openAuthorizationUrl: browserOpen });
+    print(args, "status" in result ? result : { connected: true });
+    return true;
   }
   if (args.command === "join") {
     const hubUrl = args.positional[0]; let inviteToken = "";
@@ -393,8 +419,8 @@ try {
     export: ["store", "include-machines", "json", "help"], import: ["store", "overwrite", "json", "help"],
     ui: ["store", "state-dir", "machine", "port", "host", "open", "json", "help"],
     daemon: ["store", "state-dir", "machine", "port", "dry-run", "json", "help"],
-    auth: ["store", "state-dir", "machine", "config-dir", "json", "help"],
-    exec: ["store", "state-dir", "machine", "config-dir", "json", "help"],
+    auth: ["store", "state-dir", "machine", "config-dir", "adapter", "json", "help"],
+    exec: ["store", "state-dir", "machine", "config-dir", "adapter", "trousse-managed", "json", "help"],
     vault: ["store", "state-dir", "config-dir", "json", "help"],
     serve: ["store", "state-dir", "machine", "port", "host", "db", "passphrase-env", "trust-localhost", "public-origin", "public-url", "trust-proxy", "json", "help"],
     join: ["store", "state-dir", "machine", "token-env", "token-stdin", "allow-insecure-remote", "label", "json", "help"],

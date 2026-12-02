@@ -58,6 +58,31 @@ test("init preflights all directory destinations before creating shared skills",
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });
 
+test("daemon install defaults to the persisted proxy port or 3142", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-daemon-port-"));
+  try {
+    const store = path.join(directory, "store");
+    const state = path.join(directory, "state");
+    const fresh = await runCli(["--store", store, "--state-dir", state, "--json", "daemon", "install", "--dry-run"]);
+    expect(fresh.code).toBe(0);
+    const freshCommand = (JSON.parse(fresh.stdout) as { command: string[] }).command;
+    expect(freshCommand.includes("--port")).toBe(false);
+    await fs.mkdir(state, { recursive: true });
+    await fs.writeFile(path.join(state, "proxy.json"), `${JSON.stringify({ port: 32111, proxyToken: "persisted-token-value" })}\n`);
+    const persisted = await runCli(["--store", store, "--state-dir", state, "--json", "daemon", "install", "--dry-run"]);
+    const persistedCommand = (JSON.parse(persisted.stdout) as { command: string[] }).command;
+    expect(persistedCommand.includes("--port")).toBe(false);
+    const explicit = await runCli(["--store", store, "--state-dir", state, "--port", "4050", "--json", "daemon", "install", "--dry-run"]);
+    const explicitCommand = (JSON.parse(explicit.stdout) as { command: string[] }).command;
+    expect(explicitCommand[explicitCommand.indexOf("--port") + 1]).toBe("4050");
+    const ephemeral = await runCli(["--store", store, "--state-dir", state, "--port", "0", "--json", "daemon", "install", "--dry-run"]);
+    const ephemeralCommand = (JSON.parse(ephemeral.stdout) as { command: string[] }).command;
+    expect(ephemeralCommand[ephemeralCommand.indexOf("--port") + 1]).toBe("0");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("CLI rejects invalid arguments and formats inline JSON errors", async () => {
   const unknown = await runCli(["--unknown", "init"]);
   expect(unknown.code).toBe(2);
@@ -374,6 +399,33 @@ test("CLI init succeeds under a symlinked parent directory while rejecting inter
     await fs.symlink(realParent, path.join(badStore, "shared", "skills"));
     const rejected = await runCli(["--store", badStore, "--state-dir", path.join(aliasParent, "bad-state"), "--config-dir", aliasParent, "--json", "init"]);
     expect(rejected.code).not.toBe(0);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("exec uses the shell environment when the vault is missing or has no matching secret", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-exec-env-"));
+  const cli = path.resolve("packages/cli/src/index.ts");
+  const run = async (args: readonly string[], env: NodeJS.ProcessEnv, input?: string) => {
+    const child = Bun.spawn([process.execPath, cli, ...args], { stdout: "pipe", stderr: "pipe", stdin: input === undefined ? "ignore" : new Blob([input]), env: { ...process.env, ...env } });
+    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    return { code, stdout, stderr };
+  };
+  try {
+    const store = path.join(directory, "store");
+    const state = path.join(directory, "state");
+    expect((await run(["--store", store, "--state-dir", state, "init"], {})).code).toBe(0);
+    await fs.writeFile(path.join(store, "shared", "config.json"), JSON.stringify({ mcps: { demo: { command: process.execPath, args: ["-e", "process.stdout.write(process.env.MCP_SECRET ?? 'missing')"], env_refs: ["MCP_SECRET"] } } }));
+    const missingVault = await run(["--store", store, "--state-dir", state, "exec", "demo"], { MCP_SECRET: "from-env" });
+    expect(missingVault.code, missingVault.stderr).toBe(0);
+    expect(missingVault.stdout).toContain("from-env");
+    const seeded = await run(["--store", store, "--state-dir", state, "vault", "set", "OTHER"], {}, "other-value");
+    expect(seeded.code, seeded.stderr).toBe(0);
+    const missingKey = await run(["--store", store, "--state-dir", state, "exec", "demo"], { MCP_SECRET: "from-env-again" });
+    expect(missingKey.code, missingKey.stderr).toBe(0);
+    expect(missingKey.stdout).toContain("from-env-again");
+    expect(missingKey.stdout).not.toContain("missing");
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }

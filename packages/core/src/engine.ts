@@ -6,12 +6,14 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { ConflictError, LockError, StorageError, SyncConflictError, ValidationError } from "./errors";
 import { resolveScope } from "./resolver";
-import { ADAPTER_REGISTRY, detectShadowMcps, isCursorAgentCli, type AdapterTarget } from "./adapters";
+import { ADAPTER_REGISTRY, detectShadowMcps, isCursorAgentCli, type AdapterTarget, type HarnessAdapter } from "./adapters";
+import { DAEMON_ENDPOINT_MISMATCH, DAEMON_PROXY_WARNING, isTrousseManagedNative, shouldProxyMcp, unmanagedEnvRefs, wiredMcpConfig } from "./mcp-wire";
+import { ensureProxyEndpoint, localDaemonStatus, readProxyEndpoint, type ProxyEndpoint } from "./proxy-state";
 import {
   decodeBackupJournal, decodeOwnershipState, type OwnershipState,
   type OwnershipEntry, type AdapterId,
 } from "./schema";
-import { decodeMachineLocalConfig, decodeScopeManifest, ID_PATTERN, type ScopeManifest, type SkillConfig } from "./schema";
+import { decodeMachineLocalConfig, decodeScopeManifest, ID_PATTERN, type McpConfig, type ScopeManifest, type SkillConfig } from "./schema";
 import {
   atomicWriteFile, canonicalJsonString, canonicalizePath, containRoot, detectSyncConflicts, isPortableRelativePath, restoreSnapshot,
   sha256Hex, snapshotPath, type PathSnapshot,
@@ -24,6 +26,8 @@ export interface EngineContext {
   readonly targets?: readonly AdapterTarget[];
   readonly machineConfigPath?: string;
   readonly backupRetention?: number;
+  /** Command written for vault-backed stdio MCPs. Defaults to `trousse` on PATH. */
+  readonly trousseExecutable?: string;
 }
 
 export interface PlanAction {
@@ -43,14 +47,18 @@ export interface PlanResult {
   readonly warnings: readonly string[];
   readonly planDigest: string;
   readonly preimageDigests: Readonly<Record<string, string | null>>;
-  readonly plannedOutputs?: {
-    readonly config: ReadonlyMap<string, string>;
-    readonly skills: ReadonlyMap<string, PathSnapshot | null>;
-  };
-  readonly plannedPreimages?: ReadonlyMap<string, PathSnapshot | null>;
-  readonly plannedOwnership?: readonly OwnershipEntry[];
-  readonly plannedTargets?: readonly AdapterTarget[];
 }
+
+interface PlanInternals {
+  readonly config: ReadonlyMap<string, string>;
+  readonly skills: ReadonlyMap<string, PathSnapshot | null>;
+  readonly preimages: ReadonlyMap<string, PathSnapshot | null>;
+  readonly ownership: readonly OwnershipEntry[];
+  readonly targets: readonly AdapterTarget[];
+}
+
+/** Rendered configs stay off the public plan object so a proxy token cannot leak through enumeration. */
+const planInternals = new WeakMap<PlanResult, PlanInternals>();
 
 interface JournalV1 {
   readonly version: 1;
@@ -200,6 +208,15 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
   const adapterByConfigInode = new Map<string, AdapterId>();
   const desiredTrees = new Map<string, PathSnapshot | null>();
   const sourceTrees = new Map<string, PathSnapshot | null>();
+  // Created only when a remote MCP needs the proxy. Reusing the file keeps the
+  // plan digest identical when apply replans under the same state lock.
+  let proxyEndpoint: ProxyEndpoint | undefined;
+  const loadProxyEndpoint = async (): Promise<ProxyEndpoint> => {
+    proxyEndpoint ??= await ensureProxyEndpoint(ctx.stateDir);
+    return proxyEndpoint;
+  };
+  const encodeDesired = async (adapter: HarnessAdapter, id: string, spec: McpConfig): Promise<Readonly<Record<string, unknown>>> =>
+    adapter.encodeMcp(id, await wiredMcpConfig(id, spec, adapter, ctx, loadProxyEndpoint));
 
   for (const target of targets) {
     const adapter = target.adapter ? ADAPTER_REGISTRY[target.adapter] : ADAPTER_REGISTRY[target.id as AdapterId];
@@ -264,7 +281,8 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
     for (const [id, mcp] of Object.entries(scope.mcps)) {
       const config = mcp.specs[adapter.id];
       if (!config) continue;
-      const nativeConfig = adapter.encodeMcp(id, config);
+      const proxied = shouldProxyMcp(config, adapter);
+      const nativeConfig = await encodeDesired(adapter, id, config);
       const current = nativeEntries.get(id);
       let owned: OwnershipEntry | undefined;
       for (const entry of ownership.entries) {
@@ -283,8 +301,10 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
         changedFields: current ? Object.keys(nativeConfig).filter((field) => JSON.stringify(current.value[field]) !== JSON.stringify(nativeConfig[field])) : Object.keys(nativeConfig),
         beforeHash: textHash(before), afterHash: textHash(after) });
       const nativeOAuth = config.auth === "oauth" || config.oauth?.mode === "native";
-      if (nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) warnings.push(`${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.`);
-      if (!adapter.capabilities.supportsEnvInterpolation && (config.env_refs?.length || config.header_refs || Object.values(config.env ?? {}).some((value) => /\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(value)))) warnings.push(`${adapter.displayName} does not interpolate environment variables for ${id}; use proxy-managed auth or literal values.`);
+      if (!proxied && nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) warnings.push(`${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.`);
+      const literalInterpolation = Object.values(config.env ?? {}).some((value) => /\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(value));
+      const unhandledRefs = unmanagedEnvRefs(config, adapter).length > 0 || (!proxied && Boolean(config.header_refs && Object.keys(config.header_refs).length > 0));
+      if (!adapter.capabilities.supportsEnvInterpolation && (unhandledRefs || literalInterpolation)) warnings.push(`${adapter.displayName} does not interpolate environment variables for ${id}; use proxy-managed auth or literal values.`);
     }
     for (const warning of adapter.doctorWarnings?.(target, native.readEntries()) ?? []) warnings.push(warning);
   }
@@ -335,8 +355,9 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
     if (!doc) continue;
     const targetActions = actions.filter((action) => action.targetId === target.id && action.kind === "mcp" && action.action !== "unchanged");
     for (const action of targetActions) {
-      const spec = scope.mcps[action.id]?.specs[(target.adapter ?? target.id) as AdapterId];
-      if (spec) doc.setEntry(action.id, ADAPTER_REGISTRY[(target.adapter ?? target.id) as AdapterId].encodeMcp(action.id, spec));
+      const adapter = ADAPTER_REGISTRY[(target.adapter ?? target.id) as AdapterId];
+      const spec = adapter ? scope.mcps[action.id]?.specs[adapter.id] : undefined;
+      if (spec && adapter) doc.setEntry(action.id, await encodeDesired(adapter, action.id, spec));
       else doc.removeEntry(action.id);
     }
     if (targetActions.length) config.set(await canonicalizePath(target.config), doc.render());
@@ -374,10 +395,7 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
   };
   const digestData = { ...data, desiredDigests };
   const result: PlanResult = { ...data, planDigest: sha256Hex(canonicalJsonString(digestData)) };
-  Object.defineProperty(result, "plannedOutputs", { value: { config, skills }, enumerable: false });
-  Object.defineProperty(result, "plannedPreimages", { value: snapshots, enumerable: false });
-  Object.defineProperty(result, "plannedOwnership", { value: desiredOwnership, enumerable: false });
-  Object.defineProperty(result, "plannedTargets", { value: targets, enumerable: false });
+  planInternals.set(result, { config, skills, preimages: snapshots, ownership: desiredOwnership, targets });
   return result;
 };
 
@@ -456,17 +474,19 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
   withStateLock(ctx.stateDir, async () => {
     await assertNoInterruptedJournals(ctx);
     const plan = await planMachineUnlocked(ctx);
+    const internal = planInternals.get(plan);
+    if (!internal) throw new ValidationError({ message: "plan is missing internal outputs" });
     if (options.expectedPlanDigest && options.expectedPlanDigest !== plan.planDigest) throw new ConflictError({ message: "plan changed since confirmation", conflicts: ["plan digest mismatch"] });
     if (plan.conflicts.length > 0 && !options.force) throw new ConflictError({ message: "plan has conflicts; pass force to apply explicitly", conflicts: plan.conflicts });
     const appId = `${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14)}-${randomUUID().slice(0, 8)}`;
     const guard = await containRoot(ctx.stateDir);
     const backupDir = path.join(guard.root, "backups", appId);
-    const targets = plan.plannedTargets ?? [];
-    const configOutputs = plan.plannedOutputs?.config ?? new Map<string, string>();
-    const skillOutputs = plan.plannedOutputs?.skills ?? new Map<string, PathSnapshot | null>();
+    const targets = internal.targets;
+    const configOutputs = internal.config;
+    const skillOutputs = internal.skills;
     const machinePath = ctx.machineConfigPath ?? path.join(ctx.stateDir, "machine.json");
     const ownershipPath = path.join(ctx.stateDir, "ownership.json");
-    const desiredOwnership = plan.plannedOwnership ?? [];
+    const desiredOwnership = internal.ownership;
     const nextOwnership = canonicalJsonString({ version: 1, entries: desiredOwnership });
     const outputs = new Map(configOutputs);
     outputs.set(ownershipPath, nextOwnership);
@@ -488,7 +508,7 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
     for (const [targetPath, next] of outputs) {
       if (targetPath !== ownershipPath) await (await containRoot(path.dirname(targetPath))).assertContained(targetPath);
       else await guard.assertContained(targetPath);
-      const before = plan.plannedPreimages?.get(targetPath) ?? null;
+      const before = internal.preimages.get(targetPath) ?? null;
       const backupPath = path.join(backupDir, `${index++}.json`);
       await writeJson(backupPath, before);
       changes.push({ path: targetPath, backupPath, before, after: fileSnapshot(next), afterHash: sha256Hex(next) });
@@ -497,7 +517,7 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
       const targetRoot = canonicalSkillRoots.find((row) => targetPath.startsWith(`${row.canonical}${path.sep}`))?.canonical;
       if (!targetRoot) throw new ValidationError({ message: `skill destination is not under a configured target: ${targetPath}` });
       await (await containRoot(targetRoot)).assertContained(targetPath);
-      const before = plan.plannedPreimages?.get(targetPath) ?? null;
+      const before = internal.preimages.get(targetPath) ?? null;
       const backupPath = path.join(backupDir, `${index++}.json`);
       await writeJson(backupPath, before);
       changes.push({ path: targetPath, backupPath, before, after: next, afterHash: snapshotDigest(next) });
@@ -514,11 +534,11 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
     await writeJson(jPath, journal);
     if (snapshotDigest(await snapshotPath(machinePath)) !== plan.preimageDigests[machinePath]) throw new ConflictError({ message: `machine config changed before replacement: ${machinePath}`, conflicts: [machinePath] });
     for (const [targetPath, next] of outputs) {
-      if (snapshotDigest(await snapshotPath(targetPath)) !== snapshotDigest(plan.plannedPreimages?.get(targetPath) ?? null)) throw new ConflictError({ message: `destination changed before replacement: ${targetPath}`, conflicts: [targetPath] });
+      if (snapshotDigest(await snapshotPath(targetPath)) !== snapshotDigest(internal.preimages.get(targetPath) ?? null)) throw new ConflictError({ message: `destination changed before replacement: ${targetPath}`, conflicts: [targetPath] });
       await atomicWriteFile(targetPath, next, 0o600);
     }
     for (const [targetPath, next] of skillOutputs) {
-      if (snapshotDigest(await snapshotPath(targetPath)) !== snapshotDigest(plan.plannedPreimages?.get(targetPath) ?? null)) throw new ConflictError({ message: `destination changed before replacement: ${targetPath}`, conflicts: [targetPath] });
+      if (snapshotDigest(await snapshotPath(targetPath)) !== snapshotDigest(internal.preimages.get(targetPath) ?? null)) throw new ConflictError({ message: `destination changed before replacement: ${targetPath}`, conflicts: [targetPath] });
       await restoreSnapshot(targetPath, next);
     }
     await writeJson(jPath, { ...journal, status: "applied" });
@@ -746,6 +766,7 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
     for (const entry of doc.readEntries()) {
       if (wanted && !wanted.has(entry.id)) continue;
       if (!ID_PATTERN.test(entry.id)) { skipped.push(`${target.id}/${entry.id}: invalid id`); continue; }
+      if (isTrousseManagedNative(entry.value, ctx.trousseExecutable)) { skipped.push(`${target.id}/${entry.id}: already managed by Trousse proxy/exec`); continue; }
       const config = adapter.decodeMcp(entry.id, entry.value);
       if (config === null) { skipped.push(`${target.id}/${entry.id}: unsupported native shape`); continue; }
       manifest = targetManifests.get(layer) ?? manifest;
@@ -1011,6 +1032,7 @@ export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {})
   for (const file of await detectSyncConflicts(ctx.storeRoot)) findings.push({ level: "error", message: `sync conflict file: ${file}` });
   const targets = await defaultTargets(ctx);
   const scope = await resolveScope(ctx.storeRoot, ctx.machineId);
+  let proxiedMcp = false;
   for (const target of targets) {
     try {
       await fs.access(path.dirname(target.config));
@@ -1044,15 +1066,24 @@ export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {})
       }
     } catch (error) { findings.push({ level: "error", message: `cannot read target config for ${target.id}: ${error instanceof Error ? error.message : String(error)}` }); }
     for (const [id, item] of Object.entries(scope.mcps)) {
-      if (!item.enabled || (item.config.targets && !item.config.targets.includes(adapter.id))) continue;
-      const config = item.config;
+      const config = item.specs[adapter.id];
+      if (!item.enabled || !config) continue;
+      const proxied = shouldProxyMcp(config, adapter);
+      if (proxied) proxiedMcp = true;
       const nativeOAuth = config.auth === "oauth" || config.oauth?.mode === "native";
-      if (nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) findings.push({ level: "warning", message: `${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.` });
-      if (nativeOAuth && adapter.capabilities.loginCommandHint) findings.push({ level: "warning", message: `After applying ${id}, run ${adapter.capabilities.loginCommandHint}.` });
-      if (config.oauth?.mode === "proxy") continue;
-      const refs = [...(config.env_refs ?? []), ...Object.values(config.header_refs ?? {}), ...(config.bearer_env ? [config.bearer_env] : []), ...(config.oauth?.client_secret_env ? [config.oauth.client_secret_env] : [])];
-      for (const ref of refs) if (process.env[ref] === undefined) findings.push({ level: "warning", message: `environment reference ${ref} is missing for ${adapter.displayName}/${id}` });
+      if (!proxied && nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) findings.push({ level: "warning", message: `${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.` });
+      if (!proxied && nativeOAuth && adapter.capabilities.loginCommandHint) findings.push({ level: "warning", message: `After applying ${id}, run ${adapter.capabilities.loginCommandHint}.` });
+      for (const ref of unmanagedEnvRefs(config, adapter)) if (process.env[ref] === undefined) findings.push({ level: "warning", message: `environment reference ${ref} is missing for ${adapter.displayName}/${id}` });
     }
+  }
+  if (proxiedMcp) {
+    let endpoint: ProxyEndpoint | undefined;
+    let endpointInvalid = false;
+    try { endpoint = await readProxyEndpoint(ctx.stateDir); }
+    catch { endpointInvalid = true; findings.push({ level: "warning", message: "stateDir/proxy.json is unreadable or invalid. Repair it before using proxied MCPs." }); }
+    const daemon = await localDaemonStatus(ctx.stateDir);
+    if (!daemon.running) findings.push({ level: "warning", message: DAEMON_PROXY_WARNING });
+    else if (!endpointInvalid && endpoint && daemon.port !== undefined && daemon.proxyToken !== undefined && (daemon.port !== endpoint.port || daemon.proxyToken !== endpoint.proxyToken)) findings.push({ level: "warning", message: DAEMON_ENDPOINT_MISMATCH });
   }
   for (const shadow of await detectShadowMcps(targets)) findings.push({ level: "warning", message: `${shadow.reason}: ${shadow.targetId}/${shadow.mcpId}` });
   return { ok: findings.every((item) => item.level !== "error"), findings };
