@@ -170,5 +170,39 @@ describe("portable bundles and Fleet migration", () => {
       await expect(importFromFleet(fleet, target, { machineId: "m1" })).rejects.toThrow("SKILL.md");
       await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
     });
+    // 7. Public custom copy targeting a nested path inside a private skill tree cannot overwrite private files.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const privateDir = path.join(dir, "private");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({ skills: { demo: {}, nested: { path: "skills/demo/nested" } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "skills", "demo", "nested", "SKILL.md"), "---\nname: nested\ndescription: PublicNested\n---\n");
+      await writeTextFile(path.join(privateDir, "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(privateDir, "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: PrivateRoot\n---\n");
+      await writeTextFile(path.join(privateDir, "skills", "demo", "nested", "SKILL.md"), "---\nname: nested\ndescription: PrivateNested\n---\n");
+      await importFromFleet(fleet, target, { machineId: "m1", privateDir });
+      expect(await fs.readFile(path.join(target, "machines", "m1", "skills", "demo", "nested", "SKILL.md"), "utf8")).toContain("PrivateNested");
+    });
+    // 8. Existing symlink at implicit machine skill path or directory named SKILL.md fails preflight before writing manifests.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const targetDirSkill = path.join(dir, "trousse-dir-skill");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { demo: {} } }));
+      await writeTextFile(path.join(fleet, "shared", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: Shared\n---\n");
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({}));
+      await fs.mkdir(path.join(targetDirSkill, "machines", "m1", "skills", "demo", "SKILL.md"), { recursive: true });
+      await expect(importFromFleet(fleet, targetDirSkill, { machineId: "m1" })).rejects.toThrow("SKILL.md");
+      await expect(fs.access(path.join(targetDirSkill, "shared", "config.json"))).rejects.toThrow();
+      if (process.platform !== "win32") {
+        const targetSymlink = path.join(dir, "trousse-symlink");
+        const external = path.join(dir, "external");
+        await writeTextFile(path.join(external, "SKILL.md"), "---\nname: demo\ndescription: Ext\n---\n");
+        await fs.mkdir(path.join(targetSymlink, "machines", "m1", "skills"), { recursive: true });
+        await fs.symlink(external, path.join(targetSymlink, "machines", "m1", "skills", "demo"));
+        await expect(importFromFleet(fleet, targetSymlink, { machineId: "m1" })).rejects.toThrow(/symbolic link|symlink/i);
+        await expect(fs.access(path.join(targetSymlink, "shared", "config.json"))).rejects.toThrow();
+      }
+    });
   });
 });

@@ -483,6 +483,34 @@ describe("plan/apply/rollback", () => {
       await applyPlan(legacyCtx);
       const afterLegacy = JSON.parse(await fs.readFile(path.join(legacyState, "ownership.json"), "utf8")) as { entries: unknown[] };
       expect(afterLegacy.entries).toEqual([]);
+
+      // Mixed adapters targeting hard-linked aliases of the same config file are rejected during planning.
+      const hardA = path.join(realBase, "hard-a.json");
+      const hardB = path.join(realBase, "hard-b.json");
+      await writeTextFile(hardA, "{}");
+      await fs.link(hardA, hardB);
+      await expect(planMachine({ storeRoot: store, stateDir: path.join(realBase, "hard-state"), machineId, targets: [
+        { id: "cursor", adapter: "cursor", config: hardA, skills: path.join(realBase, "hcs") },
+        { id: "opencode", adapter: "opencode", config: hardB, skills: path.join(realBase, "hos") },
+      ] })).rejects.toThrow("incompatible adapters");
+
+      // Legacy skill ownership row without targetId and with a symlinked ancestor is removed when disabled.
+      const legacySkillStore = path.join(realBase, "legacy-skill-store");
+      const legacySkillState = path.join(realBase, "legacy-skill-state");
+      const realSkillsRoot = path.join(realBase, "legacy-skills");
+      const aliasSkillsRoot = path.join(aliasBase, "legacy-skills");
+      await createStore(legacySkillStore, { shared: { skills: { demo: {} } }, sharedSkills: { demo: "---\nname: demo\ndescription: Demo\n---\n" } });
+      const skillCtx: EngineContext = { storeRoot: legacySkillStore, stateDir: legacySkillState, machineId, targets: [
+        { id: "codex", adapter: "codex", config: path.join(realBase, "legacy-skill.toml"), skills: realSkillsRoot },
+      ] };
+      await applyPlan(skillCtx);
+      const ownPath = path.join(legacySkillState, "ownership.json");
+      const own = JSON.parse(await fs.readFile(ownPath, "utf8")) as { version: 1; entries: { id: string; targetId?: string; kind: string; adapter: string; path: string; sha256?: string; installedAt: string }[] };
+      own.entries = own.entries.map(({ targetId: _drop, ...rest }) => ({ ...rest, path: path.join(aliasSkillsRoot, "demo") }));
+      await fs.writeFile(ownPath, JSON.stringify(own));
+      await writeTextFile(path.join(legacySkillStore, "shared", "config.json"), JSON.stringify({ skills: { demo: { enabled: false } } }));
+      await applyPlan(skillCtx);
+      await expect(fs.access(path.join(realSkillsRoot, "demo"))).rejects.toThrow();
     });
   });
 });

@@ -197,6 +197,7 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
   const documents = new Map<string, { readEntries: () => readonly { id: string; value: Readonly<Record<string, unknown>> }[]; setEntry: (id: string, value: Readonly<Record<string, unknown>>) => void; removeEntry: (id: string) => void; render: () => string }>();
   const documentsByPath = new Map<string, { readEntries: () => readonly { id: string; value: Readonly<Record<string, unknown>> }[]; setEntry: (id: string, value: Readonly<Record<string, unknown>>) => void; removeEntry: (id: string) => void; render: () => string }>();
   const adapterByPhysicalConfig = new Map<string, AdapterId>();
+  const adapterByConfigInode = new Map<string, AdapterId>();
   const desiredTrees = new Map<string, PathSnapshot | null>();
   const sourceTrees = new Map<string, PathSnapshot | null>();
 
@@ -210,6 +211,19 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
       throw new ValidationError({ message: `incompatible adapters (${priorAdapter} and ${adapter.id}) share config file`, path: physicalConfig });
     }
     adapterByPhysicalConfig.set(physicalConfig, adapter.id);
+    try {
+      const stat = await fs.stat(physicalConfig);
+      if (stat.ino !== 0) {
+        const inodeKey = `${stat.dev}:${stat.ino}`;
+        const priorInodeAdapter = adapterByConfigInode.get(inodeKey);
+        if (priorInodeAdapter !== undefined && priorInodeAdapter !== adapter.id) {
+          throw new ValidationError({ message: `incompatible adapters (${priorInodeAdapter} and ${adapter.id}) share config file`, path: physicalConfig });
+        }
+        adapterByConfigInode.set(inodeKey, adapter.id);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
     const configPreimage = await capture(physicalConfig);
     const documentKey = `${adapter.id}\0${physicalConfig}`;
     let native = documentsByPath.get(documentKey);
@@ -293,9 +307,12 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
   }
   for (const owned of ownership.entries) {
     if (owned.kind !== "skill") continue;
-    const target = targets.find((item) => owned.targetId ? item.id === owned.targetId : (item.adapter ?? item.id as AdapterId) === owned.adapter && path.resolve(path.join(item.skills, owned.id)) === path.resolve(owned.path));
-    if (!target || desired.has(`skill:${target.id}:${owned.id}`)) continue;
     const ownedPhysicalPath = await canonicalizePath(owned.path);
+    let target: AdapterTarget | undefined;
+    for (const item of targets) {
+      if (owned.targetId ? item.id === owned.targetId : (item.adapter ?? item.id as AdapterId) === owned.adapter && await canonicalizePath(path.join(item.skills, owned.id)) === ownedPhysicalPath) { target = item; break; }
+    }
+    if (!target || desired.has(`skill:${target.id}:${owned.id}`)) continue;
     if (await canonicalizePath(path.join(target.skills, owned.id)) !== ownedPhysicalPath) { conflicts.push(`target mapping changed; run trousse remap (${target.id}/${owned.id})`); continue; }
     if (desiredPhysicalSkills.has(ownedPhysicalPath)) continue;
     const current = await capture(ownedPhysicalPath);

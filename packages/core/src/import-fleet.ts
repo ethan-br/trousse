@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { ValidationError } from "./errors";
+import { validateSkillFrontmatter } from "./resolver";
 import { decodeScopeManifest, ID_PATTERN, type McpConfig, type ScopeManifest } from "./schema";
 import { atomicWriteFile, canonicalJsonString, containRoot, isPortableRelativePath } from "./storage";
 
@@ -189,6 +190,22 @@ export const importFromFleet = async (
       const key = path.resolve(item.destination);
       const existing = copiesByDestination.get(key);
       if (existing?.private && !item.private) continue;
+      if (!item.private) {
+        let blockedByPrivateParent = false;
+        for (const [existingKey, existingItem] of copiesByDestination) {
+          if (existingItem.private && (key === existingKey || key.startsWith(`${existingKey}${path.sep}`))) {
+            blockedByPrivateParent = true;
+            break;
+          }
+        }
+        if (blockedByPrivateParent) continue;
+      } else {
+        for (const [existingKey, existingItem] of [...copiesByDestination.entries()]) {
+          if (!existingItem.private && (existingKey === key || existingKey.startsWith(`${key}${path.sep}`))) {
+            copiesByDestination.delete(existingKey);
+          }
+        }
+      }
       copiesByDestination.set(key, item);
     }
   };
@@ -220,11 +237,35 @@ export const importFromFleet = async (
     if (present) registerCopies([{ source, destination, private: true }]);
   }
 
+  const resolveCopySource = (targetDest: string): string | undefined => {
+    const exact = copiesByDestination.get(targetDest);
+    if (exact) return exact.source;
+    let best: { source: string; destination: string } | undefined;
+    for (const copy of copiesByDestination.values()) {
+      const dest = path.resolve(copy.destination);
+      if (targetDest.startsWith(`${dest}${path.sep}`) && (!best || dest.length > path.resolve(best.destination).length)) {
+        best = copy;
+      }
+    }
+    return best ? path.join(best.source, path.relative(path.resolve(best.destination), targetDest)) : undefined;
+  };
   const existingDirectory = async (candidate: string): Promise<boolean> => {
+    await storeRoot.assertContained(candidate);
     try { const info = await fs.lstat(candidate); return info.isDirectory() && !info.isSymbolicLink(); } catch { return false; }
   };
+  const validateSkillFile = async (dir: string, inStore: boolean): Promise<void> => {
+    const skillFile = path.join(dir, "SKILL.md");
+    if (inStore) await storeRoot.assertContained(skillFile);
+    let stat;
+    try { stat = await fs.lstat(skillFile); }
+    catch { throw new ValidationError({ message: "enabled Fleet skill is missing SKILL.md", path: skillFile }); }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new ValidationError({ message: "enabled Fleet skill SKILL.md must be a regular file", path: skillFile });
+    }
+    validateSkillFrontmatter(await fs.readFile(skillFile, "utf8"), skillFile);
+  };
   // Validate every effectively enabled skill against the exact resolution rules used by resolveScope,
-  // including pre-existing directories in the target store.
+  // including pre-existing directories and symlinks in the target store.
   const allSkillIds = new Set([...Object.keys(sharedConfig.skills ?? {}), ...Object.keys(machineConfig.skills ?? {})]);
   for (const id of allSkillIds) {
     const sharedEntry = sharedConfig.skills?.[id];
@@ -232,32 +273,37 @@ export const importFromFleet = async (
     const effectiveEnabled = machineEntry?.enabled ?? sharedEntry?.enabled ?? true;
     if (!effectiveEnabled) continue;
     const explicitPath = machineEntry?.path ?? sharedEntry?.path;
-    let selectedDir: string | undefined;
+    let selected: { dir: string; inStore: boolean } | undefined;
     if (explicitPath !== undefined) {
       const targetDest = path.resolve(path.join(storeRoot.root, ...explicitPath.split("/")));
-      const copy = copiesByDestination.get(targetDest);
-      if (copy) selectedDir = copy.source;
-      else if (await existingDirectory(targetDest)) selectedDir = targetDest;
+      await storeRoot.assertContained(targetDest);
+      const copySource = resolveCopySource(targetDest);
+      if (copySource) selected = { dir: copySource, inStore: false };
+      else if (await existingDirectory(targetDest)) selected = { dir: targetDest, inStore: true };
     } else {
       const machineDest = path.resolve(path.join(machineSkillsDestination, id));
       const sharedDest = path.resolve(path.join(sharedSkillsDestination, id));
-      const machineCopy = copiesByDestination.get(machineDest);
-      if (machineCopy) selectedDir = machineCopy.source;
-      else if (await existingDirectory(machineDest)) selectedDir = machineDest;
+      await storeRoot.assertContained(machineDest);
+      const machineCopy = resolveCopySource(machineDest);
+      if (machineCopy) selected = { dir: machineCopy, inStore: false };
+      else if (await existingDirectory(machineDest)) selected = { dir: machineDest, inStore: true };
       else {
-        const sharedCopy = copiesByDestination.get(sharedDest);
-        if (sharedCopy) selectedDir = sharedCopy.source;
-        else if (await existingDirectory(sharedDest)) selectedDir = sharedDest;
+        await storeRoot.assertContained(sharedDest);
+        const sharedCopy = resolveCopySource(sharedDest);
+        if (sharedCopy) selected = { dir: sharedCopy, inStore: false };
+        else if (await existingDirectory(sharedDest)) selected = { dir: sharedDest, inStore: true };
       }
     }
-    if (!selectedDir) {
+    if (!selected) {
       throw new ValidationError({ message: "enabled Fleet skill source is missing", path: explicitPath ?? id });
     }
-    try { await fs.access(path.join(selectedDir, "SKILL.md")); }
-    catch { throw new ValidationError({ message: "enabled Fleet skill is missing SKILL.md", path: selectedDir }); }
+    await validateSkillFile(selected.dir, selected.inStore);
   }
 
-  const skillCopies = [...copiesByDestination.values()];
+  const skillCopies = [
+    ...[...copiesByDestination.values()].filter((item) => !item.private),
+    ...[...copiesByDestination.values()].filter((item) => item.private),
+  ];
 
   await fs.mkdir(sharedTarget, { recursive: true });
   await atomicWriteFile(path.join(sharedTarget, "config.json"), canonicalJsonString(sharedConfig), 0o600);
