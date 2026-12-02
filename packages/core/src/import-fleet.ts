@@ -339,9 +339,36 @@ export const importFromFleet = async (
     try { const info = await fs.lstat(candidate); return info.isDirectory() && !info.isSymbolicLink(); } catch { return false; }
   };
   const willBeDirectory = async (relPosix: string): Promise<string | undefined> => {
-    const target = path.join(storeRoot.root, ...relPosix.split("/"));
-    await storeRoot.assertContained(target);
-    if (allPlannedDirs.has(relPosix)) return relPosix;
+    const parts = relPosix.split("/");
+    for (let i = 0; i < parts.length; i += 1) {
+      const prefix = parts.slice(0, i + 1).join("/");
+      const staged = foldedPaths.get(fold(prefix));
+      if (staged) {
+        if (staged.rel !== prefix) {
+          throw new ValidationError({ message: "staged Fleet path collides case-insensitively with skill path", path: staged.rel });
+        }
+        if (staged.kind === "file") {
+          throw new ValidationError({ message: "staged Fleet file collides with skill directory path", path: staged.rel });
+        }
+      }
+    }
+    if (allPlannedDirs.has(relPosix)) {
+      const target = path.join(storeRoot.root, ...parts);
+      await storeRoot.assertContained(target);
+      return relPosix;
+    }
+    let existsOnDisk = true;
+    for (let i = 0; i < parts.length; i += 1) {
+      const parentRel = parts.slice(0, i).join("/");
+      const segment = parts[i]!;
+      const existingNames = (await loadExistingChildren(parentRel)).get(fold(segment));
+      if (!existingNames) { existsOnDisk = false; break; }
+      if (!existingNames.has(segment) || existingNames.size > 1) {
+        throw new ValidationError({ message: "existing store path collides case-insensitively with skill path", path: relPosix });
+      }
+    }
+    if (!existsOnDisk) return undefined;
+    const target = path.join(storeRoot.root, ...parts);
     if (await existingDirectory(target)) return relPosix;
     return undefined;
   };
@@ -358,7 +385,7 @@ export const importFromFleet = async (
       return;
     }
     const existingSkillNames = (await loadExistingChildren(dirRelPosix)).get(fold("SKILL.md"));
-    if (!existingSkillNames?.has("SKILL.md")) {
+    if (!existingSkillNames?.has("SKILL.md") || existingSkillNames.size > 1) {
       throw new ValidationError({ message: "enabled Fleet skill is missing SKILL.md", path: fullSkillFile });
     }
     await storeRoot.assertContained(fullSkillFile);

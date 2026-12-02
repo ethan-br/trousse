@@ -301,5 +301,16 @@ describe("portable bundles and Fleet migration", () => {
         if (originalDescriptor) Object.defineProperty(process, "platform", originalDescriptor);
       }
     });
+    // 15. Staged machine directory case-alias (DEMO) cannot shadow shared/skills/demo on case-insensitive filesystems.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const target = path.join(dir, "trousse-machine-case-shadow");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { demo: {} } }));
+      await writeTextFile(path.join(fleet, "shared", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: SharedValid\n---\n");
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({ skills: { other: { enabled: false, path: "skills/DEMO" } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "skills", "DEMO", "SKILL.md"), "not valid frontmatter\n");
+      await expect(importFromFleet(fleet, target, { machineId: "m1" })).rejects.toThrow("case-insensitively");
+      await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
+    });
   });
 });
