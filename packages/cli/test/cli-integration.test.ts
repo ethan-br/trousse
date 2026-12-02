@@ -79,7 +79,9 @@ describe("integrated CLI commands", () => {
       expect(created.targets.codex?.config).toBe(path.join(home, ".codex", "config.toml"));
       expect(await Bun.file(path.join(store, "trousse.json")).exists()).toBe(true);
       proc.kill("SIGTERM");
-      expect(await proc.exited).toBe(0);
+      const firstExit = await proc.exited;
+      if (process.platform !== "win32") expect(firstExit).toBe(0);
+      else expect([0, 143]).toContain(firstExit);
       proc = undefined;
       const remapped = path.join(home, "remapped.toml");
       const remap = await run(home, ["--state-dir", state, "--json", "remap", "codex", "--config", remapped]);
@@ -148,7 +150,9 @@ describe("integrated CLI commands", () => {
       expect(await Bun.file(path.join(home, ".trousse", "store", "trousse.json")).exists()).toBe(false);
       expect(await localMachine(hub.url)).toBe("peer-box");
       proc.kill("SIGTERM");
-      expect(await proc.exited).toBe(0);
+      const hubExit = await proc.exited;
+      if (process.platform !== "win32") expect(hubExit).toBe(0);
+      else expect([0, 143]).toContain(hubExit);
       proc = undefined;
       await writeFile(machinePath, JSON.stringify({ machine: "laptop", sync: { mode: "folder", storePath: folderStore }, targets: {} }));
       const folder = await startUi(["--state-dir", state, "--config-dir", home, "ui", "--port", "0"]);
@@ -157,7 +161,9 @@ describe("integrated CLI commands", () => {
       expect(await Bun.file(path.join(home, ".trousse", "store", "trousse.json")).exists()).toBe(false);
       expect(await localMachine(folder.url)).toBe("laptop");
       proc.kill("SIGTERM");
-      expect(await proc.exited).toBe(0);
+      const folderExit = await proc.exited;
+      if (process.platform !== "win32") expect(folderExit).toBe(0);
+      else expect([0, 143]).toContain(folderExit);
       proc = undefined;
       await writeFile(machinePath, JSON.stringify({ machine: "peer-box", sync: { mode: "hub", hubUrl: "https://hub.example", cachePath: cache, machineToken: "keep-me" }, targets: {} }));
       const overridden = await startUi(["--state-dir", state, "--config-dir", home, "--store", explicitStore, "--machine", "box", "ui", "--port", "0"]);
