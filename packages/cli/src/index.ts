@@ -7,7 +7,7 @@ import { Effect } from "effect";
 import cliPackage from "../package.json" with { type: "json" };
 import {
   adoptItems, applyPlan, atomicWriteFile, canonicalJsonString, discoverTargets, exportBundle,
-  importBundle, importFromFleet, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
+  importBundle, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
   resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, containRoot, withStateLock, type EngineContext,
 } from "@trousse/core";
 import { TrousseDaemon, createUiHandler, generateServiceManifest, protectWindowsState, recoverPendingUiTransactions, startLocalUiServer } from "@trousse/daemon";
@@ -22,7 +22,7 @@ const parseArgs = (argv: readonly string[]): Args => {
   const options: Record<string, string | boolean> = Object.create(null) as Record<string, string | boolean>;
   const positional: string[] = [];
   const booleanFlags = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run"]);
-  const known = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "store", "config-dir", "state-dir", "machine", "config", "skills", "private", "digest", "port", "host", "db", "passphrase-env", "public-origin", "public-url", "token", "token-env", "label", "hub-url"]);
+  const known = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "store", "config-dir", "state-dir", "machine", "config", "skills", "digest", "port", "host", "db", "passphrase-env", "public-origin", "public-url", "token", "token-env", "label", "hub-url"]);
   for (let i = 0; i < argv.length; i += 1) {
     const value = argv[i]!;
     if (value === "-h") { options.help = true; continue; }
@@ -185,7 +185,7 @@ const helpText = `Trousse — manage skills and MCPs across harnesses
 
 Commands:
   init | discover | adopt | remap | effective | plan | apply | status | rollback | doctor | verify | version
-  export FILE | import FILE | import-fleet REPO [--private DIR]
+  export FILE | import FILE
   ui [--port N] [--host 127.0.0.1] [--open]  Start the local Web UI
   daemon start|stop|status|install|uninstall [--port N]
   auth MCP                               Authenticate an OAuth MCP
@@ -375,10 +375,6 @@ const run = async (args: Args): Promise<void> => {
       const input = args.positional[0]; if (!input) throw new Error("usage: import INPUT.trousse");
       print(args, await importBundle(ctx.storeRoot, input, { overwrite: args.options["overwrite"] === true })); return;
     }
-    case "import-fleet": {
-      const source = args.positional[0]; if (!source) throw new Error("usage: import-fleet FLEET_REPO [--private DIR]");
-      print(args, await importFromFleet(source, ctx.storeRoot, { privateDir: typeof args.options["private"] === "string" ? args.options["private"] : undefined, machineId: ctx.machineId })); return;
-    }
     default: throw new Error(`unknown command: ${args.command}`);
   }
 };
@@ -386,7 +382,7 @@ const run = async (args: Args): Promise<void> => {
 try {
   const args = parseArgs(process.argv.slice(2));
   const count = args.positional.length;
-  const minMax: Record<string, [number, number]> = { help: [0, 0], version: [0, 0], init: [0, 0], discover: [0, 0], adopt: [0, Number.MAX_SAFE_INTEGER], remap: [1, 1], effective: [0, 0], plan: [0, 0], apply: [0, 0], status: [0, 0], rollback: [1, 1], doctor: [0, 0], verify: [0, 0], export: [1, 1], import: [1, 1], "import-fleet": [1, 1], ui: [0, 0], daemon: [0, 1], auth: [1, 1], exec: [1, 1], vault: [0, 2], serve: [0, 0], join: [1, 1], hub: [1, 2] };
+  const minMax: Record<string, [number, number]> = { help: [0, 0], version: [0, 0], init: [0, 0], discover: [0, 0], adopt: [0, Number.MAX_SAFE_INTEGER], remap: [1, 1], effective: [0, 0], plan: [0, 0], apply: [0, 0], status: [0, 0], rollback: [1, 1], doctor: [0, 0], verify: [0, 0], export: [1, 1], import: [1, 1], ui: [0, 0], daemon: [0, 1], auth: [1, 1], exec: [1, 1], vault: [0, 2], serve: [0, 0], join: [1, 1], hub: [1, 2] };
   const range = minMax[args.command];
   if (!range) throw new CliArgumentError(`unknown command: ${args.command}`);
   const allowedOptions: Record<string, readonly string[]> = {
@@ -394,7 +390,7 @@ try {
     adopt: ["store", "config-dir", "state-dir", "machine", "shared", "json", "help"], remap: ["state-dir", "machine", "config", "skills", "json", "help"],
     effective: ["store", "machine", "json", "help"], plan: ["store", "state-dir", "machine", "json", "help"], apply: ["store", "state-dir", "machine", "digest", "force", "json", "help"],
     status: ["store", "state-dir", "machine", "json", "help"], rollback: ["state-dir", "machine", "json", "help"], doctor: ["store", "state-dir", "machine", "json", "help"], verify: ["state-dir", "machine", "json", "help"],
-    export: ["store", "include-machines", "json", "help"], import: ["store", "overwrite", "json", "help"], "import-fleet": ["store", "machine", "private", "json", "help"],
+    export: ["store", "include-machines", "json", "help"], import: ["store", "overwrite", "json", "help"],
     ui: ["store", "state-dir", "machine", "port", "host", "open", "json", "help"],
     daemon: ["store", "state-dir", "machine", "port", "dry-run", "json", "help"],
     auth: ["store", "state-dir", "machine", "config-dir", "json", "help"],
