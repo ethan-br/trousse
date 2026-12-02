@@ -21,8 +21,110 @@ checksum_of() {
   die "sha256sum or shasum is required to verify the download"
 }
 
-parse_release() {
+parse_release_jq() {
+  jq -r '
+    (if (.tag_name|type) == "string" and .tag_name != "" then "tag=" + .tag_name else empty end),
+    (if (.message|type) == "string" and .message != "" then "message=" + .message else empty end),
+    ((.assets // [])[] | select((.name|type) == "string" and (.url|type) == "string" and .name != "" and .url != "") | "asset " + .name + " " + .url)
+  ' "$1"
+}
+
+parse_release_python() {
+  python3 -c '
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+tag = doc.get("tag_name") if isinstance(doc, dict) else ""
+message = doc.get("message") if isinstance(doc, dict) else ""
+if isinstance(tag, str) and tag:
+    print("tag=" + tag.replace("\n", " ").replace("\r", " "))
+if isinstance(message, str) and message:
+    print("message=" + message.replace("\n", " ").replace("\r", " "))
+for asset in (doc.get("assets") if isinstance(doc, dict) else None) or []:
+    if not isinstance(asset, dict):
+        continue
+    name, url = asset.get("name"), asset.get("url")
+    if isinstance(name, str) and isinstance(url, str) and name and url and " " not in name and " " not in url and "\n" not in name and "\n" not in url:
+        print("asset " + name + " " + url)
+' "$1"
+}
+
+parse_release_node() {
+  node -e '
+const fs = require("fs");
+const doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const tag = doc && typeof doc.tag_name === "string" ? doc.tag_name : "";
+const message = doc && typeof doc.message === "string" ? doc.message : "";
+if (tag) process.stdout.write("tag=" + tag.replace(/[\r\n]/g, " ") + "\n");
+if (message) process.stdout.write("message=" + message.replace(/[\r\n]/g, " ") + "\n");
+for (const asset of (doc && doc.assets) || []) {
+  if (!asset || typeof asset.name !== "string" || typeof asset.url !== "string") continue;
+  if (!asset.name || !asset.url || /[\s]/.test(asset.name) || /[\s]/.test(asset.url)) continue;
+  process.stdout.write("asset " + asset.name + " " + asset.url + "\n");
+}
+' "$1"
+}
+
+parse_release_bun() {
+  bun -e '
+const fs = require("fs");
+const doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const tag = doc && typeof doc.tag_name === "string" ? doc.tag_name : "";
+const message = doc && typeof doc.message === "string" ? doc.message : "";
+if (tag) process.stdout.write("tag=" + tag.replace(/[\r\n]/g, " ") + "\n");
+if (message) process.stdout.write("message=" + message.replace(/[\r\n]/g, " ") + "\n");
+for (const asset of (doc && doc.assets) || []) {
+  if (!asset || typeof asset.name !== "string" || typeof asset.url !== "string") continue;
+  if (!asset.name || !asset.url || /[\s]/.test(asset.name) || /[\s]/.test(asset.url)) continue;
+  process.stdout.write("asset " + asset.name + " " + asset.url + "\n");
+}
+' "$1"
+}
+
+parse_release_perl() {
+  perl -MJSON::PP -e '
+my $path = $ARGV[0];
+open my $fh, "<:raw", $path or die $!;
+local $/;
+my $doc = decode_json(<$fh>);
+my $tag = ref($doc) eq "HASH" && defined $doc->{tag_name} ? $doc->{tag_name} : "";
+my $message = ref($doc) eq "HASH" && defined $doc->{message} ? $doc->{message} : "";
+$tag =~ s/[\r\n]/ /g if defined $tag;
+$message =~ s/[\r\n]/ /g if defined $message;
+print "tag=$tag\n" if defined $tag && $tag ne "" && !ref($tag);
+print "message=$message\n" if defined $message && $message ne "" && !ref($message);
+my $assets = ref($doc) eq "HASH" ? $doc->{assets} : undef;
+for my $asset (ref($assets) eq "ARRAY" ? @$assets : ()) {
+  next unless ref($asset) eq "HASH";
+  my ($name, $url) = ($asset->{name}, $asset->{url});
+  next unless defined $name && defined $url && !ref($name) && !ref($url) && $name ne "" && $url ne "" && $name !~ /\s/ && $url !~ /\s/;
+  print "asset $name $url\n";
+}
+' "$1"
+}
+
+parse_release_awk() {
   awk '
+    function hexval(h,    i, c, v, d) {
+      v = 0
+      for (i = 1; i <= length(h); i++) {
+        c = substr(h, i, 1)
+        if (c >= "0" && c <= "9") d = c + 0
+        else if (c >= "a" && c <= "f") d = index("abcdef", c) + 9
+        else if (c >= "A" && c <= "F") d = index("ABCDEF", c) + 9
+        else return -1
+        v = v * 16 + d
+      }
+      return v
+    }
+    function utf8(cp,    b1, b2, b3) {
+      if (cp < 0) return ""
+      if (cp < 128) return sprintf("%c", cp)
+      if (cp < 2048) return sprintf("%c%c", 192 + int(cp / 64), 128 + (cp % 64))
+      b1 = 224 + int(cp / 4096)
+      b2 = 128 + (int(cp / 64) % 64)
+      b3 = 128 + (cp % 64)
+      return sprintf("%c%c%c", b1, b2, b3)
+    }
     BEGIN {
       tag = ""; message = ""; in_string = 0; escape = 0; string = ""
       depth = 0; expect_colon = 0; expect_value = 0; pending_key = ""
@@ -39,7 +141,15 @@ parse_release() {
             if (c == "n") string = string "\n"
             else if (c == "r") string = string "\r"
             else if (c == "t") string = string "\t"
-            else string = string c
+            else if (c == "b") string = string "\b"
+            else if (c == "f") string = string "\f"
+            else if (c == "u") {
+              hex = substr(data, i + 1, 4)
+              if (hex ~ /^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/) {
+                string = string utf8(hexval(hex))
+                i += 4
+              } else string = string c
+            } else string = string c
             escape = 0
           } else if (c == "\\") escape = 1
           else if (c == "\"") {
@@ -91,6 +201,23 @@ parse_release() {
       if (message != "") printf "message=%s\n", message
     }
   ' "$1"
+}
+
+parse_release() {
+  json_path=$1
+  if command -v jq >/dev/null 2>&1; then
+    parse_release_jq "$json_path"
+  elif command -v python3 >/dev/null 2>&1; then
+    parse_release_python "$json_path"
+  elif command -v node >/dev/null 2>&1; then
+    parse_release_node "$json_path"
+  elif command -v bun >/dev/null 2>&1; then
+    parse_release_bun "$json_path"
+  elif command -v perl >/dev/null 2>&1; then
+    parse_release_perl "$json_path"
+  else
+    parse_release_awk "$json_path"
+  fi
 }
 
 release_value() {
@@ -231,10 +358,17 @@ if [ ! -f "$tmp/root/trousse" ]; then
 fi
 
 mkdir -p "$install_dir"
+dest="$install_dir/trousse"
+if [ -d "$dest" ]; then
+  die "install destination is a directory: $dest"
+fi
 partial=$(mktemp "$install_dir/.trousse.XXXXXX")
 cp "$tmp/root/trousse" "$partial"
 chmod 0755 "$partial"
-mv -f "$partial" "$install_dir/trousse"
+if [ -d "$dest" ]; then
+  die "install destination is a directory: $dest"
+fi
+mv -f "$partial" "$dest"
 partial=""
 
 printf 'Installed Trousse %s to %s\n' "$tag" "$install_dir/trousse"

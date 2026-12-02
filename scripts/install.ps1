@@ -67,6 +67,24 @@ function Test-PathEntryPresent {
   return $false
 }
 
+function Send-EnvironmentSettingChange {
+  if (-not ('Trousse.NativeMethods' -as [type])) {
+    Add-Type -Namespace Trousse -Name NativeMethods -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+public static extern System.IntPtr SendMessageTimeoutW(
+  System.IntPtr hWnd,
+  uint Msg,
+  System.UIntPtr wParam,
+  string lParam,
+  uint fuFlags,
+  uint uTimeout,
+  out System.UIntPtr lpdwResult);
+'@
+  }
+  $broadcastResult = [UIntPtr]::Zero
+  [void][Trousse.NativeMethods]::SendMessageTimeoutW([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 5000, [ref]$broadcastResult)
+}
+
 function Get-TrousseArchitecture {
   $arch = [string]$env:PROCESSOR_ARCHITECTURE
   if ($env:PROCESSOR_ARCHITEW6432) { $arch = [string]$env:PROCESSOR_ARCHITEW6432 }
@@ -202,11 +220,12 @@ try {
   if (-not (Test-PathEntryPresent -Raw $rawPath -InstallDir $installDir)) {
     $updated = if ([string]::IsNullOrWhiteSpace($rawPath)) { $installDir } else { $rawPath.TrimEnd(';') + ';' + $installDir }
     Set-UserPathRaw -Value $updated -Kind $pathInfo.Kind
-    $session = if ($null -eq $env:Path) { '' } else { [string]$env:Path }
-    if (-not (Test-PathEntryPresent -Raw $session -InstallDir $installDir)) {
-      $env:Path = if ([string]::IsNullOrEmpty($session)) { $installDir } else { $session.TrimEnd(';') + ';' + $installDir }
-    }
-    Write-Host "Added $installDir to your user Path. Open a new terminal if this one was started before the change."
+    Send-EnvironmentSettingChange
+    Write-Host "Added $installDir to your user Path."
+  }
+  $session = if ($null -eq $env:Path) { '' } else { [string]$env:Path }
+  if (-not (Test-PathEntryPresent -Raw $session -InstallDir $installDir)) {
+    $env:Path = if ([string]::IsNullOrEmpty($session)) { $installDir } else { $session.TrimEnd(';') + ';' + $installDir }
   }
   Write-Host "Installed Trousse $tag to $destination"
 } finally {

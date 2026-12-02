@@ -13,7 +13,6 @@ on:
 
 permissions:
   contents: read
-  actions: write
 
 jobs:
   build:
@@ -176,7 +175,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write
     steps:
       - name: Download archives
         uses: actions/download-artifact@v4
@@ -239,13 +237,10 @@ jobs:
             release/SHA256SUMS.txt
           )
           view_err=$(mktemp)
-          if draft=$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft 2>"$view_err"); then
-            if [ "$draft" != "true" ]; then
-              echo "error: GitHub Release $tag is already published. Refusing to replace its assets." >&2
-              rm -f "$view_err"
-              exit 1
-            fi
-            gh release delete "$tag" --repo "$repo" --yes
+          if gh release view "$tag" --repo "$repo" --json id --jq .id >/dev/null 2>"$view_err"; then
+            echo "error: GitHub Release $tag already exists. Refusing to delete or replace a draft or published release." >&2
+            rm -f "$view_err"
+            exit 1
           elif ! grep -qi 'release not found' "$view_err"; then
             echo "error: unable to check GitHub Release $tag" >&2
             cat "$view_err" >&2
@@ -253,9 +248,25 @@ jobs:
             exit 1
           fi
           rm -f "$view_err"
-          gh release create "$tag" --repo "$repo" --draft --verify-tag --generate-notes --title "$tag"
-          gh release upload "$tag" --repo "$repo" "${files[@]}"
-          actual=$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name' | LC_ALL=C sort)
+          gh release create "$tag" --repo "$repo" --draft --verify-tag --generate-notes --title "$tag" >/dev/null
+          release_id=$(gh release view "$tag" --repo "$repo" --json id,isDraft --jq 'select(.isDraft == true) | .id')
+          case "$release_id" in
+            ''|*[!0-9]*) echo "error: could not capture a numeric draft release id for $tag" >&2; exit 1 ;;
+          esac
+          upload_base=$(gh api "repos/${repo}/releases/${release_id}" --jq .upload_url | sed 's/{.*$//')
+          case "$upload_base" in
+            https://uploads.github.com/*/assets) ;;
+            *) echo "error: unexpected upload url for release $release_id" >&2; exit 1 ;;
+          esac
+          for file in "${files[@]}"; do
+            name=$(basename "$file")
+            gh api --method POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/octet-stream" \
+              "${upload_base}?name=${name}" \
+              --input "$file" >/dev/null
+          done
+          actual=$(gh api "repos/${repo}/releases/${release_id}" --jq '.assets[].name' | LC_ALL=C sort)
           expected=$(printf '%s\n' \
             SHA256SUMS.txt \
             trousse-darwin-arm64.tar.gz \
@@ -264,8 +275,12 @@ jobs:
             trousse-linux-x64.tar.gz \
             trousse-windows-x64.zip | LC_ALL=C sort)
           if [ "$actual" != "$expected" ]; then
-            echo "error: drafted release assets do not match the expected set; leaving $tag as a draft" >&2
+            echo "error: release $release_id assets do not match the expected set; leaving it as a draft" >&2
             printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual" >&2
             exit 1
           fi
-          gh release edit "$tag" --repo "$repo" --draft=false
+          gh api --method PATCH "repos/${repo}/releases/${release_id}" -F draft=false >/dev/null
+          if [ "$(gh api "repos/${repo}/releases/${release_id}" --jq .draft)" != "false" ]; then
+            echo "error: release $release_id is still a draft" >&2
+            exit 1
+          fi
