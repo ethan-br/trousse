@@ -197,6 +197,87 @@ describe("snapshots", () => {
     });
   });
 
+  test("restores directory modes after the tree is populated", async () => {
+    if (process.platform === "win32") return;
+    await withTempDir(async (directory) => {
+      const target = path.join(directory, "skill");
+      const child = path.join(target, "child");
+      await fs.mkdir(child, { recursive: true });
+      await writeTextFile(path.join(target, "SKILL.md"), "kept\n");
+      await fs.chmod(target, 0o700);
+      await fs.chmod(child, 0o750);
+      const snapshot = await snapshotPath(target);
+      expect(snapshot?.kind).toBe("dir");
+      if (snapshot?.kind === "dir") {
+        expect(snapshot.mode).toBe(0o700);
+        expect(snapshot.dirModes?.child).toBe(0o750);
+      }
+      await fs.chmod(target, 0o500);
+      const restrictive = await snapshotPath(target);
+      await fs.chmod(target, 0o755);
+      await fs.chmod(child, 0o755);
+      await fs.writeFile(path.join(target, "SKILL.md"), "changed\n");
+      await restoreSnapshot(target, restrictive);
+      expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("kept\n");
+      expect((await fs.stat(target)).mode & 0o777).toBe(0o500);
+      expect((await fs.stat(child)).mode & 0o777).toBe(0o750);
+      await fs.chmod(target, 0o755);
+      await restoreSnapshot(target, snapshot);
+      expect((await fs.stat(target)).mode & 0o777).toBe(0o700);
+      expect((await fs.stat(child)).mode & 0o777).toBe(0o750);
+    });
+  });
+
+  test.skipIf(process.platform === "win32")("restores, replaces, and removes populated read-only (0o555) directory trees", async () => {
+    await withTempDir(async (directory) => {
+      const source = path.join(directory, "source");
+      const target = path.join(directory, "target");
+      const child = path.join(source, "nested");
+      await writeTextFile(path.join(source, "SKILL.md"), "---\nname: ro\ndescription: Read-only\n---\n");
+      await writeTextFile(path.join(child, "note.txt"), "hello\n");
+      await fs.chmod(child, 0o555);
+      await fs.chmod(source, 0o555);
+      try {
+        const snapshot = await snapshotPath(source);
+        expect(snapshot?.kind).toBe("dir");
+        if (snapshot?.kind === "dir") {
+          expect(snapshot.mode).toBe(0o555);
+          expect(snapshot.dirModes?.nested).toBe(0o555);
+        }
+
+        await restoreSnapshot(target, snapshot);
+        expect((await fs.lstat(target)).mode & 0o777).toBe(0o555);
+        expect((await fs.lstat(path.join(target, "nested"))).mode & 0o777).toBe(0o555);
+        expect(await fs.readFile(path.join(target, "nested", "note.txt"), "utf8")).toBe("hello\n");
+
+        // Replacing an existing populated 0o555 tree succeeds without EACCES.
+        const replacement: PathSnapshot = {
+          kind: "dir",
+          dirs: [],
+          files: {
+            "SKILL.md": {
+              bytes: Buffer.from("# replaced\n").toString("base64"),
+              sha256: sha256Hex("# replaced\n"),
+              mode: 0o644,
+            },
+          },
+          mode: 0o555,
+          dirModes: {},
+        };
+        await restoreSnapshot(target, replacement);
+        expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("# replaced\n");
+
+        // Removing a populated 0o555 tree via null snapshot succeeds without EACCES.
+        await restoreSnapshot(target, null);
+        await expect(fs.lstat(target)).rejects.toThrow();
+      } finally {
+        await fs.chmod(source, 0o755).catch(() => undefined);
+        await fs.chmod(child, 0o755).catch(() => undefined);
+        await fs.chmod(target, 0o755).catch(() => undefined);
+      }
+    });
+  });
+
   test("validates every key before deleting the destination", async () => {
     await withTempDir(async (directory) => {
       const destination = path.join(directory, "skill");
@@ -222,6 +303,8 @@ describe("snapshots", () => {
         { kind: "dir", files: {}, dirs: ["nested/LPT\u00b2"] },
         { kind: "dir", files: { "trailing.": file }, dirs: [] },
         { kind: "dir", files: { "trailing ": file }, dirs: [] },
+        { kind: "dir", files: {}, dirs: [], dirModes: { ghost: 0o700 } },
+        { kind: "dir", files: {}, dirs: ["ok"], dirModes: { "../escape": 0o700 } },
       ];
 
       for (const snapshot of malformed) {
@@ -428,17 +511,18 @@ describe("store revision", () => {
     });
   });
 
-  test("changes with content and respects the machine scope", async () => {
+  test("changes with content and includes all configured machines in the global revision", async () => {
     await withTempDir(async (directory) => {
       const storeRoot = path.join(directory, "store");
       await seedStore(storeRoot);
 
-      const sharedOnly = await computeStoreRevision(storeRoot);
+      const globalRevision = await computeStoreRevision(storeRoot);
       const machineOne = await computeStoreRevision(storeRoot, "m1");
-      expect(sharedOnly).not.toBe(machineOne);
+      expect(globalRevision).not.toBe(machineOne);
 
       await writeTextFile(path.join(storeRoot, "machines", "m2", "config.json"), '{"machine":"m2","proxyPort":1}\n');
       expect(await computeStoreRevision(storeRoot, "m1")).toBe(machineOne);
+      expect(await computeStoreRevision(storeRoot)).not.toBe(globalRevision);
 
       await writeTextFile(path.join(storeRoot, "shared", "skills", "writing", "SKILL.md"), "# writing v2\n");
       expect(await computeStoreRevision(storeRoot, "m1")).not.toBe(machineOne);

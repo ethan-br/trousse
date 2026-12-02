@@ -6,6 +6,9 @@
   "bin": { "trousse": "./src/index.ts" },
   "dependencies": {
     "@trousse/core": "workspace:*",
+    "@trousse/daemon": "workspace:*",
+    "@trousse/proxy": "workspace:*",
+    "@trousse/sync": "workspace:*",
     "effect": "^3.22.5"
   }
 }

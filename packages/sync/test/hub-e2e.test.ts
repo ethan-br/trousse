@@ -17,6 +17,71 @@ const waitFor = async (condition: () => boolean | Promise<boolean>, timeoutMs = 
 };
 
 describe("Hub peer protocol", () => {
+  test("validates direct RPC results and never runs a queued RPC after snapshot installation fails", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-rpc-validation-")); const hub = await startHubServer({ storeRoot: path.join(root, "store"), dbPath: path.join(root, "hub.sqlite"), hostname: "127.0.0.1", port: 0, ownerPassphrase: "rpc-test-pass" });
+    const paired = hub.db.consumeInvite(hub.db.createInvite().token, "peer-validate")!; let malformed = false; let invoked = 0;
+    const hubUrl = `http://127.0.0.1:${hub.server.port}`; const login = await fetch(`${hubUrl}/api/auth/login`, { method: "POST", headers: { origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ passphrase: "rpc-test-pass" }) });
+    const auth = await login.json() as { csrfToken: string }; const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+    const client = new HubPeerClient({ hubUrl: `http://127.0.0.1:${hub.server.port}`, machineId: "peer-validate" as never, token: paired.bearerToken, cachePath: path.join(root, "cache"), onRpc: {
+      plan: async () => { invoked++; return malformed ? { ok: true } : { planDigest: "a".repeat(64), actions: [] }; },
+      apply: async () => { invoked++; return malformed ? { ok: true } : { applicationId: "application", plan: { planDigest: "a".repeat(64), actions: [] } }; },
+      rollback: async () => { invoked++; return malformed ? { ok: true } : { rolledBack: true }; },
+      doctor: async () => { invoked++; return malformed ? { ok: true } : { ok: true, findings: [] }; },
+    } });
+    try {
+      client.start(); await waitFor(() => hub.db.peer("peer-validate")?.online === 1);
+      const doctor = await hub.invokePeerRpc("peer-validate", "doctor"); expect(doctor).toEqual({ ok: true, result: { ok: true, findings: [] } });
+      const doctorHttp = await fetch(`${hubUrl}/api/hub/peers/peer-validate/rpc`, { method: "POST", headers: { cookie, origin: hubUrl, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ method: "doctor" }) }); expect(doctorHttp.status).toBe(200);
+      malformed = true;
+      for (const method of ["plan", "apply", "rollback", "doctor"] as const) {
+        expect(await hub.invokePeerRpc("peer-validate", method)).toEqual({ ok: false, error: "invalid_peer_response" });
+        const response = await fetch(`${hubUrl}/api/hub/peers/peer-validate/rpc`, { method: "POST", headers: { cookie, origin: hubUrl, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ method }) }); expect(response.status).toBe(502);
+      }
+      malformed = false;
+      await client.stop();
+
+      const pairedFail = hub.db.consumeInvite(hub.db.createInvite().token, "peer-install-fail")!; let handlerCalls = 0; let interceptSnapshot = false; let releaseSnapshot!: () => void; let snapshotHeld!: () => void;
+      const held = new Promise<void>(resolve => { snapshotHeld = resolve; }); const gate = new Promise<void>(resolve => { releaseSnapshot = resolve; }); const originalFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+        if (url.pathname === "/api/sync/snapshot" && interceptSnapshot) { snapshotHeld(); await gate; return new Response("snapshot failure", { status: 500 }); }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+      const failingClient = new HubPeerClient({ hubUrl: `http://127.0.0.1:${hub.server.port}`, machineId: "peer-install-fail" as never, token: pairedFail.bearerToken, cachePath: path.join(root, "cache-fail"), onRpc: { plan: async () => { handlerCalls++; return { planDigest: "a".repeat(64), actions: [] }; } } });
+      try {
+        failingClient.start(); await waitFor(() => hub.db.peer("peer-install-fail")?.online === 1);
+        await hub.invokePeerRpc("peer-install-fail", "plan"); expect(handlerCalls).toBe(1); handlerCalls = 0;
+        interceptSnapshot = true; await hub.broadcastStoreUpdated(); await held;
+        const pendingRpc = hub.invokePeerRpc("peer-install-fail", "plan"); await new Promise(resolve => setTimeout(resolve, 40)); releaseSnapshot();
+        const failedRpc = await pendingRpc; expect(failedRpc).toEqual({ ok: false, error: "peer not ready" });
+        expect(handlerCalls).toBe(0);
+        expect(handlerCalls).toBe(0);
+      } finally { globalThis.fetch = originalFetch; await failingClient.stop(); }
+    } finally { await client.stop(); hub.close(); await rm(root, { recursive: true, force: true }); }
+  }, 15_000);
+  test("rejects pending peer RPCs when the Hub closes", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-close-rpc-")); const hub = await startHubServer({ storeRoot: path.join(root, "store"), dbPath: path.join(root, "hub.sqlite"), hostname: "127.0.0.1", port: 0 });
+    const paired = hub.db.consumeInvite(hub.db.createInvite().token, "peer-close")!; let started!: () => void; const began = new Promise<void>(resolve => { started = resolve; }); let finish!: () => void; let client: HubPeerClient | undefined;
+    try {
+      client = new HubPeerClient({ hubUrl: `http://127.0.0.1:${hub.server.port}`, machineId: "peer-close" as never, token: paired.bearerToken, cachePath: path.join(root, "cache"), onRpc: { plan: async () => { started(); return await new Promise(resolve => { finish = () => resolve({}); }); } } }); client.start();
+      await waitFor(() => hub.db.peer("peer-close")?.online === 1); const pending = hub.invokePeerRpc("peer-close", "plan"); await began; hub.close(); await expect(pending).rejects.toThrow("server closed"); finish();
+    } finally { await client?.stop(); hub.close(); await rm(root, { recursive: true, force: true }); }
+  }, 10_000);
+
+  test("serializes a cache RPC against a store update snapshot", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-cache-queue-")); const storeRoot = path.join(root, "store"); await mkdir(path.join(storeRoot, "shared"), { recursive: true });
+    const manifestFile = path.join(storeRoot, "shared", "config.json"); await writeFile(manifestFile, JSON.stringify({ skills: { old: { enabled: true } } }));
+    const hub = await startHubServer({ storeRoot, dbPath: path.join(root, "hub.sqlite"), hostname: "127.0.0.1", port: 0 }); const paired = hub.db.consumeInvite(hub.db.createInvite().token, "peer-queue")!;
+    let started!: () => void; const began = new Promise<void>(resolve => { started = resolve; }); let finish!: () => void; let observedDuring: string | undefined;
+    const cachePath = path.join(root, "cache"); const client = new HubPeerClient({ hubUrl: "http://127.0.0.1:" + hub.server.port, machineId: "peer-queue" as never, token: paired.bearerToken, cachePath, onRpc: { plan: async () => { const before = await readFile(path.join(cachePath, "shared", "config.json"), "utf8"); started(); await new Promise<void>(resolve => { finish = resolve; }); observedDuring = await readFile(path.join(cachePath, "shared", "config.json"), "utf8"); return { planDigest: "a".repeat(64), actions: [], before }; } } });
+    try {
+      client.start(); await waitFor(() => hub.db.peer("peer-queue")?.online === 1); const rpc = hub.invokePeerRpc("peer-queue", "plan"); await began;
+      await writeFile(manifestFile, JSON.stringify({ skills: { newer: { enabled: true } } })); await hub.broadcastStoreUpdated(); await new Promise(resolve => setTimeout(resolve, 30));
+      expect(await readFile(path.join(cachePath, "shared", "config.json"), "utf8")).toContain("old"); finish(); await rpc;
+      await waitFor(async () => (await readFile(path.join(cachePath, "shared", "config.json"), "utf8")).includes("newer")); expect(observedDuring).toContain("old");
+    } finally { finish?.(); await client.stop(); hub.close(); await rm(root, { recursive: true, force: true }); }
+  }, 10_000);
+
   test("pairs peers, syncs metadata and vault, performs explicit RPC, and leases refreshes", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-e2e-"));
     const hub = await startHubServer({ storeRoot: path.join(root, "store"), dbPath: path.join(root, "hub.sqlite"), hostname: "127.0.0.1", port: 0, ownerPassphrase: "correct horse battery staple", trustLocalhost: true, publicUrl: "https://advertised.example", rpcTimeoutMs: 2_000 });
@@ -43,10 +108,11 @@ describe("Hub peer protocol", () => {
       await expect(joinHub({ hubUrl, inviteToken: inviteA, machineId: "peer-x" })).rejects.toThrow("hub join failed");
       const credB = await joinHub({ hubUrl, inviteToken: inviteB, machineId: "peer-b" });
       let updateSeen = false;
+      let malformedPlan = false;
       const makeClient = (credentials: typeof credA, cacheName: string) => new HubPeerClient({
         ...credentials, cachePath: path.join(root, cacheName), heartbeatMs: 100,
         onStoreUpdated: () => { updateSeen = true; },
-        onRpc: { plan: async (input) => ({ planned: input }), apply: async () => ({ applied: true }), rollback: async () => ({ rolledBack: true }), doctor: async () => ({ healthy: true }) },
+        onRpc: { plan: async (input) => malformedPlan ? ({ ok: true } as unknown) : ({ planDigest: "a".repeat(64), actions: [], planned: input }), apply: async () => ({ applicationId: "application-1", plan: { planDigest: "a".repeat(64), actions: [] } }), rollback: async () => ({ rolledBack: true }), doctor: async () => ({ ok: true, findings: [] }) },
       });
       const a = makeClient(credA, "cache-a"); const b = makeClient(credB, "cache-b"); clients.push(a, b);
       await mkdir(path.join(root, "store/shared/a"), { recursive: true });
@@ -79,6 +145,9 @@ describe("Hub peer protocol", () => {
       await waitFor(() => updateSeen);
       await waitFor(async () => (await readFile(path.join(root, "cache-b/shared/config.json"), "utf8")).includes("shared"));
 
+      const invalidMachine = await fetch(new URL("/api/hub/peers/bad%21/rpc", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ method: "plan" }) });
+      expect(invalidMachine.status).toBe(400); expect(await invalidMachine.json()).toEqual({ error: "invalid machine id", code: "invalid_machine_id" });
+
       const vaultEnvelope = JSON.stringify({ version: 1, ciphertext: "opaque-ciphertext" });
       const emptyVault = await (await fetch(new URL("/api/sync/vault?machine=peer-a", hubUrl), { headers: { authorization: `Bearer ${credA.token}` } })).json() as { vaultRevision: string };
       expect(emptyVault.vaultRevision).toBe("empty");
@@ -95,6 +164,10 @@ describe("Hub peer protocol", () => {
         expect(response.ok).toBe(true);
         expect(await response.json()).toHaveProperty("ok", true);
       }
+      malformedPlan = true;
+      const malformed = await fetch(new URL("/api/hub/peers/peer-a/rpc", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ method: "plan" }) });
+      expect(malformed.status).toBe(502); expect(await malformed.json()).toEqual({ error: "malformed peer response", code: "malformed_peer_response" });
+      malformedPlan = false;
 
       let active = 0; let maxActive = 0;
       await Promise.all([

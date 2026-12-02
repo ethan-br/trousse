@@ -234,6 +234,8 @@ export type PathSnapshot =
       readonly kind: "dir";
       readonly files: Readonly<Record<string, FileSnapshot>>;
       readonly dirs: readonly string[];
+      readonly mode?: number;
+      readonly dirModes?: Readonly<Record<string, number>>;
     };
 
 const fileSnapshot = async (filePath: string): Promise<FileSnapshot> => {
@@ -257,6 +259,7 @@ const walkDirectory = async (
   relative: string,
   files: Record<string, FileSnapshot>,
   dirs: string[],
+  dirModes: Record<string, number>,
 ): Promise<void> => {
   const current = relative === "" ? root : path.join(root, ...relative.split("/"));
   const entries = await fs.readdir(current, { withFileTypes: true });
@@ -271,7 +274,13 @@ const walkDirectory = async (
     }
     if (entry.isDirectory()) {
       dirs.push(entryRelative);
-      await walkDirectory(root, entryRelative, files, dirs);
+      Object.defineProperty(dirModes, entryRelative, {
+        value: (await fs.lstat(entryPath)).mode & 0o777,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      await walkDirectory(root, entryRelative, files, dirs, dirModes);
       continue;
     }
     if (entry.isFile()) {
@@ -310,8 +319,9 @@ export const snapshotPath = async (targetPath: string): Promise<PathSnapshot | n
     if (stats.isDirectory()) {
       const files = Object.create(null) as Record<string, FileSnapshot>;
       const dirs: string[] = [];
-      await walkDirectory(targetPath, "", files, dirs);
-      return { kind: "dir", files, dirs };
+      const dirModes = Object.create(null) as Record<string, number>;
+      await walkDirectory(targetPath, "", files, dirs, dirModes);
+      return { kind: "dir", files, dirs, mode: stats.mode & 0o777, dirModes };
     }
     throw new StorageError({ message: "unsupported file type", path: targetPath });
   } catch (error) {
@@ -373,6 +383,14 @@ const validateSnapshotTree = (snapshot: Extract<PathSnapshot, { kind: "dir" }>):
 
   for (const dir of snapshot.dirs) register(dir, "dir");
   for (const file of Object.keys(snapshot.files)) register(file, "file");
+  if (snapshot.dirModes !== undefined) {
+    for (const key of Object.keys(snapshot.dirModes)) {
+      const mode = snapshot.dirModes[key];
+      if (!isPortableRelativePath(key) || !snapshot.dirs.includes(key) || typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0o777) {
+        throw new StorageError({ message: `unsafe directory mode path in snapshot: ${key}`, path: key });
+      }
+    }
+  }
 
   // A file cannot also be an ancestor directory of another entry.
   for (const [normalized, entry] of seen) {
@@ -389,8 +407,31 @@ const validateSnapshotTree = (snapshot: Extract<PathSnapshot, { kind: "dir" }>):
   }
 };
 
+const makeWritableForRemoval = async (targetPath: string): Promise<void> => {
+  if (process.platform === "win32") return;
+  let stats;
+  try {
+    stats = await fs.lstat(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (stats.isSymbolicLink() || !stats.isDirectory()) return;
+  const currentMode = stats.mode & 0o777;
+  if ((currentMode & 0o700) !== 0o700) {
+    await fs.chmod(targetPath, currentMode | 0o700);
+  }
+  const entries = await fs.readdir(targetPath, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      await makeWritableForRemoval(path.join(targetPath, entry.name));
+    }
+  }
+};
+
 const removeIfPresent = async (targetPath: string): Promise<void> => {
   try {
+    await makeWritableForRemoval(targetPath);
     await fs.rm(targetPath, { recursive: true, force: true });
   } catch (error) {
     throw new StorageError({ message: "failed to remove path", path: targetPath, cause: error });
@@ -433,6 +474,14 @@ export const restoreSnapshot = async (targetPath: string, snapshot: PathSnapshot
         Buffer.from(file.bytes, "base64"),
         file.mode,
       );
+    }
+    if (process.platform !== "win32") {
+      const directories = [...snapshot.dirs].sort((left, right) => right.split("/").length - left.split("/").length);
+      for (const dir of directories) {
+        const mode = snapshot.dirModes?.[dir];
+        if (typeof mode === "number") await fs.chmod(path.join(staged, ...dir.split("/")), mode);
+      }
+      if (typeof snapshot.mode === "number") await fs.chmod(staged, snapshot.mode);
     }
     try { await fs.rename(targetPath, displaced); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -658,9 +707,9 @@ const collectFiles = async (
 };
 
 /**
- * Deterministic revision over the shared layer and, optionally, one machine
- * layer. Git metadata and sync conflict copies never influence the result, and
- * hashing is completely independent of the local OS hostname.
+ * Deterministic revision over the shared layer and either every configured
+ * machine layer or one selected machine layer. Git metadata and sync conflict
+ * copies never influence the result.
  */
 export const computeStoreRevision = async (storeRoot: string, machineId?: string): Promise<string> => {
   if (machineId !== undefined && !ID_PATTERN.test(machineId)) {
@@ -669,7 +718,7 @@ export const computeStoreRevision = async (storeRoot: string, machineId?: string
 
   const guard = await containRoot(storeRoot);
   const configuredMachinesLower = await listConfiguredMachines(guard);
-  const scopes = machineId === undefined ? ["shared"] : ["shared", `machines/${machineId}`];
+  const scopes = machineId === undefined ? ["shared", ...[...configuredMachinesLower].sort().map((id) => `machines/${id}`)] : ["shared", `machines/${machineId}`];
   const hash = createHash("sha256");
 
   for (const scope of scopes) {

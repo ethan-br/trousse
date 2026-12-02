@@ -97,14 +97,15 @@ const loadVaultUnlocked = async (vaultPath: string, key: Uint8Array | string): P
   catch { throw new VaultLockedError({ message: "Vault is locked or its contents are invalid" }); }
 };
 export const loadVault = (vaultPath: string, key: Uint8Array | string): Promise<LoadedVault> => withVaultLock(vaultPath, () => loadVaultUnlocked(vaultPath, key));
-const saveVaultUnlocked = async (vaultPath: string, key: Uint8Array | string, payload: VaultPayload, options: { expectedRevision?: number; vaultId?: string } = {}): Promise<LoadedVault> => {
+const saveVaultUnlocked = async (vaultPath: string, key: Uint8Array | string, payload: VaultPayload, options: { expectedRevision?: number; vaultId?: string } = {}): Promise<LoadedVault & { envelopeJson: string }> => {
   let revision = 0; let vaultId = options.vaultId ?? randomBytes(16).toString("hex");
   try { const prior = await loadVaultUnlocked(vaultPath, key); revision = prior.revision; vaultId = options.vaultId ?? prior.vaultId; }
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
   if (options.expectedRevision !== undefined && revision !== options.expectedRevision) throw new VaultLockedError({ message: "Vault revision conflict" });
   const envelope = await encryptVaultPayload(key, payload, { vaultId, revision: revision + 1 });
-  await atomicWriteFile(path.resolve(vaultPath), `${JSON.stringify(envelope, null, 2)}\n`, 0o600);
-  return { payload: safePayload(payload), revision: envelope.revision, vaultId, updatedAt: envelope.updatedAt };
+  const envelopeJson = `${JSON.stringify(envelope, null, 2)}\n`;
+  await atomicWriteFile(path.resolve(vaultPath), envelopeJson, 0o600);
+  return { payload: safePayload(payload), revision: envelope.revision, vaultId, updatedAt: envelope.updatedAt, envelopeJson };
 };
 export const saveVault = (vaultPath: string, key: Uint8Array | string, payload: VaultPayload, options: { expectedRevision?: number; vaultId?: string } = {}): Promise<LoadedVault> => withVaultLock(vaultPath, () => saveVaultUnlocked(vaultPath, key, payload, options));
 export interface VaultApi {
@@ -115,11 +116,20 @@ export interface VaultApi {
   readonly getOAuthToken: (id: string) => Effect.Effect<OAuthTokenRecord | undefined, VaultLockedError>;
   readonly setOAuthToken: (id: string, token: OAuthTokenRecord) => Effect.Effect<void, VaultLockedError>;
   readonly updateOAuthTokenIf: (id: string, expected: OAuthTokenRecord, token: OAuthTokenRecord) => Effect.Effect<OAuthTokenRecord | undefined, VaultLockedError>;
+  readonly updateOAuthTokenIfWithEnvelope?: (id: string, expected: OAuthTokenRecord, token: OAuthTokenRecord) => Effect.Effect<{ token: OAuthTokenRecord; envelopeJson?: string } | undefined, VaultLockedError>;
+  readonly commitOAuthTokenFromEnvelope?: (id: string, expected: OAuthTokenRecord, token: OAuthTokenRecord, authoritativeEnvelope: string | null, commit: (envelopeJson: string) => Promise<void>) => Promise<{ token: OAuthTokenRecord; replaced: boolean }>;
   readonly deleteOAuthToken: (id: string) => Effect.Effect<void, VaultLockedError>;
   readonly listOAuthMcps: () => Effect.Effect<readonly string[], VaultLockedError>;
 }
 export class VaultService extends Context.Tag("@trousse/proxy/VaultService")<VaultService, VaultApi>() {}
 export const makeVaultService = (vaultPath: string, key: Uint8Array | string): VaultApi => {
+  const sameOAuthToken = (current: OAuthTokenRecord, expected: OAuthTokenRecord): boolean => current.accessToken === expected.accessToken
+    && current.refreshToken === expected.refreshToken && current.tokenType === expected.tokenType && current.expiresAt === expected.expiresAt
+    && current.scope === expected.scope && current.clientId === expected.clientId && current.clientSecret === expected.clientSecret
+    && current.tokenEndpoint === expected.tokenEndpoint && current.resource === expected.resource
+    && current.authorizationEndpoint === expected.authorizationEndpoint && current.registrationMode === expected.registrationMode
+    && current.updatedAt === expected.updatedAt;
+  let api!: VaultApi;
   const mutate = (fn: (p: { secrets: Record<string, string>; oauth: Record<string, OAuthTokenRecord> }) => void) => Effect.tryPromise({ try: async () => {
     await withVaultLock(vaultPath, async () => {
       let existing: LoadedVault;
@@ -129,7 +139,7 @@ export const makeVaultService = (vaultPath: string, key: Uint8Array | string): V
     });
   }, catch: () => new VaultLockedError({ message: "Vault operation failed" }) });
   const read = Effect.tryPromise({ try: () => loadVault(vaultPath, key), catch: () => new VaultLockedError({ message: "Vault operation failed" }) });
-  return {
+  api = {
     getSecret: (n) => read.pipe(Effect.map((v) => v.payload.secrets[n])),
     setSecret: (n, v) => mutate((p) => { p.secrets[n] = v; }),
     deleteSecret: (n) => mutate((p) => { delete p.secrets[n]; }),
@@ -161,8 +171,47 @@ export const makeVaultService = (vaultPath: string, key: Uint8Array | string): V
       await saveVaultUnlocked(vaultPath, key, payload, { expectedRevision: existing.revision, vaultId: existing.vaultId });
       return next;
     }), catch: () => new VaultLockedError({ message: "Vault operation failed" }) }),
+    updateOAuthTokenIfWithEnvelope: (n, expected, next) => Effect.tryPromise({ try: async () => withVaultLock(vaultPath, async () => {
+      let existing: LoadedVault;
+      try { existing = await loadVaultUnlocked(vaultPath, key); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw e; }
+      const current = existing.payload.oauth[n];
+      if (!current) return undefined;
+      if (!sameOAuthToken(current, expected)) return { token: current };
+      const payload = safePayload(existing.payload) as { secrets: Record<string, string>; oauth: Record<string, OAuthTokenRecord> };
+      payload.oauth[n] = next;
+      const saved = await saveVaultUnlocked(vaultPath, key, payload, { expectedRevision: existing.revision, vaultId: existing.vaultId });
+      return { token: next, envelopeJson: saved.envelopeJson };
+    }), catch: () => new VaultLockedError({ message: "Vault operation failed" }) }),
+    commitOAuthTokenFromEnvelope: async (n, expected, token, authoritativeEnvelope, commit) => withVaultLock(vaultPath, async () => {
+      let payload: VaultPayload = { secrets: Object.create(null), oauth: Object.create(null) };
+      let revision = 0; let vaultId = randomBytes(16).toString("hex");
+      if (authoritativeEnvelope !== null) {
+        const envelope = Schema.decodeUnknownSync(VaultEncryptedEnvelope, strict)(JSON.parse(authoritativeEnvelope));
+        payload = await decryptVaultPayload(key, envelope); revision = envelope.revision; vaultId = envelope.vaultId;
+      }
+      const current = payload.oauth[n];
+      if (!current) {
+        if (authoritativeEnvelope === null) await fs.rm(path.resolve(vaultPath), { force: true });
+        else await atomicWriteFile(path.resolve(vaultPath), authoritativeEnvelope, 0o600);
+        throw new VaultLockedError({ message: "OAuth token was removed on Hub during refresh" });
+      }
+      if (!sameOAuthToken(current, expected)) {
+        if (authoritativeEnvelope === null) throw new VaultLockedError({ message: "OAuth token was removed on Hub during refresh" });
+        await atomicWriteFile(path.resolve(vaultPath), authoritativeEnvelope, 0o600);
+        return { token: current, replaced: true };
+      }
+      const nextPayload = safePayload(payload) as { secrets: Record<string, string>; oauth: Record<string, OAuthTokenRecord> };
+      nextPayload.oauth[n] = token;
+      const encrypted = await encryptVaultPayload(key, nextPayload, { vaultId, revision: revision + 1 });
+      const envelopeJson = `${JSON.stringify(encrypted, null, 2)}\n`;
+      await atomicWriteFile(path.resolve(vaultPath), envelopeJson, 0o600);
+      await commit(envelopeJson);
+      return { token, replaced: false };
+    }),
     deleteOAuthToken: (n) => mutate((p) => { delete p.oauth[n]; }),
     listOAuthMcps: () => read.pipe(Effect.map((v) => Object.keys(v.payload.oauth))),
   };
+  return api;
 };
 export const VaultLive = (vaultPath: string, key: Uint8Array | string) => Layer.succeed(VaultService, makeVaultService(vaultPath, key));

@@ -1,4 +1,4 @@
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { chmodSync } from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
@@ -34,12 +34,14 @@ export class HubDatabase {
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS owner_auth (id INTEGER PRIMARY KEY CHECK(id = 1), salt TEXT NOT NULL, hash TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS hub_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS web_sessions (token_hash TEXT PRIMARY KEY, csrf_hash TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS invite_tokens (token_hash TEXT PRIMARY KEY, machine_id TEXT, expires_at TEXT NOT NULL, used_at TEXT, revoked_at TEXT);
       CREATE TABLE IF NOT EXISTS peers (machine_id TEXT PRIMARY KEY, label TEXT NOT NULL, token_hash TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT, last_seen_at TEXT, applied_revision TEXT, drift_summary_json TEXT, online INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS revisions (id INTEGER PRIMARY KEY AUTOINCREMENT, revision TEXT NOT NULL, actor TEXT NOT NULL, summary TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS oauth_leases (mcp_id TEXT PRIMARY KEY, lease_token TEXT NOT NULL, holder_machine_id TEXT NOT NULL, expires_at TEXT NOT NULL);
     `);
+    this.db.query("INSERT OR IGNORE INTO hub_meta(key,value) VALUES('server_secret',?)").run(randomBytes(32).toString("hex"));
   }
 
   close(): void { this.db.close(); }
@@ -59,10 +61,26 @@ export class HubDatabase {
   hasOwner(): boolean { return this.db.query("SELECT 1 AS value FROM owner_auth WHERE id=1").get() !== null; }
 
   createSession(ttlMs = 30 * 24 * 60 * 60 * 1000): { token: string; csrfToken: string; expiresAt: string } {
-    const sessionToken = token(); const csrfToken = token(24); const now = this.now();
+    const sessionToken = token(); const csrfToken = this.deriveCsrf(sessionToken); const now = this.now();
     const expiresAt = new Date(now + ttlMs).toISOString();
     this.db.query("INSERT INTO web_sessions(token_hash,csrf_hash,created_at,expires_at) VALUES(?,?,?,?)").run(sha256(sessionToken), sha256(csrfToken), new Date(now).toISOString(), expiresAt);
     return { token: sessionToken, csrfToken, expiresAt };
+  }
+
+  private deriveCsrf(sessionToken: string): string {
+    const row = this.db.query("SELECT value FROM hub_meta WHERE key='server_secret'").get() as { value: string } | null;
+    if (row === null) throw new Error("Hub server secret is missing");
+    return createHmac("sha256", Buffer.from(row.value, "hex")).update(sessionToken).digest("base64url");
+  }
+
+  getSessionCsrfToken(sessionToken: string): string | null {
+    if (!this.verifySession(sessionToken)) return null;
+    const csrfToken = this.deriveCsrf(sessionToken);
+    const row = this.db.query("SELECT csrf_hash FROM web_sessions WHERE token_hash=?").get(sha256(sessionToken)) as { csrf_hash: string } | null;
+    if (row === null) return null;
+    const csrfHash = sha256(csrfToken);
+    if (!fixedEqual(csrfHash, row.csrf_hash)) this.db.query("UPDATE web_sessions SET csrf_hash=? WHERE token_hash=?").run(csrfHash, sha256(sessionToken));
+    return csrfToken;
   }
 
   verifySession(sessionToken: string, csrfToken?: string): boolean {

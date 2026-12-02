@@ -1,12 +1,15 @@
 import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { atomicWriteFile, StorageError } from "@trousse/core";
+import { applyPlan, atomicWriteFile, containRoot, planMachine, rollbackApplication, runDoctor, StorageError, type EngineContext } from "@trousse/core";
 import { acquireFileLock, startHttpProxy, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
+import type { RefreshLease } from "@trousse/proxy";
+import { HubPeerClient, type HubPeerClientOptions } from "@trousse/sync";
+import type { VaultApi } from "@trousse/proxy";
 
-export interface DaemonOptions extends Omit<HttpProxyOptions, "loopbackToken"> { readonly stateDir: string; readonly proxyToken?: string; readonly beforeStart?: () => Promise<void>; readonly afterStop?: () => Promise<void>; readonly protectStateFile?: (path: string) => Promise<void>; readonly drainTimeoutMs?: number }
+export interface DaemonOptions extends Omit<HttpProxyOptions, "loopbackToken"> { readonly stateDir: string; readonly proxyToken?: string; readonly hub?: HubPeerClientOptions; readonly engineContext?: EngineContext; readonly beforeStart?: () => Promise<void>; readonly afterStop?: () => Promise<void>; readonly protectStateFile?: (path: string) => Promise<void>; readonly drainTimeoutMs?: number }
 export interface DaemonHandle { readonly port: number; readonly proxyToken: string; readonly statePath: string; stop(): Promise<void> }
-const protectWindowsState = async (dirPath: string) => {
+export const protectWindowsState = async (dirPath: string) => {
   const script = [
     "$ErrorActionPreference = 'Stop'",
     "$p = [Console]::In.ReadLine()",
@@ -33,6 +36,7 @@ export class TrousseDaemon {
   private handle?: DaemonHandle;
   private lifecycle: Promise<void> = Promise.resolve();
   private stateLockHandle?: FileLockHandle;
+  private peerClient?: HubPeerClient;
   constructor(private readonly options: DaemonOptions) {}
   private serialize<T>(fn: () => Promise<T>): Promise<T> { const result = this.lifecycle.then(fn); this.lifecycle = result.then(() => undefined, () => undefined); return result; }
   start(): Promise<DaemonHandle> { return this.serialize(() => this.startUnlocked()); }
@@ -47,11 +51,36 @@ export class TrousseDaemon {
       throw error;
     }
     const proxyToken = this.options.proxyToken ?? randomBytes(32).toString("base64url");
-    let server: ReturnType<typeof startHttpProxy>; try { server=startHttpProxy({ ...this.options, loopbackToken: proxyToken }); } catch(error) { await this.releaseStateLock(); throw error; } const statePath = path.join(this.options.stateDir, "daemon.json"); const port = server.port ?? this.options.proxyPort ?? 0;
+    let server: ReturnType<typeof startHttpProxy> | undefined;
     try {
+      if (this.options.hub) {
+        const hub = this.options.hub;
+        const context = this.options.engineContext ?? { storeRoot: hub.cachePath, stateDir: this.options.stateDir, machineId: hub.machineId };
+        this.peerClient = new HubPeerClient({ ...hub, onRpc: {
+          plan: async () => planMachine(context),
+          apply: async (input) => {
+            if (!input || typeof input !== "object" || Array.isArray(input)) throw Object.assign(new Error("apply input must be an object"), { code: "invalid_input" });
+            const body = input as { expectedPlanDigest?: unknown; force?: unknown };
+            if (body.force !== undefined && typeof body.force !== "boolean") throw Object.assign(new Error("force must be a boolean"), { code: "invalid_input" });
+            const digest = typeof body.expectedPlanDigest === "string" ? body.expectedPlanDigest.trim() : "";
+            if (body.force !== true && !digest) throw Object.assign(new Error("expectedPlanDigest is required unless force is true"), { code: "invalid_input" });
+            if (body.force !== true && !/^[a-f0-9]{64}$/i.test(digest)) throw Object.assign(new Error("expectedPlanDigest must be a SHA-256 digest"), { code: "invalid_input" });
+            return applyPlan(context, { expectedPlanDigest: body.force === true ? undefined : digest, force: body.force === true });
+          },
+          rollback: async (input) => { const body = input as { applicationId: string }; await rollbackApplication(context, body.applicationId); return { rolledBack: true }; },
+          doctor: async () => runDoctor(context),
+          ...hub.onRpc,
+        } });
+        this.peerClient.start();
+      }
+      server = startHttpProxy({ ...this.options, refreshLease: this.peerClient ? createHubRefreshLease(this.peerClient, this.options.vault) : this.options.refreshLease, loopbackToken: proxyToken });
+      const statePath = path.join(this.options.stateDir, "daemon.json"); const port = server.port ?? this.options.proxyPort ?? 0;
       await atomicWriteFile(statePath, `${JSON.stringify({ pid: process.pid, port, proxyToken, startedAt: new Date().toISOString() }, null, 2)}\n`, 0o600);
-    } catch (error) { await server.stop(true); await this.releaseStateLock(); throw error; }
-    this.activeServer = server; const handle: DaemonHandle = { port, proxyToken, statePath, stop: () => this.stop() }; this.handle = handle; return handle;
+      this.activeServer = server; const handle: DaemonHandle = { port, proxyToken, statePath, stop: () => this.stop() }; this.handle = handle; return handle;
+    } catch (error) {
+      if (server) await server.stop(true).catch(() => undefined);
+      await this.peerClient?.stop(); this.peerClient = undefined; await this.releaseStateLock(); throw error;
+    }
     });
   }
   private async releaseStateLock(){const handle=this.stateLockHandle;this.stateLockHandle=undefined;if(handle)await handle.release();}
@@ -66,8 +95,36 @@ export class TrousseDaemon {
       try { drained = await Promise.race([active.stop(false).then(() => true, () => false), new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), this.options.drainTimeoutMs ?? 5000); })]); } catch { drained = false; }
       if (timer) clearTimeout(timer); if (!drained) { try { await active.stop(true); } catch { /* shutdown still removes persistent state */ } }
     }
+    await this.peerClient?.stop(); this.peerClient = undefined;
     try { await fs.rm(handle.statePath, { force: true }); await this.options.afterStop?.(); } finally { await this.releaseStateLock(); }
   }
   private activeServer?: ReturnType<typeof startHttpProxy>;
 }
 export const startTrousseDaemon = (options: DaemonOptions): Promise<DaemonHandle> => new TrousseDaemon(options).start();
+
+export const createHubRefreshLease = (client: HubPeerClient, vault?: VaultApi): RefreshLease => ({
+  acquire: (mcpId) => client.acquireOAuthLease(mcpId),
+  release: (mcpId, leaseToken) => client.releaseOAuthLease(mcpId, leaseToken),
+  withLease: (mcpId, fn) => client.withOAuthRefreshLease(mcpId, async lease => fn({
+    signal: lease.signal,
+    beforeRefresh: async () => {},
+    afterCommit: async (envelopeJson, committed) => {
+      if (!envelopeJson || !committed) return;
+      const vaultPath = path.join(client.options.cachePath, "vault", "vault.enc.json");
+      if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
+      try { await lease.commitVault(envelopeJson); }
+      catch (error) {
+        if (!vault || !(error instanceof Error) || !error.message.includes("(409)")) throw error;
+        const authoritative = await client.pullVaultState(lease.signal);
+        const guard = await containRoot(client.options.cachePath);
+        await guard.assertContained(vaultPath);
+        if (!vault.commitOAuthTokenFromEnvelope) throw error;
+        const outcome = await vault.commitOAuthTokenFromEnvelope(mcpId, committed.expected, committed.token, authoritative.envelope, async retryEnvelope => {
+          if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
+          await lease.commitVault(retryEnvelope, authoritative.revision);
+        });
+        if (outcome.replaced) return outcome.token;
+      }
+    },
+  })),
+});

@@ -1,6 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { isAlias, isMap, isScalar, parseDocument, type Document } from "yaml";
+import { isAlias, isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import { ValidationError } from "./errors";
 import {
   ADAPTER_IDS,
@@ -342,7 +342,7 @@ const validateMcpSpec = (id: string, adapter: AdapterId, spec: EffectiveMcp): vo
 /* Skill files                                                                */
 /* -------------------------------------------------------------------------- */
 
-export type FrontmatterValue = string | Readonly<Record<string, string>>;
+export type FrontmatterValue = string | boolean | readonly string[] | Readonly<Record<string, string>>;
 
 const setOwn = <T>(record: Record<string, T>, key: string, value: T): void => {
   Object.defineProperty(record, key, {
@@ -442,12 +442,22 @@ export const parseFrontmatter = (text: string): Record<string, FrontmatterValue>
       continue;
     }
 
-    if (!isScalar(valueNode) || typeof valueNode.value !== "string") {
+    if (isSeq(valueNode) && !["name", "description", "license", "compatibility", "metadata"].includes(key)) {
+      const items: string[] = [];
+      for (const item of valueNode.items) {
+        const scalar = resolveYamlNode(document, item);
+        if (!isScalar(scalar) || typeof scalar.value !== "string") throw new ValidationError({ message: `SKILL.md frontmatter field "${key}" must be a sequence of strings` });
+        items.push(scalar.value);
+      }
+      setOwn(fields, key, items);
+      continue;
+    }
+    if (!isScalar(valueNode) || (typeof valueNode.value !== "string" && !(typeof valueNode.value === "boolean" && !["name", "description", "license", "compatibility"].includes(key)))) {
       throw new ValidationError({
         message: `SKILL.md frontmatter field "${key}" must be a string`,
       });
     }
-    setOwn(fields, key, valueNode.value.trim());
+    setOwn(fields, key, typeof valueNode.value === "string" ? valueNode.value.trim() : valueNode.value);
   }
 
   return fields;
