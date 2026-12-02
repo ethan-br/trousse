@@ -117,8 +117,15 @@ export const codexAdapter: HarnessAdapter = {
       throw new AdapterParseError({ adapter: "codex", path: configPath, message: `invalid TOML config${where}` });
     }
   },
-  encodeMcp: (_id, config: McpConfig) => config.url !== undefined
-    ? { url: config.url, http_headers: config.headers ?? {}, env_http_headers: config.header_refs ?? {}, bearer_token_env_var: config.bearer_env }
-    : { command: config.command, args: config.args ?? [], env: config.env ?? {}, env_vars: config.env_refs ?? [], cwd: config.cwd },
+  encodeMcp: (_id, config: McpConfig) => {
+    if (config.url === undefined) return { command: config.command, args: config.args ?? [], env: config.env ?? {}, env_vars: config.env_refs ?? [], cwd: config.cwd };
+    const remote: Record<string, unknown> = {
+      url: config.url,
+      http_headers: config.headers ?? {},
+      env_http_headers: config.header_refs ?? {},
+    };
+    if (config.bearer_env) remote["bearer_token_env_var"] = config.bearer_env;
+    return remote;
+  },
   decodeMcp: (_id, value) => mcpFromNative(_id, value),
 };

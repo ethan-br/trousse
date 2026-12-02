@@ -7,7 +7,7 @@ import { Effect } from "effect";
 import {
   adoptItems, applyPlan, atomicWriteFile, canonicalJsonString, discoverTargets, exportBundle,
   importBundle, importFromFleet, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
-  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, containRoot, type EngineContext,
+  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, containRoot, DEFAULT_PROXY_PORT, readProxyEndpoint, type EngineContext,
 } from "@trousse/core";
 import { TrousseDaemon, createUiHandler, generateServiceManifest, protectWindowsState, recoverPendingUiTransactions, startLocalUiServer } from "@trousse/daemon";
 import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService } from "@trousse/proxy";
@@ -194,8 +194,9 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
   if (args.command === "daemon") {
     const action = args.positional[0] ?? "status"; const statePath = path.join(stateDir, "daemon.json");
     if (action === "status" || action === "stop") { try { const state = JSON.parse(await fs.readFile(statePath, "utf8")) as { pid: number; port: number; proxyToken: string; startedAt: string }; let alive = false; try { process.kill(state.pid, 0); alive = true; } catch {} let identity = false; if (alive && typeof state.proxyToken === "string") { const response = await fetch(`http://127.0.0.1:${state.port}/__trousse/identity`, { headers: { authorization: `Bearer ${state.proxyToken}` }, signal: AbortSignal.timeout(1500) }).catch(() => undefined); identity = Boolean(response?.ok && (await response.json().catch(() => ({})) as { pid?: number }).pid === state.pid); } if (action === "stop") { if (identity) process.kill(state.pid, "SIGTERM"); print(args, { stopped: identity }); } else print(args, { running: identity, pid: identity ? state.pid : null, port: identity ? state.port : null, startedAt: identity ? state.startedAt : null, statePath }); } catch { print(args, action === "stop" ? { stopped: false } : { running: false, pid: null, port: null, startedAt: null, statePath }); } return true; }
+    const daemonPort = typeof args.options.port === "string" ? port : (await readProxyEndpoint(stateDir))?.port ?? DEFAULT_PROXY_PORT;
     const compiled = (process.argv[1] ?? "").startsWith("/$bunfs/") || !["bun", "bun.exe"].includes(path.basename(process.execPath).toLowerCase());
-    const command = compiled ? [process.execPath, "daemon", "start", "--store", storeRoot, "--state-dir", stateDir, "--machine", machineId, "--port", String(port || 0)] : [process.execPath, process.argv[1] ?? "trousse", "daemon", "start", "--store", storeRoot, "--state-dir", stateDir, "--machine", machineId, "--port", String(port || 0)];
+    const command = compiled ? [process.execPath, "daemon", "start", "--store", storeRoot, "--state-dir", stateDir, "--machine", machineId, "--port", String(daemonPort)] : [process.execPath, process.argv[1] ?? "trousse", "daemon", "start", "--store", storeRoot, "--state-dir", stateDir, "--machine", machineId, "--port", String(daemonPort)];
     const manifest = generateServiceManifest({ command });
     if (action === "install") { if (args.options["dry-run"] === true) { print(args, { command, manifest: manifest.contents }); return true; } await fs.mkdir(path.dirname(manifest.path), { recursive: true }); await atomicWriteFile(manifest.path, manifest.contents, 0o600); for (const cmd of manifest.installCommands) await runServiceCommand(cmd); print(args, { installed: manifest.path }); return true; }
     if (action === "uninstall") { for (const cmd of manifest.uninstallCommands) await runServiceCommand(cmd).catch(() => undefined); await fs.rm(manifest.path, { force: true }); print(args, { uninstalled: true }); return true; }
@@ -204,7 +205,7 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     const storedCredentials = await readJsonIfPresent(path.join(stateDir, "hub-credentials.json")) as { hubUrl: string; machineId: string; token: string } | undefined;
     const sync = savedMachine?.sync;
     const credentials = storedCredentials ?? (sync?.mode === "hub" && sync.machineToken ? { hubUrl: sync.hubUrl, machineId, token: sync.machineToken } : undefined);
-    const daemon = new TrousseDaemon({ stateDir, mcps: async () => { const scope = await resolveScope(storeRoot, machineId); return Object.fromEntries(Object.entries(scope.mcps).filter(([, item]) => item.enabled).map(([id, item]) => [id, item.config])); }, vault: vault.api, proxyPort: port || 0, hub: credentials ? { ...credentials, cachePath: storeRoot } : undefined });
+    const daemon = new TrousseDaemon({ stateDir, mcps: async () => { const scope = await resolveScope(storeRoot, machineId); return Object.fromEntries(Object.entries(scope.mcps).filter(([, item]) => item.enabled).map(([id, item]) => [id, item.config])); }, vault: vault.api, proxyPort: daemonPort, hub: credentials ? { ...credentials, cachePath: storeRoot } : undefined });
     const handle = await daemon.start(); print(args, { running: true, port: handle.port, statePath: handle.statePath }); await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await daemon.stop(); return true;
   }
   if (args.command === "vault") {

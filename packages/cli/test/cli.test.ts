@@ -58,6 +58,31 @@ test("init preflights all directory destinations before creating shared skills",
 });
 
 
+test("daemon install defaults to the persisted proxy port or 3142", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-daemon-port-"));
+  try {
+    const store = path.join(directory, "store");
+    const state = path.join(directory, "state");
+    const fresh = await runCli(["--store", store, "--state-dir", state, "--json", "daemon", "install", "--dry-run"]);
+    expect(fresh.code).toBe(0);
+    const freshCommand = (JSON.parse(fresh.stdout) as { command: string[] }).command;
+    expect(freshCommand[freshCommand.indexOf("--port") + 1]).toBe("3142");
+    await fs.mkdir(state, { recursive: true });
+    await fs.writeFile(path.join(state, "proxy.json"), `${JSON.stringify({ port: 32111, proxyToken: "persisted-token-value" })}\n`);
+    const persisted = await runCli(["--store", store, "--state-dir", state, "--json", "daemon", "install", "--dry-run"]);
+    const persistedCommand = (JSON.parse(persisted.stdout) as { command: string[] }).command;
+    expect(persistedCommand[persistedCommand.indexOf("--port") + 1]).toBe("32111");
+    const explicit = await runCli(["--store", store, "--state-dir", state, "--port", "4050", "--json", "daemon", "install", "--dry-run"]);
+    const explicitCommand = (JSON.parse(explicit.stdout) as { command: string[] }).command;
+    expect(explicitCommand[explicitCommand.indexOf("--port") + 1]).toBe("4050");
+    const ephemeral = await runCli(["--store", store, "--state-dir", state, "--port", "0", "--json", "daemon", "install", "--dry-run"]);
+    const ephemeralCommand = (JSON.parse(ephemeral.stdout) as { command: string[] }).command;
+    expect(ephemeralCommand[ephemeralCommand.indexOf("--port") + 1]).toBe("0");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("CLI rejects invalid arguments and formats inline JSON errors", async () => {
   const unknown = await runCli(["--unknown", "init"]);
   expect(unknown.code).toBe(2);

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { applyPlan, atomicWriteFile, containRoot, planMachine, rollbackApplication, runDoctor, StorageError, type EngineContext } from "@trousse/core";
+import { applyPlan, atomicWriteFile, containRoot, planMachine, protectStateDirectory, readProxyEndpoint, rollbackApplication, runDoctor, StorageError, tryCreateProxyEndpoint, writeProxyEndpoint, type EngineContext } from "@trousse/core";
 import { acquireFileLock, startHttpProxy, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
 import type { RefreshLease } from "@trousse/proxy";
 import { HubPeerClient, type HubPeerClientOptions } from "@trousse/sync";
@@ -9,26 +9,8 @@ import type { VaultApi } from "@trousse/proxy";
 
 export interface DaemonOptions extends Omit<HttpProxyOptions, "loopbackToken"> { readonly stateDir: string; readonly proxyToken?: string; readonly hub?: HubPeerClientOptions; readonly engineContext?: EngineContext; readonly beforeStart?: () => Promise<void>; readonly afterStop?: () => Promise<void>; readonly protectStateFile?: (path: string) => Promise<void>; readonly drainTimeoutMs?: number }
 export interface DaemonHandle { readonly port: number; readonly proxyToken: string; readonly statePath: string; stop(): Promise<void> }
-export const protectWindowsState = async (dirPath: string) => {
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    "$p = [Console]::In.ReadLine()",
-    "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User",
-    "$acl = [IO.Directory]::GetAccessControl($p, [Security.AccessControl.AccessControlSections]::Access)",
-    "$acl.SetAccessRuleProtection($true, $false)",
-    "foreach ($existing in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { [void]$acl.RemoveAccessRuleSpecific($existing) }",
-    "$inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit",
-    "$prop = [Security.AccessControl.PropagationFlags]::None",
-    "$rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, [Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [Security.AccessControl.AccessControlType]::Allow)",
-    "$acl.SetAccessRule($rule)",
-    "[IO.Directory]::SetAccessControl($p, $acl)",
-  ].join("; ");
-  const proc = Bun.spawn(
-    ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-    { stdin: Buffer.from(`${dirPath}\n`), stdout: "ignore", stderr: "pipe" },
-  );
-  const [stderr, code] = await Promise.all([proc.stderr.text(), proc.exited]);
-  if (code !== 0) throw new StorageError({ message: `Could not protect daemon state ACL${stderr.trim() ? `: ${stderr.trim()}` : ""}`, path: dirPath });
+export const protectWindowsState = async (dirPath: string): Promise<void> => {
+  await protectStateDirectory(dirPath);
 };
 const pathLocks = new Map<string, Promise<void>>();
 const stateLock = async <T>(dir:string, fn:()=>Promise<T>):Promise<T>=>{await fs.mkdir(dir,{recursive:true,mode:0o700});const key=await fs.realpath(dir);const prev=pathLocks.get(key)??Promise.resolve();let done!:()=>void;const gate=new Promise<void>(r=>{done=r;});const queued=prev.then(()=>gate);pathLocks.set(key,queued);await prev;try{return await fn();}finally{done();if(pathLocks.get(key)===queued)pathLocks.delete(key);}};
@@ -50,7 +32,13 @@ export class TrousseDaemon {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new StorageError({ message: "A daemon already owns this state directory", path: lockPath });
       throw error;
     }
-    const proxyToken = this.options.proxyToken ?? randomBytes(32).toString("base64url");
+    const explicitPort = this.options.proxyPort;
+    const explicitToken = this.options.proxyToken;
+    const storedProxy = await readProxyEndpoint(this.options.stateDir);
+    // Omitted port reuses proxy.json when present and otherwise binds an
+    // ephemeral port so parallel tests never share 3142. Explicit 0 stays ephemeral.
+    let proxyToken = explicitToken ?? storedProxy?.proxyToken ?? randomBytes(32).toString("base64url");
+    const bindPort = explicitPort !== undefined ? explicitPort : storedProxy?.port ?? 0;
     let server: ReturnType<typeof startHttpProxy> | undefined;
     try {
       if (this.options.hub) {
@@ -73,8 +61,27 @@ export class TrousseDaemon {
         } });
         this.peerClient.start();
       }
-      server = startHttpProxy({ ...this.options, refreshLease: this.peerClient ? createHubRefreshLease(this.peerClient, this.options.vault) : this.options.refreshLease, loopbackToken: proxyToken });
-      const statePath = path.join(this.options.stateDir, "daemon.json"); const port = server.port ?? this.options.proxyPort ?? 0;
+      const refreshLease = this.peerClient ? createHubRefreshLease(this.peerClient, this.options.vault) : this.options.refreshLease;
+      const launch = (proxyPort: number, loopbackToken: string) => startHttpProxy({ ...this.options, refreshLease, proxyPort, loopbackToken });
+      server = launch(bindPort, proxyToken);
+      let port = server.port ?? bindPort;
+      if (storedProxy === undefined && explicitToken === undefined && explicitPort === undefined && port > 0) {
+        const created = await tryCreateProxyEndpoint(this.options.stateDir, { port, proxyToken });
+        if (!created) {
+          const winner = await readProxyEndpoint(this.options.stateDir);
+          if (winner && (winner.proxyToken !== proxyToken || winner.port !== port)) {
+            await server.stop(true);
+            server = undefined;
+            proxyToken = winner.proxyToken;
+            server = launch(winner.port, proxyToken);
+            port = server.port ?? winner.port;
+          }
+        }
+      } else {
+        const persistPort = explicitPort !== undefined && explicitPort > 0 ? explicitPort : explicitPort === undefined && storedProxy?.port ? storedProxy.port : port > 0 ? port : undefined;
+        if (persistPort && (storedProxy?.port !== persistPort || storedProxy?.proxyToken !== proxyToken)) await writeProxyEndpoint(this.options.stateDir, { port: persistPort, proxyToken });
+      }
+      const statePath = path.join(this.options.stateDir, "daemon.json");
       await atomicWriteFile(statePath, `${JSON.stringify({ pid: process.pid, port, proxyToken, startedAt: new Date().toISOString() }, null, 2)}\n`, 0o600);
       this.activeServer = server; const handle: DaemonHandle = { port, proxyToken, statePath, stop: () => this.stop() }; this.handle = handle; return handle;
     } catch (error) {

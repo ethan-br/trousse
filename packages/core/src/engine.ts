@@ -6,12 +6,14 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { ConflictError, LockError, StorageError, SyncConflictError, ValidationError } from "./errors";
 import { resolveScope } from "./resolver";
-import { ADAPTER_REGISTRY, detectShadowMcps, isCursorAgentCli, type AdapterTarget } from "./adapters";
+import { ADAPTER_REGISTRY, detectShadowMcps, isCursorAgentCli, type AdapterTarget, type HarnessAdapter } from "./adapters";
+import { DAEMON_PROXY_WARNING, shouldProxyMcp, unmanagedEnvRefs, wiredMcpConfig } from "./mcp-wire";
+import { ensureProxyEndpoint, isLocalDaemonRunning, type ProxyEndpoint } from "./proxy-state";
 import {
   decodeBackupJournal, decodeOwnershipState, type OwnershipState,
   type OwnershipEntry, type AdapterId,
 } from "./schema";
-import { decodeMachineLocalConfig, decodeScopeManifest, ID_PATTERN, type ScopeManifest, type SkillConfig } from "./schema";
+import { decodeMachineLocalConfig, decodeScopeManifest, ID_PATTERN, type McpConfig, type ScopeManifest, type SkillConfig } from "./schema";
 import {
   atomicWriteFile, canonicalJsonString, canonicalizePath, containRoot, detectSyncConflicts, isPortableRelativePath, restoreSnapshot,
   sha256Hex, snapshotPath, type PathSnapshot,
@@ -24,6 +26,8 @@ export interface EngineContext {
   readonly targets?: readonly AdapterTarget[];
   readonly machineConfigPath?: string;
   readonly backupRetention?: number;
+  /** Command written for vault-backed stdio MCPs. Defaults to `trousse` on PATH. */
+  readonly trousseExecutable?: string;
 }
 
 export interface PlanAction {
@@ -200,6 +204,15 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
   const adapterByConfigInode = new Map<string, AdapterId>();
   const desiredTrees = new Map<string, PathSnapshot | null>();
   const sourceTrees = new Map<string, PathSnapshot | null>();
+  // Created only when a remote MCP needs the proxy. Reusing the file keeps the
+  // plan digest identical when apply replans under the same state lock.
+  let proxyEndpoint: ProxyEndpoint | undefined;
+  const loadProxyEndpoint = async (): Promise<ProxyEndpoint> => {
+    proxyEndpoint ??= await ensureProxyEndpoint(ctx.stateDir);
+    return proxyEndpoint;
+  };
+  const encodeDesired = async (adapter: HarnessAdapter, id: string, spec: McpConfig): Promise<Readonly<Record<string, unknown>>> =>
+    adapter.encodeMcp(id, await wiredMcpConfig(id, spec, adapter, ctx, loadProxyEndpoint));
 
   for (const target of targets) {
     const adapter = target.adapter ? ADAPTER_REGISTRY[target.adapter] : ADAPTER_REGISTRY[target.id as AdapterId];
@@ -264,7 +277,8 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
     for (const [id, mcp] of Object.entries(scope.mcps)) {
       const config = mcp.specs[adapter.id];
       if (!config) continue;
-      const nativeConfig = adapter.encodeMcp(id, config);
+      const proxied = shouldProxyMcp(config, adapter);
+      const nativeConfig = await encodeDesired(adapter, id, config);
       const current = nativeEntries.get(id);
       let owned: OwnershipEntry | undefined;
       for (const entry of ownership.entries) {
@@ -283,8 +297,10 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
         changedFields: current ? Object.keys(nativeConfig).filter((field) => JSON.stringify(current.value[field]) !== JSON.stringify(nativeConfig[field])) : Object.keys(nativeConfig),
         beforeHash: textHash(before), afterHash: textHash(after) });
       const nativeOAuth = config.auth === "oauth" || config.oauth?.mode === "native";
-      if (nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) warnings.push(`${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.`);
-      if (!adapter.capabilities.supportsEnvInterpolation && (config.env_refs?.length || config.header_refs || Object.values(config.env ?? {}).some((value) => /\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(value)))) warnings.push(`${adapter.displayName} does not interpolate environment variables for ${id}; use proxy-managed auth or literal values.`);
+      if (!proxied && nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) warnings.push(`${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.`);
+      const literalInterpolation = Object.values(config.env ?? {}).some((value) => /\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(value));
+      const unhandledRefs = unmanagedEnvRefs(config, adapter).length > 0 || (!proxied && Boolean(config.header_refs && Object.keys(config.header_refs).length > 0));
+      if (!adapter.capabilities.supportsEnvInterpolation && (unhandledRefs || literalInterpolation)) warnings.push(`${adapter.displayName} does not interpolate environment variables for ${id}; use proxy-managed auth or literal values.`);
     }
     for (const warning of adapter.doctorWarnings?.(target, native.readEntries()) ?? []) warnings.push(warning);
   }
@@ -335,8 +351,9 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
     if (!doc) continue;
     const targetActions = actions.filter((action) => action.targetId === target.id && action.kind === "mcp" && action.action !== "unchanged");
     for (const action of targetActions) {
-      const spec = scope.mcps[action.id]?.specs[(target.adapter ?? target.id) as AdapterId];
-      if (spec) doc.setEntry(action.id, ADAPTER_REGISTRY[(target.adapter ?? target.id) as AdapterId].encodeMcp(action.id, spec));
+      const adapter = ADAPTER_REGISTRY[(target.adapter ?? target.id) as AdapterId];
+      const spec = adapter ? scope.mcps[action.id]?.specs[adapter.id] : undefined;
+      if (spec && adapter) doc.setEntry(action.id, await encodeDesired(adapter, action.id, spec));
       else doc.removeEntry(action.id);
     }
     if (targetActions.length) config.set(await canonicalizePath(target.config), doc.render());
@@ -1011,6 +1028,7 @@ export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {})
   for (const file of await detectSyncConflicts(ctx.storeRoot)) findings.push({ level: "error", message: `sync conflict file: ${file}` });
   const targets = await defaultTargets(ctx);
   const scope = await resolveScope(ctx.storeRoot, ctx.machineId);
+  let proxiedMcp = false;
   for (const target of targets) {
     try {
       await fs.access(path.dirname(target.config));
@@ -1044,16 +1062,17 @@ export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {})
       }
     } catch (error) { findings.push({ level: "error", message: `cannot read target config for ${target.id}: ${error instanceof Error ? error.message : String(error)}` }); }
     for (const [id, item] of Object.entries(scope.mcps)) {
-      if (!item.enabled || (item.config.targets && !item.config.targets.includes(adapter.id))) continue;
-      const config = item.config;
+      const config = item.specs[adapter.id];
+      if (!item.enabled || !config) continue;
+      const proxied = shouldProxyMcp(config, adapter);
+      if (proxied) proxiedMcp = true;
       const nativeOAuth = config.auth === "oauth" || config.oauth?.mode === "native";
-      if (nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) findings.push({ level: "warning", message: `${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.` });
-      if (nativeOAuth && adapter.capabilities.loginCommandHint) findings.push({ level: "warning", message: `After applying ${id}, run ${adapter.capabilities.loginCommandHint}.` });
-      if (config.oauth?.mode === "proxy") continue;
-      const refs = [...(config.env_refs ?? []), ...Object.values(config.header_refs ?? {}), ...(config.bearer_env ? [config.bearer_env] : []), ...(config.oauth?.client_secret_env ? [config.oauth.client_secret_env] : [])];
-      for (const ref of refs) if (process.env[ref] === undefined) findings.push({ level: "warning", message: `environment reference ${ref} is missing for ${adapter.displayName}/${id}` });
+      if (!proxied && nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) findings.push({ level: "warning", message: `${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.` });
+      if (!proxied && nativeOAuth && adapter.capabilities.loginCommandHint) findings.push({ level: "warning", message: `After applying ${id}, run ${adapter.capabilities.loginCommandHint}.` });
+      for (const ref of unmanagedEnvRefs(config, adapter)) if (process.env[ref] === undefined) findings.push({ level: "warning", message: `environment reference ${ref} is missing for ${adapter.displayName}/${id}` });
     }
   }
+  if (proxiedMcp && !(await isLocalDaemonRunning(ctx.stateDir))) findings.push({ level: "warning", message: DAEMON_PROXY_WARNING });
   for (const shadow of await detectShadowMcps(targets)) findings.push({ level: "warning", message: `${shadow.reason}: ${shadow.targetId}/${shadow.mcpId}` });
   return { ok: findings.every((item) => item.level !== "error"), findings };
 };

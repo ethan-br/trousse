@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { generateServiceManifest } from "../src/service";
@@ -37,4 +37,46 @@ describe("daemon lifecycle", () => {
     } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
   test("prevents a second daemon instance from replacing owned state",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-daemon-owner-"));const vault=makeVaultService(path.join(dir,"vault"),generateVaultKey());const one=new TrousseDaemon({stateDir:path.join(dir,"state"),mcps:{},vault}),two=new TrousseDaemon({stateDir:path.join(dir,"state"),mcps:{},vault});try{const handle=await one.start();const original=await readFile(handle.statePath,"utf8");await expect(two.start()).rejects.toThrow("already owns");expect(await readFile(handle.statePath,"utf8")).toBe(original);await one.stop();}finally{await one.stop();await two.stop();await rm(dir,{recursive:true,force:true});}}, 15_000);
+  test("reuses the persisted proxy port and token across restarts", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-persist-"));
+    const stateDir = path.join(dir, "state");
+    const vault = makeVaultService(path.join(dir, "vault"), generateVaultKey());
+    const first = new TrousseDaemon({ stateDir, mcps: {}, vault });
+    const second = new TrousseDaemon({ stateDir, mcps: {}, vault });
+    try {
+      const started = await first.start();
+      expect(started.port).toBeGreaterThan(0);
+      const proxy = JSON.parse(await readFile(path.join(stateDir, "proxy.json"), "utf8")) as { port: number; proxyToken: string };
+      expect(proxy).toEqual({ port: started.port, proxyToken: started.proxyToken });
+      if (process.platform !== "win32") expect((await stat(path.join(stateDir, "proxy.json"))).mode & 0o777).toBe(0o600);
+      await started.stop();
+      const restarted = await second.start();
+      expect(restarted.port).toBe(started.port);
+      expect(restarted.proxyToken).toBe(started.proxyToken);
+      const health = await fetch(`http://127.0.0.1:${restarted.port}/health`);
+      expect(health.status).toBe(200);
+      await restarted.stop();
+    } finally { await first.stop(); await second.stop(); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+  test("keeps omitted ports ephemeral and honors an explicit zero", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-ephemeral-"));
+    const leftDir = path.join(dir, "left");
+    const rightDir = path.join(dir, "right");
+    const vault = (name: string) => makeVaultService(path.join(dir, name), generateVaultKey());
+    const left = new TrousseDaemon({ stateDir: leftDir, mcps: {}, vault: vault("left-vault") });
+    const right = new TrousseDaemon({ stateDir: rightDir, mcps: {}, vault: vault("right-vault") });
+    const pinnedDir = path.join(dir, "pinned");
+    await mkdir(pinnedDir, { recursive: true });
+    await writeFile(path.join(pinnedDir, "proxy.json"), `${JSON.stringify({ port: 1, proxyToken: "persisted-token-value" })}\n`);
+    const pinned = new TrousseDaemon({ stateDir: pinnedDir, mcps: {}, vault: vault("pinned-vault"), proxyPort: 0 });
+    try {
+      const [leftHandle, rightHandle] = await Promise.all([left.start(), right.start()]);
+      expect(leftHandle.port).not.toBe(rightHandle.port);
+      expect(leftHandle.proxyToken).not.toBe(rightHandle.proxyToken);
+      const ephemeral = await pinned.start();
+      expect(ephemeral.port).not.toBe(1);
+      expect(ephemeral.proxyToken).toBe("persisted-token-value");
+      await leftHandle.stop(); await rightHandle.stop(); await ephemeral.stop();
+    } finally { await left.stop(); await right.stop(); await pinned.stop(); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
 });
