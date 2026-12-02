@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { acquireStateLock, adoptItems, applyPlan, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify, type EngineContext } from "../src/engine";
-import { sha256Hex } from "../src/storage";
+import { canonicalJsonString, sha256Hex } from "../src/storage";
 import { createStore, withTempDir, writeTextFile } from "./helpers";
 
 describe("plan/apply/rollback", () => {
@@ -46,8 +46,9 @@ describe("plan/apply/rollback", () => {
       const machineConfigPath = path.join(stateDir, "machine.json");
       await writeTextFile(machineConfigPath, JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config: configuredTarget.config, skills: configuredTarget.skills } } }));
       const plan = await planMachine({ storeRoot: store, stateDir, machineId, targets: [staleTarget], machineConfigPath });
-      expect(plan.actions.some((action) => action.path === configuredTarget.config)).toBe(true);
-      expect(plan.actions.some((action) => action.path === staleTarget.config)).toBe(false);
+      const realDir = await fs.realpath(directory);
+      expect(plan.actions.some((action) => action.path === path.join(realDir, "configured.toml"))).toBe(true);
+      expect(plan.actions.some((action) => action.path === path.join(realDir, "stale.toml"))).toBe(false);
     });
   });
 
@@ -450,13 +451,38 @@ describe("plan/apply/rollback", () => {
         { id: "codex-b", adapter: "codex", config: aliasConfig, skills: path.join(realBase, "s2") },
       ] };
       const dualApplied = await applyPlan(dualCtx, { force: true });
-      // Replacing a backup snapshot file inside backups/ with a symlink is rejected on rollback.
+      // Replacing a backup snapshot file inside backups/ with a symlink (even pointing inside stateDir) is rejected as a symlink.
       const backupFile = path.join(realBase, "dual-state", "backups", dualApplied.applicationId, "0.json");
-      const decoy = path.join(realBase, "decoy.json");
+      const decoy = path.join(realBase, "dual-state", "decoy.json");
       await fs.copyFile(backupFile, decoy);
       await fs.rm(backupFile);
       await fs.symlink(decoy, backupFile);
-      await expect(rollbackApplication(dualCtx, dualApplied.applicationId)).rejects.toThrow();
+      await expect(rollbackApplication(dualCtx, dualApplied.applicationId)).rejects.toThrow(/symbolic link|symlink/i);
+
+      // Incompatible adapters targeting aliases of the same physical config are rejected during planning.
+      const sharedJson = path.join(realBase, "shared.json");
+      const aliasSharedJson = path.join(aliasBase, "shared.json");
+      await expect(planMachine({ storeRoot: store, stateDir: path.join(realBase, "mixed-state"), machineId, targets: [
+        { id: "cursor", adapter: "cursor", config: sharedJson, skills: path.join(realBase, "cs") },
+        { id: "opencode", adapter: "opencode", config: aliasSharedJson, skills: path.join(realBase, "os") },
+      ] })).rejects.toThrow("incompatible adapters");
+
+      // Legacy ownership row without targetId using a symlinked config path is cleanly removed on apply.
+      const legacyState = path.join(realBase, "legacy-state");
+      const legacyStore = path.join(realBase, "legacy-store");
+      await createStore(legacyStore, {});
+      await writeTextFile(realConfig, '[mcp_servers.demo]\ncommand = "node"\n');
+      const legacyHash = sha256Hex(canonicalJsonString({ command: "node" }));
+      await writeTextFile(path.join(legacyState, "ownership.json"), JSON.stringify({
+        version: 1,
+        entries: [{ id: "demo", kind: "mcp", adapter: "codex", path: aliasConfig, sha256: legacyHash, installedAt: "2026-01-01T00:00:00.000Z" }],
+      }));
+      const legacyCtx: EngineContext = { storeRoot: legacyStore, stateDir: legacyState, machineId, targets: [
+        { id: "codex", adapter: "codex", config: realConfig, skills: path.join(realBase, "ls") },
+      ] };
+      await applyPlan(legacyCtx);
+      const afterLegacy = JSON.parse(await fs.readFile(path.join(legacyState, "ownership.json"), "utf8")) as { entries: unknown[] };
+      expect(afterLegacy.entries).toEqual([]);
     });
   });
 });

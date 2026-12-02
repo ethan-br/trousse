@@ -196,6 +196,7 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
   const ownership = ownershipValue === undefined ? { version: 1 as const, entries: [] } : decodeOwnershipState(ownershipValue);
   const documents = new Map<string, { readEntries: () => readonly { id: string; value: Readonly<Record<string, unknown>> }[]; setEntry: (id: string, value: Readonly<Record<string, unknown>>) => void; removeEntry: (id: string) => void; render: () => string }>();
   const documentsByPath = new Map<string, { readEntries: () => readonly { id: string; value: Readonly<Record<string, unknown>> }[]; setEntry: (id: string, value: Readonly<Record<string, unknown>>) => void; removeEntry: (id: string) => void; render: () => string }>();
+  const adapterByPhysicalConfig = new Map<string, AdapterId>();
   const desiredTrees = new Map<string, PathSnapshot | null>();
   const sourceTrees = new Map<string, PathSnapshot | null>();
 
@@ -204,6 +205,11 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
     if (!adapter) { warnings.push(`Target ${target.id} has no recognized adapter.`); continue; }
     await (await containRoot(path.dirname(target.config))).assertContained(target.config);
     const physicalConfig = await canonicalizePath(target.config);
+    const priorAdapter = adapterByPhysicalConfig.get(physicalConfig);
+    if (priorAdapter !== undefined && priorAdapter !== adapter.id) {
+      throw new ValidationError({ message: `incompatible adapters (${priorAdapter} and ${adapter.id}) share config file`, path: physicalConfig });
+    }
+    adapterByPhysicalConfig.set(physicalConfig, adapter.id);
     const configPreimage = await capture(physicalConfig);
     const documentKey = `${adapter.id}\0${physicalConfig}`;
     let native = documentsByPath.get(documentKey);
@@ -323,13 +329,26 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
     if (action.action === "remove") skills.set(action.path, null);
     else skills.set(action.path, desiredTrees.get(action.path) ?? null);
   }
-  const desiredOwnership: OwnershipEntry[] = ownership.entries.filter((entry) => !actions.some((action) => action.action === "remove" && action.kind === entry.kind && action.id === entry.id && (entry.targetId !== undefined ? entry.targetId === action.targetId : path.resolve(entry.path) === path.resolve(action.path))));
-  for (const action of actions.filter((item) => item.action !== "unchanged" && item.action !== "remove")) {
+  const canonicalOwnershipEntries = await Promise.all(ownership.entries.map(async (entry) => ({ entry, canonicalPath: await canonicalizePath(entry.path) })));
+  const canonicalActions = await Promise.all(actions.map(async (action) => ({ action, canonicalPath: await canonicalizePath(action.path) })));
+  const desiredOwnership: OwnershipEntry[] = canonicalOwnershipEntries
+    .filter(({ entry, canonicalPath }) => !canonicalActions.some(({ action, canonicalPath: actionCanonical }) => action.action === "remove" && action.kind === entry.kind && action.id === entry.id && (entry.targetId !== undefined ? entry.targetId === action.targetId : canonicalPath === actionCanonical)))
+    .map(({ entry }) => entry);
+  for (const { action, canonicalPath: actionCanonical } of canonicalActions.filter(({ action }) => action.action !== "unchanged" && action.action !== "remove")) {
     const target = targets.find((candidate) => candidate.id === action.targetId);
     if (!target) continue;
     const adapter = (target.adapter ?? target.id) as AdapterId;
     const entry: OwnershipEntry = { id: action.id, targetId: target.id, kind: action.kind, adapter, path: action.path, sha256: action.afterHash, installedAt: now() };
-    const existing = desiredOwnership.findIndex((item) => item.targetId === target.id && item.kind === action.kind && item.id === action.id);
+    let existing = desiredOwnership.findIndex((item) => item.targetId === target.id && item.kind === action.kind && item.id === action.id);
+    if (existing < 0) {
+      for (let i = 0; i < desiredOwnership.length; i += 1) {
+        const item = desiredOwnership[i]!;
+        if (item.targetId === undefined && item.kind === action.kind && item.id === action.id && item.adapter === adapter && await canonicalizePath(item.path) === actionCanonical) {
+          existing = i;
+          break;
+        }
+      }
+    }
     if (existing >= 0) desiredOwnership[existing] = entry; else desiredOwnership.push(entry);
   }
   const desiredDigests = {

@@ -146,5 +146,29 @@ describe("portable bundles and Fleet migration", () => {
       await writeTextFile(path.join(privateDir, "config.json"), JSON.stringify({ skills: { demo: { path: "skills/demo" } } }));
       await expect(importFromFleet(fleet, target, { machineId: "m1", privateDir })).rejects.toThrow("missing");
     });
+    // 5. Public custom copy cannot displace a private copy at the same destination.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const privateDir = path.join(dir, "private");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({ skills: { demo: {}, alias: { path: "skills/demo" } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: Public\n---\n");
+      await writeTextFile(path.join(privateDir, "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(privateDir, "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: PrivateWins\n---\n");
+      await importFromFleet(fleet, target, { machineId: "m1", privateDir });
+      expect(await fs.readFile(path.join(target, "machines", "m1", "skills", "demo", "SKILL.md"), "utf8")).toContain("PrivateWins");
+    });
+    // 6. Existing empty machine skill directory in target store shadows shared skill and fails preflight before writing manifests.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { demo: {} } }));
+      await writeTextFile(path.join(fleet, "shared", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: Shared\n---\n");
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({}));
+      await fs.mkdir(path.join(target, "machines", "m1", "skills", "demo"), { recursive: true });
+      await expect(importFromFleet(fleet, target, { machineId: "m1" })).rejects.toThrow("SKILL.md");
+      await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
+    });
   });
 });

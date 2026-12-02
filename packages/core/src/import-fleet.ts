@@ -185,7 +185,12 @@ export const importFromFleet = async (
   if (privateRoot) await preflightSkillCopy(privateRoot.root, path.join(privateRoot.root, "skills"), storeRoot.root, machineSkillsDestination);
   const copiesByDestination = new Map<string, { source: string; destination: string; private?: boolean }>();
   const registerCopies = (items: readonly { source: string; destination: string; private?: boolean }[]): void => {
-    for (const item of items) copiesByDestination.set(path.resolve(item.destination), item);
+    for (const item of items) {
+      const key = path.resolve(item.destination);
+      const existing = copiesByDestination.get(key);
+      if (existing?.private && !item.private) continue;
+      copiesByDestination.set(key, item);
+    }
   };
   registerCopies(await collectSkillCopies(sourceRoot.root, sharedSkillsSource, storeRoot.root, sharedSkillsDestination, skipped));
   registerCopies(await collectSkillCopies(sourceRoot.root, machineSkillsSource, storeRoot.root, machineSkillsDestination, skipped));
@@ -215,7 +220,11 @@ export const importFromFleet = async (
     if (present) registerCopies([{ source, destination, private: true }]);
   }
 
-  // Validate every effectively enabled skill against the exact resolution rules used by resolveScope.
+  const existingDirectory = async (candidate: string): Promise<boolean> => {
+    try { const info = await fs.lstat(candidate); return info.isDirectory() && !info.isSymbolicLink(); } catch { return false; }
+  };
+  // Validate every effectively enabled skill against the exact resolution rules used by resolveScope,
+  // including pre-existing directories in the target store.
   const allSkillIds = new Set([...Object.keys(sharedConfig.skills ?? {}), ...Object.keys(machineConfig.skills ?? {})]);
   for (const id of allSkillIds) {
     const sharedEntry = sharedConfig.skills?.[id];
@@ -223,18 +232,29 @@ export const importFromFleet = async (
     const effectiveEnabled = machineEntry?.enabled ?? sharedEntry?.enabled ?? true;
     if (!effectiveEnabled) continue;
     const explicitPath = machineEntry?.path ?? sharedEntry?.path;
-    let selected: { source: string; destination: string; private?: boolean } | undefined;
+    let selectedDir: string | undefined;
     if (explicitPath !== undefined) {
-      selected = copiesByDestination.get(path.resolve(path.join(storeRoot.root, ...explicitPath.split("/"))));
+      const targetDest = path.resolve(path.join(storeRoot.root, ...explicitPath.split("/")));
+      const copy = copiesByDestination.get(targetDest);
+      if (copy) selectedDir = copy.source;
+      else if (await existingDirectory(targetDest)) selectedDir = targetDest;
     } else {
-      selected = copiesByDestination.get(path.resolve(path.join(machineSkillsDestination, id)))
-        ?? copiesByDestination.get(path.resolve(path.join(sharedSkillsDestination, id)));
+      const machineDest = path.resolve(path.join(machineSkillsDestination, id));
+      const sharedDest = path.resolve(path.join(sharedSkillsDestination, id));
+      const machineCopy = copiesByDestination.get(machineDest);
+      if (machineCopy) selectedDir = machineCopy.source;
+      else if (await existingDirectory(machineDest)) selectedDir = machineDest;
+      else {
+        const sharedCopy = copiesByDestination.get(sharedDest);
+        if (sharedCopy) selectedDir = sharedCopy.source;
+        else if (await existingDirectory(sharedDest)) selectedDir = sharedDest;
+      }
     }
-    if (!selected) {
+    if (!selectedDir) {
       throw new ValidationError({ message: "enabled Fleet skill source is missing", path: explicitPath ?? id });
     }
-    try { await fs.access(path.join(selected.source, "SKILL.md")); }
-    catch { throw new ValidationError({ message: "enabled Fleet skill is missing SKILL.md", path: selected.source }); }
+    try { await fs.access(path.join(selectedDir, "SKILL.md")); }
+    catch { throw new ValidationError({ message: "enabled Fleet skill is missing SKILL.md", path: selectedDir }); }
   }
 
   const skillCopies = [...copiesByDestination.values()];
