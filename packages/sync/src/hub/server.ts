@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import {
-  atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeScopeManifest,
+  ID_PATTERN, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeScopeManifest,
   detectSyncConflicts, isPortableRelativePath,
 } from "@trousse/core";
 import { decodeVaultEnvelope } from "../backend";
@@ -374,13 +374,21 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
       const rpcMatch = /^\/api\/hub\/peers\/([^/]+)\/rpc$/.exec(url.pathname);
       if (rpcMatch && request.method === "POST") {
         const machineId = decodeURIComponent(rpcMatch[1]!);
+        if (!ID_PATTERN.test(machineId)) return json({ error: "invalid machine id", code: "invalid_machine_id" }, 400);
         let body: { method?: unknown; input?: unknown }; try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
-        if (!["plan", "apply", "rollback", "doctor"].includes(String(body.method))) return json({ error: "invalid method" }, 400);
+        if (!["plan", "apply", "rollback", "doctor"].includes(String(body.method))) return json({ error: "invalid method", code: "invalid_method" }, 400);
         let result: unknown;
         try { result = await invokePeerRpc(machineId, body.method as "plan" | "apply" | "rollback" | "doctor", body.input); }
         catch (error) { const message = error instanceof Error ? error.message : ""; return json({ code: message.includes("timeout") ? "rpc_timeout" : message.includes("offline") || message.includes("disconnected") ? "peer_offline" : "peer_error", error: message.includes("timeout") ? "Peer request timed out" : message.includes("offline") || message.includes("disconnected") ? "Peer is unavailable" : "Peer request failed" }, message.includes("timeout") ? 504 : message.includes("offline") || message.includes("disconnected") ? 409 : 502); }
         const envelope = result as { ok?: boolean; error?: string };
         if (envelope.ok === false) return json({ code: envelope.error?.startsWith("stale_plan:") ? "stale_plan" : envelope.error?.startsWith("invalid_input:") ? "invalid_input" : "peer_error", error: envelope.error?.startsWith("stale_plan:") ? "Plan changed; review it before applying" : envelope.error?.startsWith("invalid_input:") ? "Invalid peer request" : "Peer request failed" }, envelope.error?.startsWith("stale_plan:") ? 409 : envelope.error?.startsWith("invalid_input:") ? 400 : 502);
+        const payload = envelope && typeof envelope === "object" ? envelope as { result?: unknown } : {};
+        const value = payload.result;
+        const valid = body.method === "plan" ? Boolean(value && typeof value === "object" && !Array.isArray(value) && typeof (value as any).planDigest === "string" && Array.isArray((value as any).actions))
+          : body.method === "apply" ? Boolean(value && typeof value === "object" && !Array.isArray(value) && typeof (value as any).applicationId === "string" && (value as any).applicationId.trim())
+          : body.method === "rollback" ? Boolean(value && typeof value === "object" && !Array.isArray(value))
+          : Array.isArray(value);
+        if (envelope.ok !== true || !valid) return json({ error: "malformed peer response", code: "malformed_peer_response" }, 502);
         return json(result);
       }
       if (url.pathname.startsWith("/api/")) {
@@ -426,5 +434,5 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
       },
     },
   });
-  return { server, db, invokePeerRpc, broadcastStoreUpdated: broadcast, broadcastVaultUpdated: async () => publishEvent({ type: "vault_updated", revision: await getRevision(), vaultRevision: await getVaultRevision() }), subscribeEvents: (listener) => { eventListeners.add(listener); return () => eventListeners.delete(listener); }, listPeers: () => db.listPeers(), close: () => { eventListeners.clear(); for (const pending of rpc.values()) { clearTimeout(pending.timer); pending.resolve({ error: "server closed" }); } rpc.clear(); server.stop(true); db.close(); } };
+  return { server, db, invokePeerRpc, broadcastStoreUpdated: broadcast, broadcastVaultUpdated: async () => publishEvent({ type: "vault_updated", revision: await getRevision(), vaultRevision: await getVaultRevision() }), subscribeEvents: (listener) => { eventListeners.add(listener); return () => eventListeners.delete(listener); }, listPeers: () => db.listPeers(), close: () => { eventListeners.clear(); for (const pending of rpc.values()) { clearTimeout(pending.timer); pending.reject(new Error("server closed")); } rpc.clear(); server.stop(true); db.close(); } };
 };

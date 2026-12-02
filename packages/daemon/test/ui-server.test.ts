@@ -8,17 +8,20 @@ import { startLocalUiServer } from "../src/ui-server";
 describe("local UI server", () => {
   test("redacts inline credentials, preserves redacted edits, and routes encoded machine scopes", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-redaction-")); const storeRoot = path.join(dir, "store"); await mkdir(path.join(storeRoot, "shared"), { recursive: true });
-    const manifestPath = path.join(storeRoot, "shared", "config.json"); const source = { mcps: { private: { url: "https://example.test/mcp", headers: { Authorization: "Bearer inline-secret", "X-Mode": "safe" }, env: { API_SECRET: "env-secret", MODE: "safe" }, args: ["--token", "argv-secret", "--mode=safe"] }, overridden: { url: "https://example.test/mcp?api_key=url-secret", overrides: { codex: { args: ["--api-key=override-secret"] } } } } };
+    const manifestPath = path.join(storeRoot, "shared", "config.json"); const source = { mcps: { private: { url: "https://example.test/mcp", headers: { Authorization: "Bearer inline-secret", "X-Mode": "safe" }, env: { API_SECRET: "env-secret", MODE: "safe" }, args: ["--token", "argv-secret", "--mode=safe"] }, overridden: { url: "https://example.test/mcp?api_key=url-secret", overrides: { codex: { args: ["--api-key=override-secret"] } } }, genericquery: { url: "https://example.test/mcp?x=ghp_abcdefghijklmno1234567890", args: ["--client-secret", "abc"], overrides: { codex: { oauth: { resource: "https://example.test/resource?access_token=resource-secret" } } } } } };
     await writeFile(manifestPath, JSON.stringify(source));
     const server = await startLocalUiServer({ storeRoot, stateDir: path.join(dir, "state"), machineId: "test", port: 0, webAssets: { "/index.html": { contentType: "text/html", base64: "", cacheControl: "no-cache" } } }); const origin = `http://127.0.0.1:${server.port}`;
     try {
       const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
       const inventoryResponse = await fetch(`${origin}/api/inventory`, { headers: { cookie } }); const inventory = await inventoryResponse.json() as { revision: string; scopes: { shared: unknown } };
-      const printed = JSON.stringify(inventory); expect(printed).not.toContain("inline-secret"); expect(printed).not.toContain("env-secret"); expect(printed).not.toContain("argv-secret"); expect(printed).not.toContain("url-secret"); expect(printed).not.toContain("override-secret"); expect(printed).toContain("<redacted>"); expect(printed).toContain("safe");
+      const printed = JSON.stringify(inventory); expect(printed).not.toContain("inline-secret"); expect(printed).not.toContain("env-secret"); expect(printed).not.toContain("argv-secret"); expect(printed).not.toContain("url-secret"); expect(printed).not.toContain("override-secret"); expect(printed).not.toContain("abcdefghijklmno"); expect(printed).not.toContain("resource-secret"); expect(printed).toContain("<redacted>"); expect(printed).toContain("safe");
       const update = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: inventory.scopes.shared, expectedRevision: inventory.revision }) }); if (update.status !== 200) throw new Error(`redacted round-trip failed (${update.status}): ${await update.text()}`); expect(update.status).toBe(200);
       const stored = await readFile(manifestPath, "utf8"); expect(stored).toContain("inline-secret"); expect(stored).toContain("env-secret");
-      expect(stored).toContain("argv-secret"); expect(stored).toContain("url-secret"); expect(stored).toContain("override-secret");
+      expect(stored).toContain("argv-secret"); expect(stored).toContain("url-secret"); expect(stored).toContain("override-secret"); expect(stored).toContain("abcdefghijklmno"); expect(stored).toContain("resource-secret"); expect(stored).toContain("abc");
       const rejected = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: { mcps: { leaked: { url: "https://example.test/mcp", headers: { Authorization: "Bearer new-secret" } } } }, expectedRevision: (await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string }).revision }) }); expect(rejected.status).toBe(400); expect(await rejected.text()).not.toContain("new-secret");
+      const exported = await fetch(`${origin}/api/bundle/export`, { headers: { cookie } }); const bundle = await exported.json() as { files: { path: string; data: string }[] }; const exportedShared = JSON.parse(Buffer.from(bundle.files.find(file => file.path === "shared/config.json")!.data, "base64").toString()); expect(JSON.stringify(exportedShared)).not.toContain("abcdefghijklmno"); expect(JSON.stringify(exportedShared)).not.toContain("resource-secret");
+      const badBundle = structuredClone(bundle); const sharedFile = badBundle.files.find(file => file.path === "shared/config.json")!; const leaked = JSON.parse(Buffer.from(sharedFile.data, "base64").toString()); leaked.mcps.genericquery.overrides.codex.oauth.resource = "https://example.test/resource?access_token=import-secret"; sharedFile.data = Buffer.from(JSON.stringify(leaked)).toString("base64");
+      const importedBad = await fetch(`${origin}/api/bundle/import`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ bundle: badBundle }) }); expect(importedBad.status).toBe(400);
       const encodedScope = await fetch(`${origin}/api/scopes/machine%3Alaptop`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: {}, expectedRevision: (await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string }).revision }) }); expect(encodedScope.status).toBe(200);
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
@@ -92,5 +95,54 @@ describe("local UI server", () => {
       const failed = await fetch(`${origin}/api/skills/import-folder`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ scope: "shared", path: source, id: "sample" }) });
       expect(failed.status).toBe(400); expect(await readFile(path.join(destination, "SKILL.md"), "utf8")).toBe(priorMarkdown); expect(await readFile(path.join(destination, "kept.txt"), "utf8")).toBe("keep"); expect(await readFile(manifestFile, "utf8")).toBe(priorManifest); expect(writes).toBe(4);
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
+  test("recovers a pending skill transaction before serving a read", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-journal-recovery-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state"); const treePath = path.join(storeRoot, "shared", "skills", "sample"); const manifestPath = path.join(storeRoot, "shared", "config.json");
+    const beforeMarkdown = "---\nname: sample\ndescription: Before.\n---\n# Before\n"; const afterMarkdown = "---\nname: sample\ndescription: After.\n---\n# After\n"; const beforeManifest = JSON.stringify({ skills: { sample: { enabled: true } } });
+    await mkdir(treePath, { recursive: true }); await mkdir(path.join(stateDir, "ui-tx"), { recursive: true }); await writeFile(path.join(treePath, "SKILL.md"), afterMarkdown); await writeFile(manifestPath, JSON.stringify({ skills: { sample: { enabled: false } } }));
+    await writeFile(path.join(stateDir, "ui-tx", "0123456789abcdef01234567.json"), JSON.stringify({ treePath, treeExisted: true, files: [{ relative: "SKILL.md", data: Buffer.from(beforeMarkdown).toString("base64") }], manifestPath, manifest: Buffer.from(beforeManifest).toString("base64") }));
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`); const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const loaded = await fetch(`${origin}/api/skills/shared/sample`, { headers: { cookie } }); expect((await loaded.json() as { skillMd: string }).skillMd).toBe(beforeMarkdown); expect(await readFile(manifestPath, "utf8")).toBe(beforeManifest);
+      expect(await Bun.file(path.join(stateDir, "ui-tx", "0123456789abcdef01234567.json")).exists()).toBe(false);
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("serializes skill reads behind the complete skill save", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-skill-read-lock-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state"); let signalWrite!: () => void; let releaseWrite!: () => void;
+    const writeStarted = new Promise<void>(resolve => { signalWrite = resolve; }); const writeGate = new Promise<void>(resolve => { releaseWrite = resolve; }); let first = true;
+    let lockTail = Promise.resolve(); const runWriteLock = async <A>(fn: () => Promise<A>): Promise<A> => { const previous = lockTail; let unlock!: () => void; lockTail = new Promise(resolve => { unlock = resolve; }); await previous; try { return await fn(); } finally { unlock(); } };
+    const hub = { ownerAuthorized: () => true, invokePeerRpc: async () => ({}), broadcastStoreUpdated: async () => {}, subscribeEvents: () => () => {}, runWriteLock };
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0, hub, writeSkillFile: async (file, data) => { if (first) { first = false; signalWrite(); await writeGate; } await writeFile(file, data); } }); const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const revision = (await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string }).revision; const markdown = "---\nname: sample\ndescription: New.\n---\n# New\n";
+      const put = fetch(`${origin}/api/scopes/shared/skills/sample`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ spec: { enabled: true }, markdown, expectedRevision: revision }) });
+      await writeStarted; let readDone = false; const get = fetch(`${origin}/api/skills/shared/sample`, { headers: { cookie } }).then(async response => { readDone = true; return response.json(); }); await new Promise(resolve => setTimeout(resolve, 25)); expect(readDone).toBe(false);
+      releaseWrite(); expect((await put).status).toBe(200); expect((await get as { skillMd: string }).skillMd).toBe(markdown);
+    } finally { releaseWrite(); await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
+  test("keeps inventory responsive while an OAuth flow waits for the browser callback", async () => {
+    let provider!: ReturnType<typeof Bun.serve>; provider = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request): Response => {
+      const url = new URL(request.url); const issuer = `http://127.0.0.1:${provider.port}`;
+      if (url.pathname === "/mcp") return new Response("", { status: 401 });
+      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") return Response.json({ resource: `${issuer}/mcp`, authorization_servers: [issuer] });
+      if (url.pathname === "/.well-known/oauth-authorization-server") return Response.json({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, registration_endpoint: `${issuer}/register`, code_challenge_methods_supported: ["S256"] });
+      if (url.pathname === "/register") return Response.json({ client_id: "test-client" });
+      if (url.pathname === "/token") return Response.json({ access_token: "access-token", token_type: "Bearer", expires_in: 3600 });
+      return new Response("not found", { status: 404 });
+    } });
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-oauth-lock-")); const storeRoot = path.join(dir, "store"); await mkdir(path.join(storeRoot, "shared"), { recursive: true });
+    await writeFile(path.join(storeRoot, "shared", "config.json"), JSON.stringify({ mcps: { sample: { url: `http://127.0.0.1:${provider.port}/mcp`, oauth: { mode: "proxy" } } } }));
+    const server = await startLocalUiServer({ storeRoot, stateDir: path.join(dir, "state"), machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const flow = await fetch(`${origin}/api/auth/mcp/sample`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" }); expect(flow.status).toBe(200); const authFlow = await flow.json() as { url: string };
+      const start = Date.now(); const inventory = await fetch(`${origin}/api/inventory`, { headers: { cookie } }); expect(inventory.status).toBe(200); expect(Date.now() - start).toBeLessThan(500);
+      const authorize = new URL(authFlow.url); const callback = new URL(authorize.searchParams.get("redirect_uri")!); callback.searchParams.set("state", authorize.searchParams.get("state")!); callback.searchParams.set("code", "test-code"); expect((await fetch(callback)).status).toBe(200);
+    } finally { await server.stop(true); provider.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 });

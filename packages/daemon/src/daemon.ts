@@ -122,9 +122,10 @@ export const createHubRefreshLease = (client: HubPeerClient, vault?: VaultApi): 
         const authoritative = await client.pullVaultState();
         const guard = await containRoot(client.options.cachePath);
         await guard.assertContained(vaultPath);
-        if (authoritative.envelope === null) await fs.rm(vaultPath, { force: true }); else await atomicWriteFile(vaultPath, authoritative.envelope, 0o600);
+        await withVaultLock(vaultPath, async () => { if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost"); if (authoritative.envelope === null) await fs.rm(vaultPath, { force: true }); else await atomicWriteFile(vaultPath, authoritative.envelope, 0o600); });
         await Effect.runPromise(vault.setOAuthToken(mcpId, refreshed));
-        await lease.commitVault(await fs.readFile(vaultPath, "utf8"), authoritative.revision);
+        const retryEnvelope = await withVaultLock(vaultPath, async () => fs.readFile(vaultPath, "utf8"));
+        await lease.commitVault(retryEnvelope, authoritative.revision);
       }
     },
   })),

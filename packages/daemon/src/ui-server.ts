@@ -33,28 +33,35 @@ type LocalSession = { token: string; csrf: string; expires: number };
 const json = (body: unknown, status = 200, headers?: Record<string, string>) => Response.json(body, { status, headers });
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const validScope = (scope: string): boolean => scope === "shared" || /^machine:[a-z0-9][a-z0-9_-]{0,63}$/.test(scope);
-const secretKey = /authorization|token|api[-_]?key|secret|cookie|password|credential|bearer/i;
-const looksSecret = (value: unknown): boolean => typeof value === "string" && (/^(?:Bearer\s+|--?(?:token|api[-_]?key|secret|password|auth|pat|sig)(?:=|\s+))/i.test(value) || /(?:^|\s)Bearer\s+[A-Za-z0-9._~+/-]{12,}/i.test(value) || /^(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.)/.test(value) || (value.length >= 32 && /^[A-Za-z0-9_+/=-]+$/.test(value) && new Set(value).size >= 12));
+const secretKey = /authorization|token|(?:api[-_]?)?key|secret|cookie|pass|pwd|credential|cred|bearer|\bpat\b|private[-_]?key|refresh[-_]?token|access[-_]?token|client[-_]?secret|session|jwt|sig/i;
+const urlField = (key: string) => /(?:url|uri|resource)$/i.test(key);
+const credentialFlag = /^--?(?:[a-z0-9]*[-_]*)?(?:client[-_]?secret|secret|token|api[-_]?key|apikey|password|passwd|pwd|pass|auth|bearer|pat|access[-_]?token|refresh[-_]?token|private[-_]?key|credential|cookie|sig|key|k|p)$/i;
+const looksSecret = (value: unknown): boolean => typeof value === "string" && (/^Bearer\s+\S+/i.test(value) || /(?:^|\s)Bearer\s+\S+/i.test(value) || /^(?:sk-[A-Za-z0-9_-]{3,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.)/i.test(value) || (value.length >= 20 && !/\s/.test(value) && /^[A-Za-z0-9._~+/=-]+$/.test(value)));
 const secretUrl = (value: unknown): boolean => {
   if (typeof value !== "string") return false;
-  try { const url = new URL(value); if (url.username || url.password) return true; for (const key of url.searchParams.keys()) if (/(?:token|key|secret|auth|password|pat|sig)/i.test(key)) return true; } catch {}
+  try { const url = new URL(value); if (url.username || url.password) return true; for (const [key, item] of url.searchParams) if (secretKey.test(key) || looksSecret(item)) return true; } catch {}
   return false;
 };
-const secretArgs = (value: unknown): boolean => Array.isArray(value) && value.some((item, index) => looksSecret(item) || (typeof item === "string" && /^--?(?:token|api[-_]?key|secret|password|auth|pat|sig)$/i.test(item)) || (index > 0 && typeof value[index - 1] === "string" && /^--?(?:token|api[-_]?key|secret|password|auth|pat|sig)$/i.test(value[index - 1] as string)));
+const secretArgs = (value: unknown): boolean => Array.isArray(value) && value.some((item, index, all) => {
+  if (looksSecret(item)) return true;
+  if (typeof item !== "string") return false;
+  const flag = item.split("=", 1)[0]!;
+  return (credentialFlag.test(flag) && (item.includes("=") || all[index + 1] !== "<redacted>")) || (index > 0 && typeof all[index - 1] === "string" && credentialFlag.test((all[index - 1] as string).split("=", 1)[0]!) && item !== "<redacted>");
+});
 const manifestHasInlineCredentials = (value: unknown): boolean => {
   if (Array.isArray(value)) return value.some(manifestHasInlineCredentials);
   if (!value || typeof value !== "object") return false;
   return Object.entries(value as Record<string, unknown>).some(([key, child]) =>
     ((key === "headers" || key === "env") && child && typeof child === "object" && !Array.isArray(child) && Object.entries(child as Record<string, unknown>).some(([name, entry]) => secretKey.test(name) || looksSecret(entry))) ||
-    (key === "args" && secretArgs(child)) || (key === "url" && secretUrl(child)) || manifestHasInlineCredentials(child));
+    (key === "args" && secretArgs(child)) || (urlField(key) && secretUrl(child)) || manifestHasInlineCredentials(child));
 }
 const sanitizeManifestForClient = <T>(value: T): T => {
   if (Array.isArray(value)) return value.map(sanitizeManifestForClient) as T;
   if (!value || typeof value !== "object") return value;
   const out: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if (key === "url" && secretUrl(child)) out[key] = "<redacted>";
-    else if (key === "args" && secretArgs(child)) out[key] = (child as unknown[]).map((item, index, all) => looksSecret(item) || (typeof item === "string" && /^--?(?:token|api[-_]?key|secret|password|auth|pat|sig)$/i.test(item)) || (index > 0 && typeof all[index - 1] === "string" && /^--?(?:token|api[-_]?key|secret|password|auth|pat|sig)$/i.test(all[index - 1] as string)) ? "<redacted>" : item);
+    if (urlField(key) && secretUrl(child)) out[key] = "<redacted>";
+    else if (key === "args" && secretArgs(child)) out[key] = (child as unknown[]).map((item, index, all) => looksSecret(item) || (typeof item === "string" && credentialFlag.test(item.split("=", 1)[0]!)) || (index > 0 && typeof all[index - 1] === "string" && credentialFlag.test((all[index - 1] as string).split("=", 1)[0]!)) ? "<redacted>" : item);
     else if ((key === "headers" || key === "env") && child && typeof child === "object" && !Array.isArray(child)) {
       out[key] = Object.fromEntries(Object.entries(child as Record<string, unknown>).map(([name, entry]) => [name, secretKey.test(name) || looksSecret(entry) ? "<redacted>" : entry]));
     } else out[key] = sanitizeManifestForClient(child);
@@ -67,11 +74,11 @@ const preserveRedacted = (next: unknown, previous: unknown): unknown => {
   const result: Record<string, unknown> = {};
   const prior = previous && typeof previous === "object" && !Array.isArray(previous) ? previous as Record<string, unknown> : {};
   for (const [field, raw] of Object.entries(next as Record<string, unknown>)) {
-    if (field === "url" && raw !== "<redacted>" && secretUrl(raw)) throw new Error("Inline credentials are not accepted; use credential references");
-    if (field === "args" && Array.isArray(raw) && secretArgs(raw.filter(value => value !== "<redacted>"))) throw new Error("Inline credentials are not accepted; use credential references");
-    if ((field === "url" || field === "args") && (field === "url" ? raw === "<redacted>" : Array.isArray(raw) && raw.some(item => item === "<redacted>"))) {
+    if (urlField(field) && raw !== "<redacted>" && secretUrl(raw)) throw new Error("Inline credentials are not accepted; use credential references");
+    if (field === "args" && Array.isArray(raw) && secretArgs(raw)) throw new Error("Inline credentials are not accepted; use credential references");
+    if ((urlField(field) || field === "args") && (urlField(field) ? raw === "<redacted>" : Array.isArray(raw) && raw.some(item => item === "<redacted>"))) {
       const old = prior[field];
-      if (field === "url" && raw === "<redacted>" && old !== undefined) result[field] = old;
+      if (urlField(field) && raw === "<redacted>" && old !== undefined) result[field] = old;
       else if (field === "args" && Array.isArray(raw) && Array.isArray(old)) result[field] = raw.map((value, index) => value === "<redacted>" && old[index] !== undefined ? old[index] : value);
       else result[field] = raw;
     } else if ((field === "headers" || field === "env") && raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -89,6 +96,31 @@ const preserveRedacted = (next: unknown, previous: unknown): unknown => {
 };
 const scopePath = (store: string, scope: string) => path.join(store, scope === "shared" ? "shared" : `machines/${scope.slice(8)}`);
 const readJson = async (file: string, fallback: unknown = {}) => { try { return JSON.parse(await fs.readFile(file, "utf8")) as unknown; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return fallback; throw e; } };
+type UiTransaction = { treePath: string; treeExisted: boolean; files: { relative: string; data: string }[]; manifestPath: string; manifest: string | null };
+const captureTree = async (root: string): Promise<{ existed: boolean; files: { relative: string; data: string }[] }> => {
+  const files: { relative: string; data: string }[] = [];
+  const walk = async (dir: string, prefix = "") => { for (const entry of await fs.readdir(dir, { withFileTypes: true })) { const relative = prefix ? `${prefix}/${entry.name}` : entry.name; const target = path.join(dir, entry.name); if (entry.isDirectory()) await walk(target, relative); else if (entry.isFile()) files.push({ relative, data: (await fs.readFile(target)).toString("base64") }); else throw new Error("Unsupported entry in skill tree"); } };
+  try { await walk(root); return { existed: true, files }; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { existed: false, files: [] }; throw error; }
+};
+const recoverPendingUiTransactions = async (stateDir: string, storeRoot: string): Promise<void> => {
+  const txRoot = path.join(stateDir, "ui-tx"); await fs.mkdir(txRoot, { recursive: true }); const txGuard = await containRoot(stateDir); await txGuard.assertContained(txRoot);
+  const storeGuard = await containRoot(storeRoot);
+  for (const name of await fs.readdir(txRoot)) {
+    if (!/^[a-f0-9]{24}\.json$/.test(name)) continue;
+    const journalPath = path.join(txRoot, name); await txGuard.assertContained(journalPath);
+    const tx = JSON.parse(await fs.readFile(journalPath, "utf8")) as UiTransaction;
+    await storeGuard.assertContained(tx.treePath); await storeGuard.assertContained(tx.manifestPath);
+    await fs.rm(tx.treePath, { recursive: true, force: true });
+    if (tx.treeExisted) { await fs.mkdir(tx.treePath, { recursive: true }); for (const file of tx.files) { const target = path.join(tx.treePath, ...file.relative.split("/")); await storeGuard.assertContained(target); await fs.mkdir(path.dirname(target), { recursive: true }); await atomicWriteFile(target, Buffer.from(file.data, "base64")); } }
+    if (tx.manifest === null) await fs.rm(tx.manifestPath, { force: true }); else await atomicWriteFile(tx.manifestPath, Buffer.from(tx.manifest, "base64"));
+    await fs.rm(journalPath, { force: true });
+  }
+};
+const beginUiTransaction = async (stateDir: string, treePath: string, manifestPath: string): Promise<string> => {
+  const tree = await captureTree(treePath); let manifest: string | null = null; try { manifest = (await fs.readFile(manifestPath)).toString("base64"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  const id = randomBytes(12).toString("hex"); const root = path.join(stateDir, "ui-tx"); await fs.mkdir(root, { recursive: true }); const file = path.join(root, `${id}.json`);
+  await atomicWriteFile(file, JSON.stringify({ treePath, treeExisted: tree.existed, files: tree.files, manifestPath, manifest } satisfies UiTransaction), 0o600); return file;
+};
 const decodeUiManifest = (input: unknown): ScopeManifest => {
   const manifest = decodeScopeManifest(input);
   for (const [id, skill] of Object.entries(manifest.skills ?? {})) if (skill.path !== undefined && !isPortableRelativePath(skill.path)) throw new Error(`Invalid skill path for ${id}`);
@@ -183,7 +215,9 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     const context = await getContext();
     const revision = () => computeStoreRevision(options.storeRoot);
-    const withWriteLock = options.hub?.runWriteLock ?? (<A>(fn: () => Promise<A>) => withStateLock(options.stateDir, fn));
+    const baseWriteLock = options.hub?.runWriteLock ?? (<A>(fn: () => Promise<A>) => withStateLock(options.stateDir, fn));
+    const withWriteLock = <A>(fn: () => Promise<A>) => baseWriteLock(async () => { await recoverPendingUiTransactions(options.stateDir, options.storeRoot); return fn(); });
+    await withWriteLock(async () => {});
     const conditionalWrite = async <T>(expected: string | undefined, operation: () => Promise<T>): Promise<{ conflict?: string; value?: T }> => withWriteLock(async () => {
       const current = await revision(); if (expected !== current) return { conflict: current };
       return { value: await operation() };
@@ -230,11 +264,13 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     const skillGet = /^\/api\/skills\/([^/]+)\/([^/]+)$/.exec(pathname);
     if (skillGet && request.method === "GET") {
       const scope = decodeURIComponent(skillGet[1]!); const id = decodeURIComponent(skillGet[2]!); if (!validScope(scope) || !ID_PATTERN.test(id)) return json({ message: "Invalid scope or item id" }, 400);
-      const guard = await containRoot(options.storeRoot); const manifestFile = path.join(scopePath(options.storeRoot, scope), "config.json"); const manifest = decodeUiManifest(await readJson(manifestFile)); const configured = manifest.skills?.[id]?.path;
-      const base = configured && isPortableRelativePath(configured) ? path.resolve(options.storeRoot, ...configured.split("/")) : path.join(scopePath(options.storeRoot, scope), "skills", id); await guard.assertContained(base);
-      let skillMd = ""; try { const skillPath = path.join(base, "SKILL.md"); await guard.assertContained(skillPath); skillMd = await fs.readFile(skillPath, "utf8"); } catch {}
-      const files: string[] = []; const walk = async (dir: string, prefix = ""): Promise<void> => { for (const entry of await fs.readdir(dir, { withFileTypes: true })) { const relative = prefix ? `${prefix}/${entry.name}` : entry.name; if (!isPortableRelativePath(relative)) continue; const target = path.join(dir, entry.name); try { await guard.assertContained(target); const stat = await fs.lstat(target); if (stat.isSymbolicLink()) continue; if (stat.isDirectory()) await walk(target, relative); else if (stat.isFile() && relative !== "SKILL.md") files.push(relative); } catch {} } }; try { await walk(base); } catch {}
-      return json({ skillMd, files });
+      return withWriteLock(async () => {
+        const guard = await containRoot(options.storeRoot); const manifestFile = path.join(scopePath(options.storeRoot, scope), "config.json"); await guard.assertContained(manifestFile); const manifest = decodeUiManifest(await readJson(manifestFile)); const configured = manifest.skills?.[id]?.path;
+        const base = configured && isPortableRelativePath(configured) ? path.resolve(options.storeRoot, ...configured.split("/")) : path.join(scopePath(options.storeRoot, scope), "skills", id); await guard.assertContained(base);
+        let skillMd = ""; try { const skillPath = path.join(base, "SKILL.md"); await guard.assertContained(skillPath); skillMd = await fs.readFile(skillPath, "utf8"); } catch {}
+        const files: string[] = []; const walk = async (dir: string, prefix = ""): Promise<void> => { for (const entry of await fs.readdir(dir, { withFileTypes: true })) { const relative = prefix ? `${prefix}/${entry.name}` : entry.name; if (!isPortableRelativePath(relative)) continue; const target = path.join(dir, entry.name); try { await guard.assertContained(target); const stat = await fs.lstat(target); if (stat.isSymbolicLink()) continue; if (stat.isDirectory()) await walk(target, relative); else if (stat.isFile() && relative !== "SKILL.md") files.push(relative); } catch {} } }; try { await walk(base); } catch {}
+        return json({ skillMd, files });
+      });
     }
     const saveSkill = /^\/api\/scopes\/([^/]+)\/skills\/([^/]+)$/.exec(pathname);
     if (saveSkill && request.method === "PUT") {
@@ -261,12 +297,14 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         let priorMarkdown: Buffer | undefined; let priorManifest: Buffer | undefined;
         try { priorMarkdown = await fs.readFile(md); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         try { priorManifest = await fs.readFile(manifestFile); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        const txFile = await beginUiTransaction(options.stateDir, dir, manifestFile);
         await fs.mkdir(dir, { recursive: true });
-        try { await writeSkillFile(md, markdown); await writeSkillFile(manifestFile, canonicalJsonString(next)); }
+        try { await writeSkillFile(md, markdown); await writeSkillFile(manifestFile, canonicalJsonString(next)); await fs.rm(txFile, { force: true }); }
         catch (error) {
           const rollbackErrors: unknown[] = [];
           try { if (priorMarkdown) await writeSkillFile(md, priorMarkdown); else await fs.rm(md, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
           try { if (priorManifest) await writeSkillFile(manifestFile, priorManifest); else await fs.rm(manifestFile, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
+          await fs.rm(txFile, { force: true });
           if (rollbackErrors.length) throw new AggregateError([error, ...rollbackErrors], "Skill save failed and rollback was incomplete");
           throw error;
         }
@@ -311,14 +349,17 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         const previous = new Map<string, Buffer | undefined>();
         for (const file of staged) { const output = path.join(destination, ...file.relative.split("/")); await guard.assertContained(output); try { previous.set(file.relative, await fs.readFile(output)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; previous.set(file.relative, undefined); } }
         let priorManifest: Buffer | undefined; try { priorManifest = await fs.readFile(manifestFile); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        const txFile = await beginUiTransaction(options.stateDir, destination, manifestFile);
         try {
           await fs.mkdir(destination, { recursive: true });
           for (const file of staged) await writeSkillFile(path.join(destination, ...file.relative.split("/")), file.bytes);
           await writeSkillFile(manifestFile, canonicalJsonString(next));
+          await fs.rm(txFile, { force: true });
         } catch (error) {
           const rollbackErrors: unknown[] = [];
           for (const file of staged) { const output = path.join(destination, ...file.relative.split("/")); const prior = previous.get(file.relative); try { if (prior) await writeSkillFile(output, prior); else await fs.rm(output, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); } }
           try { if (priorManifest) await writeSkillFile(manifestFile, priorManifest); else await fs.rm(manifestFile, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
+          await fs.rm(txFile, { force: true });
           if (rollbackErrors.length) throw new AggregateError([error, ...rollbackErrors], "Skill import failed and rollback was incomplete");
           throw error;
         }
@@ -332,8 +373,9 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         await exportBundle(options.storeRoot, temp); const document = JSON.parse(await fs.readFile(temp, "utf8")) as { files?: { path: string; data: string }[] };
         for (const file of document.files ?? []) if (/^(?:shared|machines\/[^/]+)\/config\.json$/.test(file.path)) {
           const manifest = JSON.parse(Buffer.from(file.data, "base64").toString("utf8"));
-          if (manifestHasInlineCredentials(manifest) || canonicalJsonString(sanitizeManifestForClient(manifest)) !== canonicalJsonString(manifest)) return json({ code: "inline_credentials", message: "Bundle export blocked: replace inline credentials with header_refs, env_refs, or bearer_env first" }, 400);
+          file.data = Buffer.from(canonicalJsonString(sanitizeManifestForClient(manifest))).toString("base64");
         }
+        await atomicWriteFile(temp, JSON.stringify(document));
         const bytes = await fs.readFile(temp); return new Response(bytes, { headers: { "content-type": "application/json", "content-disposition": "attachment; filename=trousse-bundle.json" } });
       } finally { await fs.rm(temp, { force: true }); }
     }
@@ -425,7 +467,8 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     if (pathname === "/api/vault/status" && request.method === "GET") {
       const [vault, scope] = await Promise.all([getVault(), resolveScope(options.storeRoot, machineId)]);
-      const allScopes = options.mode === "hub" ? await Promise.all((options.hub?.listPeers?.() ?? []).map(peer => resolveScope(options.storeRoot, peer.machine_id))) : [scope];
+      const sharedScope = options.mode === "hub" ? await resolveScope(options.storeRoot, "shared") : scope;
+      const allScopes = options.mode === "hub" ? [sharedScope, ...await Promise.all((options.hub?.listPeers?.() ?? []).map(peer => resolveScope(options.storeRoot, peer.machine_id)))] : [scope];
       const configured = [...new Map(allScopes.flatMap(machineScope => Object.entries(machineScope.mcps).filter(([, item]) => item.config.url && item.config.oauth).map(([mcpId, item]) => [mcpId, { mcpId, mode: "oauth", config: item.config }] as const))).values()];
       if (!vault) return json({ unlocked: false, revision: "empty", secrets: [], oauth: configured.map(({ mcpId, mode }) => ({ mcpId, connected: false, mode })) });
       const secrets = vault.revision === "empty" ? [] : await Effect.runPromise(vault.api.listSecretNames());
@@ -445,15 +488,28 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     const authMcp = /^\/api\/auth\/mcp\/([^/]+)$/.exec(pathname);
     if (authMcp && request.method === "POST") {
-      const id = decodeURIComponent(authMcp[1]!); if (!ID_PATTERN.test(id)) return json({ message: "Invalid MCP id" }, 400); const scope = await resolveScope(options.storeRoot, machineId); const mcp = scope.mcps[id]?.config; if (!mcp?.url || !mcp.oauth) return json({ mode: "native-fallback", instructions: "Configure native MCP authentication." });
-      if (options.mode === "hub" && !["localhost", "127.0.0.1", "[::1]"].includes(new URL(options.publicOrigin ?? request.url).hostname)) return json({ mode: "native-fallback", instructions: "Run `trousse auth " + id + "` on a local machine (or connect via localhost) so the OAuth redirect can reach the local loopback callback." });
+      const id = decodeURIComponent(authMcp[1]!); if (!ID_PATTERN.test(id)) return json({ message: "Invalid MCP id" }, 400);
+      const authBody = await request.json().catch(() => ({})) as { machineId?: unknown };
+      const sharedScope = await resolveScope(options.storeRoot, "shared");
+      let mcp = sharedScope.mcps[id]?.config;
+      if (!mcp?.url || !mcp.oauth) {
+        const peers = options.hub?.listPeers?.() ?? [];
+        const selected = typeof authBody.machineId === "string" ? authBody.machineId : undefined;
+        if (selected && (!ID_PATTERN.test(selected) || !peers.some(peer => peer.machine_id === selected))) return json({ message: "Invalid machine id" }, 400);
+        if (selected) { const peerScope = await resolveScope(options.storeRoot, selected); mcp = peerScope.mcps[id]?.config; }
+        else {
+          for (const peer of peers) { const peerScope = await resolveScope(options.storeRoot, peer.machine_id); if (peerScope.mcps[id]) { return json({ mode: "native-fallback", instructions: `Run \`trousse auth ${id} --machine ${peer.machine_id}\` on peer ${peer.machine_id} to complete OAuth.` }); } }
+        }
+      }
+      if (!mcp?.url || !mcp.oauth) return json({ mode: "native-fallback", instructions: "Configure native MCP authentication." });
+      if (options.mode === "hub" && !["localhost", "127.0.0.1", "[::1]"].includes(new URL(options.publicOrigin ?? request.url).hostname)) return json({ mode: "native-fallback", instructions: `Run \`trousse auth ${id} --machine ${typeof authBody.machineId === "string" ? authBody.machineId : machineId}\` on a local machine (or connect via localhost) so the OAuth redirect can reach the local loopback callback.` });
       await (await containRoot(options.storeRoot)).assertContained(vaultPath); const key = await ensureVaultKey(keychain); const vault = options.vault ?? makeVaultService(vaultPath, key);
       const resourceUrl = mcp.oauth.resource ?? mcp.url;
       oauthFlows.get(id)?.controller.abort();
       if (oauthFlows.size >= 8) { const oldest = oauthFlows.keys().next().value; if (oldest) oauthFlows.get(oldest)?.controller.abort(); }
       let resolveUrl!: (value: string) => void; const urlReady = new Promise<string>((resolve) => { resolveUrl = resolve; });
       const controller = new AbortController();
-      const flow = withWriteLock(() => authorizeOAuth(id, resourceUrl, vault, { signal: controller.signal, openAuthorizationUrl: async url => { resolveUrl(url); } }));
+      const flow = authorizeOAuth(id, resourceUrl, vault, { signal: controller.signal, openAuthorizationUrl: async url => { resolveUrl(url); } });
       const record = { flow, controller }; oauthFlows.set(id, record);
       void flow.then(async () => { if (oauthFlows.get(id) === record) oauthFlows.delete(id); if (options.hub?.broadcastVaultUpdated) await options.hub.broadcastVaultUpdated(); else await broadcast(); }, () => { if (oauthFlows.get(id) === record) oauthFlows.delete(id); });
       const outcome = await Promise.race([urlReady.then(url => ({ kind: "url" as const, url })), flow.then(result => ({ kind: "done" as const, result }))]);

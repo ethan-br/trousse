@@ -51,15 +51,14 @@ export class HubPeerClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private revision = "";
   private installTail: Promise<void> = Promise.resolve();
+  private readonly socketReadiness = new WeakMap<WebSocket, { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void }>();
   private installFailure: Error | null = null;
   private vaultWriteTail: Promise<void> = Promise.resolve();
-  private readyResolve!: () => void;
-  private readyReject!: (error: Error) => void;
-  private readyPromise: Promise<void> = this.newReadiness();
   private readonly activeTasks = new Set<Promise<void>>();
   constructor(readonly options: HubPeerClientOptions) {}
 
-  private newReadiness(): Promise<void> { const promise = new Promise<void>((resolve, reject) => { this.readyResolve = resolve; this.readyReject = reject; }); promise.catch(() => {}); return promise; }
+  private newReadiness(socket: WebSocket): Promise<void> { let resolve!: () => void; let reject!: (error: Error) => void; const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; }); promise.catch(() => {}); this.socketReadiness.set(socket, { promise, resolve, reject }); return promise; }
+  private runCacheTask<A>(fn: () => Promise<A>): Promise<A> { let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; }); const previous = this.installTail; this.installTail = previous.then(() => gate); return previous.then(fn).finally(release); }
   private async withVaultWriteLock<A>(fn: () => Promise<A>): Promise<A> {
     const previous = this.vaultWriteTail; let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; }); this.vaultWriteTail = previous.then(() => gate); await previous;
     try { return await fn(); } finally { release(); }
@@ -73,9 +72,8 @@ export class HubPeerClient {
     return fetch(new URL(pathname, this.options.hubUrl), { ...init, headers, signal });
   }
 
-  async pullSnapshot(): Promise<{ revision: string; conflicts: readonly string[]; syncedAt: string }> {
-    let release!: () => void; const next = new Promise<void>((resolve) => { release = resolve; }); const previous = this.installTail; this.installTail = previous.then(() => next);
-    await previous;
+  async pullSnapshot(): Promise<{ revision: string; conflicts: readonly string[]; syncedAt: string }> { return this.runCacheTask(() => this.pullSnapshotUnlocked()); }
+  private async pullSnapshotUnlocked(): Promise<{ revision: string; conflicts: readonly string[]; syncedAt: string }> {
     try {
       const response = await this.request(`/api/sync/snapshot?machine=${encodeURIComponent(this.options.machineId)}`);
       if (!response.ok) throw new Error(`hub snapshot failed (${response.status})`);
@@ -103,14 +101,18 @@ export class HubPeerClient {
       const vault = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(vault);
       await this.withVaultWriteLock(() => withVaultLock(vault, async () => {
         if (this.controller.signal.aborted) throw this.controller.signal.reason ?? new Error("peer stopped");
-        if (snapshot.vault !== undefined) await atomicWriteFile(vault, snapshot.vault, 0o600);
-        else await fs.rm(vault, { force: true });
+        if (snapshot.vault !== undefined) {
+          let incoming: { revision?: number; vaultId?: string } = {};
+          let current: { revision?: number; vaultId?: string } = {};
+          try { incoming = JSON.parse(snapshot.vault) as typeof incoming; } catch {}
+          try { current = JSON.parse(await fs.readFile(vault, "utf8")) as typeof current; } catch {}
+          if (!(incoming.vaultId && incoming.vaultId === current.vaultId && typeof incoming.revision === "number" && typeof current.revision === "number" && current.revision > incoming.revision)) await atomicWriteFile(vault, snapshot.vault, 0o600);
+        } else await fs.rm(vault, { force: true });
       }));
       this.revision = snapshot.revision;
       this.installFailure = null;
       return { revision: snapshot.revision, conflicts: [], syncedAt: new Date().toISOString() };
     } catch (error) { this.installFailure = error instanceof Error ? error : new Error("snapshot installation failed"); throw error; }
-    finally { release(); }
   }
 
   async pushManifest(scope: "shared" | { readonly machine: MachineId }, manifest: unknown, expectedRevision?: string): Promise<string> {
@@ -122,8 +124,8 @@ export class HubPeerClient {
     const body = await response.json() as { revision: string }; this.revision = body.revision; return body.revision;
   }
 
-  async pushVault(envelope: string, expectedRevision?: string, oauthLease?: { mcpId: string; leaseToken: string }): Promise<string> {
-    const response = await this.request(`/api/sync/vault?machine=${encodeURIComponent(this.options.machineId)}`, { method: "PUT", body: JSON.stringify({ envelope, ...(expectedRevision === undefined ? {} : { expectedRevision }), ...(oauthLease === undefined ? {} : { oauthLease }) }) });
+  async pushVault(envelope: string, expectedRevision?: string, oauthLease?: { mcpId: string; leaseToken: string }, signal?: AbortSignal): Promise<string> {
+    const response = await this.request(`/api/sync/vault?machine=${encodeURIComponent(this.options.machineId)}`, { method: "PUT", body: JSON.stringify({ envelope, ...(expectedRevision === undefined ? {} : { expectedRevision }), ...(oauthLease === undefined ? {} : { oauthLease }) }), signal });
     if (!response.ok) throw new Error(`hub vault push failed (${response.status})`);
     const body = await response.json() as { vaultRevision: string }; return body.vaultRevision;
   }
@@ -132,8 +134,8 @@ export class HubPeerClient {
     if (!response.ok) throw new Error(`hub vault pull failed (${response.status})`);
     return (await response.json() as { envelope: string | null }).envelope;
   }
-  async pullVaultState(): Promise<{ envelope: string | null; revision: string }> {
-    const response = await this.request(`/api/sync/vault?machine=${encodeURIComponent(this.options.machineId)}`);
+  async pullVaultState(signal?: AbortSignal): Promise<{ envelope: string | null; revision: string }> {
+    const response = await this.request(`/api/sync/vault?machine=${encodeURIComponent(this.options.machineId)}`, { signal });
     if (!response.ok) throw new Error(`hub vault pull failed (${response.status})`);
     const body = await response.json() as { envelope: string | null; vaultRevision: string };
     return { envelope: body.envelope, revision: body.vaultRevision };
@@ -152,34 +154,38 @@ export class HubPeerClient {
 
   async withOAuthRefreshLease<A>(mcpId: string, fn: (lease: { leaseToken: string; signal: AbortSignal; commitVault: (envelopeJson: string, expectedRevision?: string) => Promise<string> }) => Promise<A>): Promise<A> {
     const leaseUrl = `/api/sync/oauth-lease/${encodeURIComponent(mcpId)}`;
+    const controller = new AbortController();
+    const abortOnShutdown = () => controller.abort(this.controller.signal.reason ?? new Error("peer stopped"));
+    if (this.controller.signal.aborted) abortOnShutdown(); else this.controller.signal.addEventListener("abort", abortOnShutdown, { once: true });
     let lease: { leaseToken: string } | null = null;
     for (let attempt = 0; attempt < 120; attempt += 1) {
-      const response = await this.request(`${leaseUrl}/acquire?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST" });
+      if (controller.signal.aborted) throw controller.signal.reason ?? new Error("peer stopped");
+      const response = await this.request(`${leaseUrl}/acquire?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", signal: controller.signal });
       if (response.ok) { lease = await response.json() as { leaseToken: string }; break; }
       if (response.status !== 409) throw new Error(`OAuth lease acquire failed (${response.status})`);
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise<void>((resolve, reject) => { const timer = setTimeout(resolve, 250); controller.signal.addEventListener("abort", () => { clearTimeout(timer); reject(controller.signal.reason ?? new Error("peer stopped")); }, { once: true }); });
     }
     if (lease === null) throw new Error("timed out waiting for OAuth refresh lease");
-    const controller = new AbortController();
     let renewal: ReturnType<typeof setInterval> | null = setInterval(() => {
-      void this.request(`${leaseUrl}/renew?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken: lease!.leaseToken }) }).then((response) => {
+      void this.request(`${leaseUrl}/renew?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken: lease!.leaseToken }), signal: controller.signal }).then((response) => {
         if (!response.ok) controller.abort(new Error("OAuth refresh lease lost"));
       }).catch(() => controller.abort(new Error("OAuth refresh lease renewal failed")));
     }, 15_000);
     let failure: unknown;
     try {
       return await this.withVaultWriteLock(async () => {
-        const authoritative = await this.pullVaultState();
+        const authoritative = await this.pullVaultState(controller.signal);
         const vaultPath = path.join(this.options.cachePath, "vault", "vault.enc.json"); const guard = await containRoot(this.options.cachePath); await guard.assertContained(vaultPath);
         await withVaultLock(vaultPath, async () => { if (authoritative.envelope === null) await fs.rm(vaultPath, { force: true }); else await atomicWriteFile(vaultPath, authoritative.envelope, 0o600); });
         if (controller.signal.aborted) throw controller.signal.reason ?? new Error("OAuth refresh lease lost");
-        return await fn({ leaseToken: lease.leaseToken, signal: controller.signal, commitVault: (envelopeJson, expectedRevision = authoritative.revision) => { if (controller.signal.aborted) return Promise.reject(controller.signal.reason ?? new Error("OAuth refresh lease lost")); return this.pushVault(envelopeJson, expectedRevision, { mcpId, leaseToken: lease!.leaseToken }); } });
+        return await fn({ leaseToken: lease.leaseToken, signal: controller.signal, commitVault: (envelopeJson, expectedRevision = authoritative.revision) => { if (controller.signal.aborted) return Promise.reject(controller.signal.reason ?? new Error("OAuth refresh lease lost")); return this.pushVault(envelopeJson, expectedRevision, { mcpId, leaseToken: lease!.leaseToken }, controller.signal); } });
       });
     } catch (error) { failure = error; throw error; }
     finally {
       if (renewal) clearInterval(renewal); renewal = null;
-      try { const response = await this.request(`${leaseUrl}/release?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken: lease.leaseToken }) }); if (!response.ok) throw new Error(`OAuth lease release failed (${response.status})`); }
+      try { const response = await this.request(`${leaseUrl}/release?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken: lease.leaseToken }), signal: controller.signal }); if (!response.ok) throw new Error(`OAuth lease release failed (${response.status})`); }
       catch (error) { if (failure === undefined) throw error; }
+      this.controller.signal.removeEventListener("abort", abortOnShutdown);
     }
   }
 
@@ -189,40 +195,40 @@ export class HubPeerClient {
     this.controller.abort(new Error("peer stopped"));
     if (this.heartbeat) clearInterval(this.heartbeat);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.heartbeat = null; this.reconnectTimer = null; this.readyReject(new Error("peer stopped")); this.socket?.close(); this.socket = null;
+    this.heartbeat = null; this.reconnectTimer = null; if (this.socket) this.socketReadiness.get(this.socket)?.reject(new Error("peer stopped")); this.socket?.close(); this.socket = null;
     await Promise.allSettled([...this.activeTasks, this.installTail]);
   }
   private connect(): void {
     if (this.stopped) return;
-    this.readyPromise = this.newReadiness();
     const base = new URL("/ws/peer", this.options.hubUrl); base.protocol = base.protocol === "https:" ? "wss:" : "ws:";
     base.searchParams.set("machine", this.options.machineId);
     // Bun supports request headers in the WebSocket constructor; the cast keeps the browser-compatible TS declaration usable.
     const socket = new WebSocket(base, { headers: { authorization: `Bearer ${this.options.token}` } } as unknown as string[]);
+    this.newReadiness(socket);
     this.socket = socket;
     socket.onopen = () => {
       socket.send(JSON.stringify({ type: "hello", machineId: this.options.machineId, label: this.options.machineId, revision: this.revision }));
       this.heartbeat = setInterval(() => socket.send(JSON.stringify({ type: "heartbeat", revision: this.revision })), this.options.heartbeatMs ?? 15_000);
     };
     socket.onmessage = (event) => { const task = this.handleMessage(String(event.data), socket).finally(() => this.activeTasks.delete(task)); this.activeTasks.add(task); };
-    socket.onclose = () => { if (this.heartbeat) clearInterval(this.heartbeat); this.heartbeat = null; this.socket = null; this.readyReject(new Error("peer connection closed before snapshot readiness")); if (!this.stopped) this.reconnectTimer = setTimeout(() => this.connect(), 1_000); };
+    socket.onclose = () => { if (this.heartbeat) clearInterval(this.heartbeat); this.heartbeat = null; if (this.socket === socket) this.socket = null; this.socketReadiness.get(socket)?.reject(new Error("peer connection closed before snapshot readiness")); if (!this.stopped) this.reconnectTimer = setTimeout(() => this.connect(), 1_000); };
     socket.onerror = () => socket.close();
   }
   private async handleMessage(raw: string, socket: WebSocket): Promise<void> {
     try {
+      if (this.socket !== socket) return;
       const message = decodeHubMessage(JSON.parse(raw));
-      if (message.type === "welcome") { this.revision = message.revision; try { await this.pullSnapshot(); if (this.stopped) throw new Error("peer stopped"); this.readyResolve(); } catch (error) { this.readyReject(error instanceof Error ? error : new Error("snapshot installation failed")); socket.close(1011, "snapshot installation failed"); throw error; } }
+      if (message.type === "welcome") { this.revision = message.revision; const ready = this.socketReadiness.get(socket); try { await this.pullSnapshot(); if (this.stopped || this.socket !== socket) throw new Error("peer stopped"); ready?.resolve(); } catch (error) { ready?.reject(error instanceof Error ? error : new Error("snapshot installation failed")); socket.close(1011, "snapshot installation failed"); throw error; } }
       else if (message.type === "store_updated") { this.options.onStoreUpdated?.(message.revision); await this.pullSnapshot(); }
       else if (message.type === "rpc_request") {
         if (this.stopped) { try { socket.send(JSON.stringify({ type: "rpc_result", requestId: message.requestId, ok: false, error: "peer_stopped: peer is shutting down" })); } catch {} return; }
-        await this.readyPromise;
-        await this.installTail;
+        await (this.socketReadiness.get(socket)?.promise ?? Promise.reject(new Error("peer socket is not ready")));
         if (this.installFailure) throw this.installFailure;
         if (this.stopped) return;
         const handler = this.options.onRpc?.[message.method];
         try {
           if (!handler) throw new Error(`no handler registered for ${message.method}`);
-          const result = await handler(message.input);
+          const result = await this.runCacheTask(() => handler(message.input));
           socket.send(JSON.stringify({ type: "rpc_result", requestId: message.requestId, ok: true, result }));
         } catch (error) {
           const tagged = error as { code?: string; _tag?: string; message?: string };
