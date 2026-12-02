@@ -7,8 +7,8 @@ import { promisify } from "node:util";
 import { ConflictError, LockError, StorageError, SyncConflictError, ValidationError } from "./errors";
 import { resolveScope } from "./resolver";
 import { ADAPTER_REGISTRY, detectShadowMcps, isCursorAgentCli, type AdapterTarget, type HarnessAdapter } from "./adapters";
-import { DAEMON_PROXY_WARNING, shouldProxyMcp, unmanagedEnvRefs, wiredMcpConfig } from "./mcp-wire";
-import { ensureProxyEndpoint, isLocalDaemonRunning, type ProxyEndpoint } from "./proxy-state";
+import { DAEMON_ENDPOINT_MISMATCH, DAEMON_PROXY_WARNING, isTrousseManagedNative, shouldProxyMcp, unmanagedEnvRefs, wiredMcpConfig } from "./mcp-wire";
+import { ensureProxyEndpoint, localDaemonStatus, readProxyEndpoint, type ProxyEndpoint } from "./proxy-state";
 import {
   decodeBackupJournal, decodeOwnershipState, type OwnershipState,
   type OwnershipEntry, type AdapterId,
@@ -47,14 +47,18 @@ export interface PlanResult {
   readonly warnings: readonly string[];
   readonly planDigest: string;
   readonly preimageDigests: Readonly<Record<string, string | null>>;
-  readonly plannedOutputs?: {
-    readonly config: ReadonlyMap<string, string>;
-    readonly skills: ReadonlyMap<string, PathSnapshot | null>;
-  };
-  readonly plannedPreimages?: ReadonlyMap<string, PathSnapshot | null>;
-  readonly plannedOwnership?: readonly OwnershipEntry[];
-  readonly plannedTargets?: readonly AdapterTarget[];
 }
+
+interface PlanInternals {
+  readonly config: ReadonlyMap<string, string>;
+  readonly skills: ReadonlyMap<string, PathSnapshot | null>;
+  readonly preimages: ReadonlyMap<string, PathSnapshot | null>;
+  readonly ownership: readonly OwnershipEntry[];
+  readonly targets: readonly AdapterTarget[];
+}
+
+/** Rendered configs stay off the public plan object so a proxy token cannot leak through enumeration. */
+const planInternals = new WeakMap<PlanResult, PlanInternals>();
 
 interface JournalV1 {
   readonly version: 1;
@@ -391,10 +395,7 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
   };
   const digestData = { ...data, desiredDigests };
   const result: PlanResult = { ...data, planDigest: sha256Hex(canonicalJsonString(digestData)) };
-  Object.defineProperty(result, "plannedOutputs", { value: { config, skills }, enumerable: false });
-  Object.defineProperty(result, "plannedPreimages", { value: snapshots, enumerable: false });
-  Object.defineProperty(result, "plannedOwnership", { value: desiredOwnership, enumerable: false });
-  Object.defineProperty(result, "plannedTargets", { value: targets, enumerable: false });
+  planInternals.set(result, { config, skills, preimages: snapshots, ownership: desiredOwnership, targets });
   return result;
 };
 
@@ -473,17 +474,19 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
   withStateLock(ctx.stateDir, async () => {
     await assertNoInterruptedJournals(ctx);
     const plan = await planMachineUnlocked(ctx);
+    const internal = planInternals.get(plan);
+    if (!internal) throw new ValidationError({ message: "plan is missing internal outputs" });
     if (options.expectedPlanDigest && options.expectedPlanDigest !== plan.planDigest) throw new ConflictError({ message: "plan changed since confirmation", conflicts: ["plan digest mismatch"] });
     if (plan.conflicts.length > 0 && !options.force) throw new ConflictError({ message: "plan has conflicts; pass force to apply explicitly", conflicts: plan.conflicts });
     const appId = `${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14)}-${randomUUID().slice(0, 8)}`;
     const guard = await containRoot(ctx.stateDir);
     const backupDir = path.join(guard.root, "backups", appId);
-    const targets = plan.plannedTargets ?? [];
-    const configOutputs = plan.plannedOutputs?.config ?? new Map<string, string>();
-    const skillOutputs = plan.plannedOutputs?.skills ?? new Map<string, PathSnapshot | null>();
+    const targets = internal.targets;
+    const configOutputs = internal.config;
+    const skillOutputs = internal.skills;
     const machinePath = ctx.machineConfigPath ?? path.join(ctx.stateDir, "machine.json");
     const ownershipPath = path.join(ctx.stateDir, "ownership.json");
-    const desiredOwnership = plan.plannedOwnership ?? [];
+    const desiredOwnership = internal.ownership;
     const nextOwnership = canonicalJsonString({ version: 1, entries: desiredOwnership });
     const outputs = new Map(configOutputs);
     outputs.set(ownershipPath, nextOwnership);
@@ -505,7 +508,7 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
     for (const [targetPath, next] of outputs) {
       if (targetPath !== ownershipPath) await (await containRoot(path.dirname(targetPath))).assertContained(targetPath);
       else await guard.assertContained(targetPath);
-      const before = plan.plannedPreimages?.get(targetPath) ?? null;
+      const before = internal.preimages.get(targetPath) ?? null;
       const backupPath = path.join(backupDir, `${index++}.json`);
       await writeJson(backupPath, before);
       changes.push({ path: targetPath, backupPath, before, after: fileSnapshot(next), afterHash: sha256Hex(next) });
@@ -514,7 +517,7 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
       const targetRoot = canonicalSkillRoots.find((row) => targetPath.startsWith(`${row.canonical}${path.sep}`))?.canonical;
       if (!targetRoot) throw new ValidationError({ message: `skill destination is not under a configured target: ${targetPath}` });
       await (await containRoot(targetRoot)).assertContained(targetPath);
-      const before = plan.plannedPreimages?.get(targetPath) ?? null;
+      const before = internal.preimages.get(targetPath) ?? null;
       const backupPath = path.join(backupDir, `${index++}.json`);
       await writeJson(backupPath, before);
       changes.push({ path: targetPath, backupPath, before, after: next, afterHash: snapshotDigest(next) });
@@ -531,11 +534,11 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
     await writeJson(jPath, journal);
     if (snapshotDigest(await snapshotPath(machinePath)) !== plan.preimageDigests[machinePath]) throw new ConflictError({ message: `machine config changed before replacement: ${machinePath}`, conflicts: [machinePath] });
     for (const [targetPath, next] of outputs) {
-      if (snapshotDigest(await snapshotPath(targetPath)) !== snapshotDigest(plan.plannedPreimages?.get(targetPath) ?? null)) throw new ConflictError({ message: `destination changed before replacement: ${targetPath}`, conflicts: [targetPath] });
+      if (snapshotDigest(await snapshotPath(targetPath)) !== snapshotDigest(internal.preimages.get(targetPath) ?? null)) throw new ConflictError({ message: `destination changed before replacement: ${targetPath}`, conflicts: [targetPath] });
       await atomicWriteFile(targetPath, next, 0o600);
     }
     for (const [targetPath, next] of skillOutputs) {
-      if (snapshotDigest(await snapshotPath(targetPath)) !== snapshotDigest(plan.plannedPreimages?.get(targetPath) ?? null)) throw new ConflictError({ message: `destination changed before replacement: ${targetPath}`, conflicts: [targetPath] });
+      if (snapshotDigest(await snapshotPath(targetPath)) !== snapshotDigest(internal.preimages.get(targetPath) ?? null)) throw new ConflictError({ message: `destination changed before replacement: ${targetPath}`, conflicts: [targetPath] });
       await restoreSnapshot(targetPath, next);
     }
     await writeJson(jPath, { ...journal, status: "applied" });
@@ -763,6 +766,7 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
     for (const entry of doc.readEntries()) {
       if (wanted && !wanted.has(entry.id)) continue;
       if (!ID_PATTERN.test(entry.id)) { skipped.push(`${target.id}/${entry.id}: invalid id`); continue; }
+      if (isTrousseManagedNative(entry.value)) { skipped.push(`${target.id}/${entry.id}: already managed by Trousse proxy/exec`); continue; }
       const config = adapter.decodeMcp(entry.id, entry.value);
       if (config === null) { skipped.push(`${target.id}/${entry.id}: unsupported native shape`); continue; }
       manifest = targetManifests.get(layer) ?? manifest;
@@ -1072,7 +1076,15 @@ export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {})
       for (const ref of unmanagedEnvRefs(config, adapter)) if (process.env[ref] === undefined) findings.push({ level: "warning", message: `environment reference ${ref} is missing for ${adapter.displayName}/${id}` });
     }
   }
-  if (proxiedMcp && !(await isLocalDaemonRunning(ctx.stateDir))) findings.push({ level: "warning", message: DAEMON_PROXY_WARNING });
+  if (proxiedMcp) {
+    let endpoint: ProxyEndpoint | undefined;
+    let endpointInvalid = false;
+    try { endpoint = await readProxyEndpoint(ctx.stateDir); }
+    catch { endpointInvalid = true; findings.push({ level: "warning", message: "stateDir/proxy.json is unreadable or invalid. Repair it before using proxied MCPs." }); }
+    const daemon = await localDaemonStatus(ctx.stateDir);
+    if (!daemon.running) findings.push({ level: "warning", message: DAEMON_PROXY_WARNING });
+    else if (!endpointInvalid && endpoint && daemon.port !== undefined && daemon.proxyToken !== undefined && (daemon.port !== endpoint.port || daemon.proxyToken !== endpoint.proxyToken)) findings.push({ level: "warning", message: DAEMON_ENDPOINT_MISMATCH });
+  }
   for (const shadow of await detectShadowMcps(targets)) findings.push({ level: "warning", message: `${shadow.reason}: ${shadow.targetId}/${shadow.mcpId}` });
   return { ok: findings.every((item) => item.level !== "error"), findings };
 };

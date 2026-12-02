@@ -164,6 +164,13 @@ describe("local HTTP proxy", () => {
       expect((await fetch(`${base}/mcp/demo`)).status).toBe(401);
       expect((await fetch(`${base}/mcp/demo`, { headers: { authorization: "Bearer test-token", origin: "https://example.com" } })).status).toBe(403);
       const response = await fetch(`${base}/mcp/demo`, { headers: { authorization: "Bearer test-token" } }); expect(response.status).toBe(200);
+      const overridden = startHttpProxy({ mcps: { demo: { url: "https://base.example/mcp" } }, resolveMcp: (id, adapterId) => adapterId === "codex" && id === "demo" ? { url: "https://codex.example/mcp" } : undefined, vault: svc, loopbackToken: "test-token", fetcher: async (input) => new Response(String(input)) });
+      try {
+        const baseRoute = await fetch(`http://127.0.0.1:${overridden.port}/mcp/demo`, { headers: { authorization: "Bearer test-token" } });
+        const adapterRoute = await fetch(`http://127.0.0.1:${overridden.port}/mcp/codex/demo`, { headers: { authorization: "Bearer test-token" } });
+        expect(await baseRoute.text()).toBe("https://base.example/mcp");
+        expect(await adapterRoute.text()).toBe("https://codex.example/mcp");
+      } finally { overridden.stop(true); }
     } finally { server.stop(true); }
   });
   test("injects vault header references and preserves event-stream responses", async () => {

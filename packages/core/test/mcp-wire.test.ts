@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { ADAPTER_REGISTRY } from "../src/adapters";
-import { applyPlan, planMachine, rollbackApplication, runDoctor, type EngineContext } from "../src/engine";
+import { adoptItems, applyPlan, planMachine, rollbackApplication, runDoctor, type EngineContext } from "../src/engine";
 import { DAEMON_PROXY_WARNING, defaultTroussePaths, shouldExecMcp, shouldProxyMcp, trousseExecArgs } from "../src/mcp-wire";
 import { DEFAULT_PROXY_PORT, PROXY_STATE_FILENAME, PROXY_TOKEN_HEADER, ensureProxyEndpoint, readProxyEndpoint } from "../src/proxy-state";
 import { createStore, withTempDir } from "./helpers";
@@ -51,19 +51,26 @@ describe("proxy endpoint persistence", () => {
     });
   });
 
-  test("repairs an unusable proxy file and refuses a symlinked endpoint", async () => {
+  test("rejects an invalid proxy file, tightens loose permissions, and refuses a symlink", async () => {
     await withTempDir(async (directory) => {
       const stateDir = path.join(directory, "state");
       await fs.mkdir(stateDir, { recursive: true });
       const file = path.join(stateDir, PROXY_STATE_FILENAME);
       await fs.writeFile(file, "{not json");
-      const repaired = await ensureProxyEndpoint(stateDir);
-      expect(repaired.port).toBe(DEFAULT_PROXY_PORT);
-      expect(await readProxyEndpoint(stateDir)).toEqual(repaired);
+      await expect(readProxyEndpoint(stateDir)).rejects.toThrow(/invalid/);
+      const token = "a".repeat(32);
+      await fs.writeFile(file, `${JSON.stringify({ port: DEFAULT_PROXY_PORT, proxyToken: token })}\n`);
+      if (process.platform !== "win32") {
+        await fs.chmod(stateDir, 0o755);
+        await fs.chmod(file, 0o644);
+        expect(await readProxyEndpoint(stateDir)).toEqual({ port: DEFAULT_PROXY_PORT, proxyToken: token });
+        expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+        expect((await fs.stat(stateDir)).mode & 0o077).toBe(0);
+      }
       if (process.platform === "win32") return;
       await fs.rm(file);
       await fs.symlink(path.join(directory, "outside"), file);
-      await expect(ensureProxyEndpoint(stateDir)).rejects.toThrow(/symbolic link|junction/);
+      await expect(readProxyEndpoint(stateDir)).rejects.toThrow(/symbolic link|junction|regular file/);
     });
   });
 });
@@ -78,11 +85,11 @@ describe("MCP wiring decisions", () => {
     expect(shouldProxyMcp({ url: "https://mcp.example/mcp", header_refs: { "x-api-key": "API_TOKEN" } }, codex)).toBe(true);
     expect(shouldProxyMcp({ url: "https://mcp.example/mcp", bearer_env: "API_TOKEN" }, codex)).toBe(true);
     expect(shouldProxyMcp({ url: "https://mcp.example/mcp", oauth: { mode: "auto" } }, antigravity)).toBe(true);
-    expect(shouldProxyMcp({ url: "https://mcp.example/mcp", auth: "oauth" }, antigravity)).toBe(true);
+    expect(shouldProxyMcp({ url: "https://mcp.example/mcp", auth: "oauth" }, antigravity)).toBe(false);
     expect(shouldProxyMcp({ url: "https://mcp.example/mcp", oauth: { mode: "native" } }, antigravity)).toBe(false);
     expect(shouldProxyMcp({ url: "https://mcp.example/mcp", oauth: { mode: "auto" } }, codex)).toBe(false);
     const defaults = defaultTroussePaths();
-    expect(trousseExecArgs("demo", { storeRoot: defaults.storeRoot, stateDir: defaults.stateDir, machineId: "default" })).toEqual(["exec", "demo"]);
+    expect(trousseExecArgs("demo", { storeRoot: defaults.storeRoot, stateDir: defaults.stateDir, machineId: "default" }, "codex")).toEqual(["exec", "demo", "--adapter", "codex"]);
   });
 });
 
@@ -101,11 +108,13 @@ describe("plan apply rollback wiring", () => {
       expect(rendered).toContain('command = "trousse"');
       expect(rendered).toContain('"exec"');
       expect(rendered).toContain('"demo"');
+      expect(rendered).toContain("--adapter");
       expect(rendered).toContain("--store");
       expect(rendered).toContain("--state-dir");
       expect(rendered).toContain("--machine");
       expect(rendered).toContain("GITHUB_TOKEN");
-      expect(rendered).toContain("plain");
+      expect(rendered).not.toContain("plain");
+      expect(rendered).not.toContain("cwd");
       expect(rendered).not.toContain("super-secret-value");
       expect(rendered).not.toContain('command = "node"');
       await expect(fs.access(path.join(ctx.stateDir, PROXY_STATE_FILENAME))).rejects.toThrow();
@@ -141,9 +150,9 @@ describe("plan apply rollback wiring", () => {
       expect(plan.warnings.some((warning) => /for (proxied|keyed|bearer|gravity)/.test(warning))).toBe(false);
       const applied = await applyPlan(ctx, { expectedPlanDigest: plan.planDigest });
       const codexText = await fs.readFile(codex.config, "utf8");
-      expect(codexText).toContain(`http://127.0.0.1:${endpoint.port}/mcp/proxied`);
-      expect(codexText).toContain(`http://127.0.0.1:${endpoint.port}/mcp/keyed`);
-      expect(codexText).toContain(`http://127.0.0.1:${endpoint.port}/mcp/bearer`);
+      expect(codexText).toContain(`http://127.0.0.1:${endpoint.port}/mcp/codex/proxied`);
+      expect(codexText).toContain(`http://127.0.0.1:${endpoint.port}/mcp/codex/keyed`);
+      expect(codexText).toContain(`http://127.0.0.1:${endpoint.port}/mcp/codex/bearer`);
       expect(codexText).toContain(PROXY_TOKEN_HEADER);
       expect(codexText).toContain(endpoint.proxyToken);
       expect(codexText).not.toContain("https://mcp.example/mcp");
@@ -156,12 +165,12 @@ describe("plan apply rollback wiring", () => {
       expect(keyed?.["env_http_headers"] ?? {}).toEqual({});
       expect(keyed?.["bearer_token_env_var"]).toBeUndefined();
       const gravityText = await fs.readFile(antigravity.config, "utf8");
-      expect(gravityText).toContain(`http://127.0.0.1:${endpoint.port}/mcp/gravity`);
+      expect(gravityText).toContain(`http://127.0.0.1:${endpoint.port}/mcp/antigravity/gravity`);
       expect(gravityText).toContain(endpoint.proxyToken);
       expect(gravityText).not.toContain("https://gravity.example/mcp");
       expect(gravityText).not.toContain("oauth");
       expect(gravityText).toContain("https://native.example/mcp");
-      expect(gravityText).not.toContain("/mcp/native");
+      expect(gravityText).not.toContain("/mcp/antigravity/native");
       const again = await planMachine(ctx);
       expect(mcpActions(again.actions).every((action) => action.action === "unchanged")).toBe(true);
       expect(again.conflicts).toEqual([]);
@@ -200,6 +209,107 @@ describe("plan apply rollback wiring", () => {
       expect(plan.warnings.some((warning) => warning.includes("does not interpolate"))).toBe(false);
       const doctor = await runDoctor(ctx);
       expect(doctor.findings.some((finding) => finding.message.includes("TROUSSE_UNSET_ENV_REF_ZZ"))).toBe(false);
+    });
+  });
+
+  test("does not expose the proxy token on any plan property", async () => {
+    await withTempDir(async (directory) => {
+      const target = codexTarget(directory);
+      const ctx = await contextFor(directory, { demo: { url: "https://mcp.example/mcp", oauth: { mode: "proxy" }, targets: ["codex"] } }, [target]);
+      const plan = await planMachine(ctx);
+      const token = (await readProxyEndpoint(ctx.stateDir))!.proxyToken;
+      const names = Object.getOwnPropertyNames(plan);
+      expect(names).not.toContain("plannedOutputs");
+      for (const name of names) {
+        const value = (plan as unknown as Record<string, unknown>)[name];
+        expect(JSON.stringify(value) ?? "").not.toContain(token);
+      }
+      for (const symbol of Object.getOwnPropertySymbols(plan)) {
+        const value = (plan as unknown as Record<symbol, unknown>)[symbol];
+        expect(JSON.stringify(value) ?? "").not.toContain(token);
+      }
+    });
+  });
+
+  test("adopt skips generated proxy and exec entries", async () => {
+    await withTempDir(async (directory) => {
+      const target = codexTarget(directory);
+      const ctx = await contextFor(directory, {
+        wrapped: { command: "node", args: ["server.js"], env_refs: ["GITHUB_TOKEN"], targets: ["codex"] },
+        proxied: { url: "https://mcp.example/mcp", oauth: { mode: "proxy" }, targets: ["codex"] },
+      }, [target]);
+      await fs.mkdir(ctx.stateDir, { recursive: true });
+      const token = "b".repeat(32);
+      await fs.writeFile(path.join(ctx.stateDir, PROXY_STATE_FILENAME), `${JSON.stringify({ port: 40123, proxyToken: token })}\n`);
+      await applyPlan(ctx);
+      const fresh = path.join(directory, "fresh");
+      const machineId = await createStore(fresh, {});
+      const adopted = await adoptItems({ storeRoot: fresh, stateDir: path.join(directory, "adopt-state"), machineId, targets: [target] });
+      expect(adopted.adopted).toEqual([]);
+      expect(adopted.skipped.filter((item) => item.includes("already managed by Trousse proxy/exec"))).toHaveLength(2);
+      const manifest = await fs.readFile(path.join(fresh, "machines", machineId, "config.json"), "utf8");
+      expect(manifest).not.toContain(token);
+      expect(manifest).not.toContain("exec");
+    });
+  });
+
+  test("applies a relative cwd once through the adapter-specific exec spec", async () => {
+    await withTempDir(async (directory) => {
+      await fs.mkdir(path.join(directory, "child"), { recursive: true });
+      await fs.mkdir(path.join(directory, "codex-dir"), { recursive: true });
+      const target = codexTarget(directory);
+      const ctx = await contextFor(directory, {
+        demo: {
+          command: process.execPath,
+          args: ["-e", "process.stdout.write(process.cwd())"],
+          cwd: "child",
+          env: { VISIBLE: "plain" },
+          env_refs: ["GITHUB_TOKEN"],
+          overrides: { codex: { cwd: "codex-dir" } },
+        },
+      }, [target]);
+      await applyPlan(ctx);
+      const rendered = await fs.readFile(target.config, "utf8");
+      expect(rendered).toContain("--adapter");
+      expect(rendered).toContain("codex");
+      expect(rendered).not.toContain("codex-dir");
+      expect(rendered).not.toContain("child");
+      expect(rendered).not.toContain("plain");
+      const { resolveScope } = await import("../src/resolver");
+      const scope = await resolveScope(ctx.storeRoot, ctx.machineId);
+      const spec = scope.mcps["demo"]!.specs.codex!;
+      expect(spec.cwd).toBe("codex-dir");
+      const code = `import { execStdioMcp } from ${JSON.stringify(path.resolve("packages/proxy/src/exec.ts"))};\nconst result = await execStdioMcp({ command: ${JSON.stringify(process.execPath)}, args: ["-e", "process.stdout.write(process.cwd())"], cwd: ${JSON.stringify(spec.cwd)}, env_refs: ["GITHUB_TOKEN"] }, { secrets: { GITHUB_TOKEN: "x" } }, { stdio: "pipe", baseEnv: process.env });\nprocess.stdout.write(typeof result === "number" ? String(result) : result.stdout);\n`;
+      const child = Bun.spawn([process.execPath, "-e", code], { cwd: directory, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      expect(exitCode, stderr).toBe(0);
+      expect(stdout).toBe(path.join(directory, "codex-dir"));
+    });
+  });
+
+  test("refuses to proxy legacy SSE and leaves bare oauth auth on the harness", async () => {
+    await withTempDir(async (directory) => {
+      const target = codexTarget(directory);
+      const sse = await contextFor(directory, { demo: { url: "https://mcp.example/mcp", transport: "sse", header_refs: { "x-api-key": "API_TOKEN" }, targets: ["codex"] } }, [target]);
+      await expect(planMachine(sse)).rejects.toThrow(/legacy SSE/);
+      const native = await contextFor(path.join(directory, "native"), { demo: { url: "https://mcp.example/mcp", auth: "oauth", targets: ["antigravity"] } }, [antigravityTarget(path.join(directory, "native"))]);
+      await applyPlan(native);
+      const rendered = await fs.readFile(antigravityTarget(path.join(directory, "native")).config, "utf8");
+      expect(rendered).toContain("https://mcp.example/mcp");
+      expect(rendered).not.toContain("127.0.0.1");
+    });
+  });
+
+  test("doctor ignores a null daemon record and reports an invalid proxy file", async () => {
+    await withTempDir(async (directory) => {
+      const target = codexTarget(directory);
+      const ctx = await contextFor(directory, { demo: { url: "https://mcp.example/mcp", oauth: { mode: "proxy" }, targets: ["codex"] } }, [target]);
+      await fs.mkdir(ctx.stateDir, { recursive: true });
+      await fs.writeFile(path.join(ctx.stateDir, "daemon.json"), "null");
+      await fs.writeFile(path.join(ctx.stateDir, PROXY_STATE_FILENAME), "{");
+      const doctor = await runDoctor(ctx);
+      expect(doctor.findings.map((finding) => finding.message)).toContain(DAEMON_PROXY_WARNING);
+      expect(doctor.findings.some((finding) => finding.message.includes("proxy.json"))).toBe(true);
     });
   });
 });

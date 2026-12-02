@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { applyPlan, atomicWriteFile, containRoot, planMachine, protectStateDirectory, readProxyEndpoint, rollbackApplication, runDoctor, StorageError, tryCreateProxyEndpoint, writeProxyEndpoint, type EngineContext } from "@trousse/core";
+import { applyPlan, atomicWriteFile, containRoot, planMachine, protectStateDirectory, readProxyEndpoint, rollbackApplication, runDoctor, StorageError, withStateLock, writeProxyEndpoint, type EngineContext } from "@trousse/core";
 import { acquireFileLock, startHttpProxy, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
 import type { RefreshLease } from "@trousse/proxy";
 import { HubPeerClient, type HubPeerClientOptions } from "@trousse/sync";
@@ -26,21 +26,28 @@ export class TrousseDaemon {
     if (this.handle) return this.handle;
     return stateLock(this.options.stateDir, async()=>{
     await this.options.beforeStart?.(); await fs.mkdir(this.options.stateDir, { recursive: true, mode: 0o700 }); if (process.platform === "win32") await protectWindowsState(this.options.stateDir); const lockPath=path.join(path.resolve(this.options.stateDir),"daemon.lock");
-    try {
-      this.stateLockHandle = await acquireFileLock(lockPath, { maxAttempts: 3, retryDelayMs: 25 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new StorageError({ message: "A daemon already owns this state directory", path: lockPath });
-      throw error;
-    }
-    const explicitPort = this.options.proxyPort;
-    const explicitToken = this.options.proxyToken;
-    const storedProxy = await readProxyEndpoint(this.options.stateDir);
-    // Omitted port reuses proxy.json when present and otherwise binds an
-    // ephemeral port so parallel tests never share 3142. Explicit 0 stays ephemeral.
-    let proxyToken = explicitToken ?? storedProxy?.proxyToken ?? randomBytes(32).toString("base64url");
-    const bindPort = explicitPort !== undefined ? explicitPort : storedProxy?.port ?? 0;
     let server: ReturnType<typeof startHttpProxy> | undefined;
     try {
+      try {
+        this.stateLockHandle = await acquireFileLock(lockPath, { maxAttempts: 3, retryDelayMs: 25 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new StorageError({ message: "A daemon already owns this state directory", path: lockPath });
+        throw error;
+      }
+      const explicitPort = this.options.proxyPort;
+      const explicitToken = this.options.proxyToken;
+      // Same state lock as plan/apply so a concurrent apply's proxy token is kept.
+      const selected = await withStateLock(this.options.stateDir, async () => {
+        const stored = await readProxyEndpoint(this.options.stateDir);
+        const proxyToken = explicitToken ?? stored?.proxyToken ?? randomBytes(32).toString("base64url");
+        const bindPort = explicitPort !== undefined ? explicitPort : stored?.port ?? 0;
+        if (explicitPort !== undefined && explicitPort > 0 && (!stored || stored.port !== explicitPort || stored.proxyToken !== proxyToken)) {
+          await writeProxyEndpoint(this.options.stateDir, { port: explicitPort, proxyToken });
+        }
+        return { proxyToken, bindPort, stored };
+      });
+      let proxyToken = selected.proxyToken;
+      let bindPort = selected.bindPort;
       if (this.options.hub) {
         const hub = this.options.hub;
         const context = this.options.engineContext ?? { storeRoot: hub.cachePath, stateDir: this.options.stateDir, machineId: hub.machineId };
@@ -65,21 +72,24 @@ export class TrousseDaemon {
       const launch = (proxyPort: number, loopbackToken: string) => startHttpProxy({ ...this.options, refreshLease, proxyPort, loopbackToken });
       server = launch(bindPort, proxyToken);
       let port = server.port ?? bindPort;
-      if (storedProxy === undefined && explicitToken === undefined && explicitPort === undefined && port > 0) {
-        const created = await tryCreateProxyEndpoint(this.options.stateDir, { port, proxyToken });
-        if (!created) {
-          const winner = await readProxyEndpoint(this.options.stateDir);
-          if (winner && (winner.proxyToken !== proxyToken || winner.port !== port)) {
-            await server.stop(true);
-            server = undefined;
-            proxyToken = winner.proxyToken;
-            server = launch(winner.port, proxyToken);
-            port = server.port ?? winner.port;
-          }
+      // Explicit port 0 is ephemeral and must not replace a saved port. An omitted
+      // port records the bound port unless another operation published proxy.json first.
+      if (explicitPort !== 0 || selected.stored === undefined) {
+        const adopted = await withStateLock(this.options.stateDir, async () => {
+          const stored = await readProxyEndpoint(this.options.stateDir);
+          if (explicitPort !== undefined && explicitPort > 0) return undefined;
+          if (explicitPort === 0 && stored) return stored;
+          if (stored && explicitToken === undefined && (stored.proxyToken !== proxyToken || stored.port !== port)) return stored;
+          if (port > 0 && (!stored || stored.port !== port || stored.proxyToken !== proxyToken)) await writeProxyEndpoint(this.options.stateDir, { port, proxyToken });
+          return undefined;
+        });
+        if (adopted && explicitPort !== 0 && (adopted.proxyToken !== proxyToken || adopted.port !== port)) {
+          await server.stop(true);
+          server = undefined;
+          proxyToken = adopted.proxyToken;
+          server = launch(adopted.port, proxyToken);
+          port = server.port ?? adopted.port;
         }
-      } else {
-        const persistPort = explicitPort !== undefined && explicitPort > 0 ? explicitPort : explicitPort === undefined && storedProxy?.port ? storedProxy.port : port > 0 ? port : undefined;
-        if (persistPort && (storedProxy?.port !== persistPort || storedProxy?.proxyToken !== proxyToken)) await writeProxyEndpoint(this.options.stateDir, { port: persistPort, proxyToken });
       }
       const statePath = path.join(this.options.stateDir, "daemon.json");
       await atomicWriteFile(statePath, `${JSON.stringify({ pid: process.pid, port, proxyToken, startedAt: new Date().toISOString() }, null, 2)}\n`, 0o600);

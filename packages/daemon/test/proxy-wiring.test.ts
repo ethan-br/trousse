@@ -34,10 +34,10 @@ describe("proxied MCP end to end", () => {
       const plan = await planMachine(ctx);
       await applyPlan(ctx, { expectedPlanDigest: plan.planDigest });
       const rendered = await readFile(config, "utf8");
-      expect(rendered).toContain(`http://127.0.0.1:${handle.port}/mcp/demo`);
+      expect(rendered).toContain(`http://127.0.0.1:${handle.port}/mcp/codex/demo`);
       expect(rendered).toContain(handle.proxyToken);
       expect(JSON.stringify(plan)).not.toContain(handle.proxyToken);
-      const response = await fetch(`http://127.0.0.1:${handle.port}/mcp/demo`, {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/mcp/codex/demo`, {
         method: "POST",
         headers: { "x-trousse-proxy-token": handle.proxyToken, "content-type": "application/json", accept: "application/json" },
         body: "{}",

@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/pr
 import os from "node:os";
 import path from "node:path";
 import { generateServiceManifest } from "../src/service";
+import { runDoctor } from "@trousse/core";
 import { TrousseDaemon } from "../src/daemon";
 import { makeVaultService, generateVaultKey } from "@trousse/proxy";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
@@ -76,7 +77,77 @@ describe("daemon lifecycle", () => {
       const ephemeral = await pinned.start();
       expect(ephemeral.port).not.toBe(1);
       expect(ephemeral.proxyToken).toBe("persisted-token-value");
+      expect(JSON.parse(await readFile(path.join(pinnedDir, "proxy.json"), "utf8"))).toEqual({ port: 1, proxyToken: "persisted-token-value" });
       await leftHandle.stop(); await rightHandle.stop(); await ephemeral.stop();
     } finally { await left.stop(); await right.stop(); await pinned.stop(); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
+  test("keeps a proxy token created while startup is waiting", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-race-"));
+    const stateDir = path.join(dir, "state");
+    const token = "c".repeat(32);
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+    const freePort = probe.port ?? 0;
+    probe.stop(true);
+    await mkdir(stateDir, { recursive: true });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const daemon = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault"), generateVaultKey()), proxyPort: freePort, beforeStart: () => gate });
+    const starting = daemon.start();
+    await writeFile(path.join(stateDir, "proxy.json"), `${JSON.stringify({ port: freePort, proxyToken: token })}\n`);
+    release();
+    try {
+      const handle = await starting;
+      expect(handle.proxyToken).toBe(token);
+      expect(JSON.parse(await readFile(path.join(stateDir, "proxy.json"), "utf8")).proxyToken).toBe(token);
+      await handle.stop();
+    } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+  test("releases the daemon lock when proxy.json is unusable and accepts a repaired file", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-repair-"));
+    const stateDir = path.join(dir, "state");
+    await mkdir(stateDir, { recursive: true });
+    const file = path.join(stateDir, "proxy.json");
+    await writeFile(file, "null\n");
+    const daemon = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault"), generateVaultKey()), proxyPort: 0 });
+    try {
+      await expect(daemon.start()).rejects.toThrow(/invalid/);
+      await rm(file);
+      await symlinkFallback(file, path.join(dir, "outside"));
+      await expect(daemon.start()).rejects.toThrow(/symbolic link|junction|regular file/);
+      await rm(file);
+      const token = "d".repeat(32);
+      await writeFile(file, `${JSON.stringify({ port: 1, proxyToken: token })}\n`);
+      const handle = await daemon.start();
+      expect(handle.proxyToken).toBe(token);
+      expect(handle.port).not.toBe(1);
+      expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ port: 1, proxyToken: token });
+      await handle.stop();
+    } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+  test("warns when the running daemon endpoint does not match proxy.json", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-mismatch-"));
+    const stateDir = path.join(dir, "state");
+    const store = path.join(dir, "store");
+    const token = "e".repeat(32);
+    await mkdir(path.join(store, "shared"), { recursive: true });
+    await mkdir(path.join(store, "machines", "m1"), { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(path.join(store, "shared", "config.json"), JSON.stringify({ mcps: { demo: { url: "https://mcp.example/mcp", oauth: { mode: "proxy" }, targets: ["codex"] } } }));
+    await writeFile(path.join(store, "machines", "m1", "config.json"), "{}\n");
+    await writeFile(path.join(stateDir, "proxy.json"), `${JSON.stringify({ port: 1, proxyToken: token })}\n`);
+    const daemon = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault"), generateVaultKey()), proxyPort: 0 });
+    try {
+      await daemon.start();
+      const doctor = await runDoctor({ storeRoot: store, stateDir, machineId: "m1", targets: [{ id: "codex", adapter: "codex", config: path.join(dir, "codex.toml"), skills: path.join(dir, "skills") }] });
+      const messages = doctor.findings.map((finding) => finding.message).join("\n");
+      expect(messages).toContain("different proxy port or token");
+      expect(messages).not.toContain(token);
+      expect(messages).not.toContain("trousse daemon start");
+    } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
 });
+
+const symlinkFallback = async (link: string, target: string): Promise<void> => {
+  const { symlink } = await import("node:fs/promises");
+  await symlink(target, link);
+};

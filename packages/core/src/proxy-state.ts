@@ -20,8 +20,11 @@ const proxyStatePath = (stateDir: string): string => path.join(stateDir, PROXY_S
 const validPort = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65535;
 
+/** HTTP header token: base64url plus the visible token68 characters, no whitespace or controls. */
+const PROXY_TOKEN_PATTERN = /^[A-Za-z0-9._~+/=_-]{16,256}$/;
+
 const validToken = (value: unknown): value is string =>
-  typeof value === "string" && value.length > 0 && value.length <= 512 && value.trim() === value && !/[\u0000-\u001f\u007f\s]/.test(value);
+  typeof value === "string" && PROXY_TOKEN_PATTERN.test(value);
 
 const parseProxyEndpoint = (text: string): ProxyEndpoint | undefined => {
   try {
@@ -82,21 +85,40 @@ const prepareStateDir = async (stateDir: string): Promise<void> => {
   await (await containRoot(stateDir)).assertContained(filePath);
 };
 
-/** Reads a valid endpoint. Missing or unusable files return undefined and do not create state. */
+const tightenPrivateMode = async (filePath: string, mode: number): Promise<void> => {
+  if (process.platform === "win32" || (mode & 0o077) === 0) return;
+  await fs.chmod(filePath, mode & 0o700);
+};
+
+/**
+ * Reads a valid endpoint. A missing file returns undefined. A symlink, a
+ * non-file, or a token that is not header-safe throws instead of being treated
+ * as absent. Loose POSIX permissions are tightened to owner-only.
+ */
 export const readProxyEndpoint = async (stateDir: string): Promise<ProxyEndpoint | undefined> => {
   const filePath = proxyStatePath(stateDir);
-  try {
-    await (await containRoot(stateDir)).assertContained(filePath);
-  } catch (error) {
+  await (await containRoot(stateDir)).assertContained(filePath);
+  let info: Awaited<ReturnType<typeof fs.lstat>>;
+  try { info = await fs.lstat(filePath); }
+  catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  try {
-    return parseProxyEndpoint(await fs.readFile(filePath, "utf8"));
-  } catch (error) {
+  if (info.isSymbolicLink() || !info.isFile()) throw new StorageError({ message: "proxy endpoint must be a regular file", path: filePath });
+  if (process.platform !== "win32") {
+    if ((info.mode & 0o077) !== 0) await fs.chmod(filePath, 0o600);
+    const dirInfo = await fs.lstat(stateDir);
+    if (!dirInfo.isSymbolicLink() && dirInfo.isDirectory()) await tightenPrivateMode(stateDir, dirInfo.mode);
+  }
+  let text: string;
+  try { text = await fs.readFile(filePath, "utf8"); }
+  catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
+  const parsed = parseProxyEndpoint(text);
+  if (!parsed) throw new StorageError({ message: "proxy endpoint is invalid", path: filePath });
+  return parsed;
 };
 
 /** Atomically replaces `proxy.json`. Callers pass a positive port and the token the daemon will accept. */
@@ -164,39 +186,56 @@ export const ensureProxyEndpoint = async (
   return next;
 };
 
-export const proxyMcpUrl = (port: number, id: string): string =>
-  `http://127.0.0.1:${port}/mcp/${encodeURIComponent(id)}`;
+export const proxyMcpUrl = (port: number, id: string, adapterId?: string): string =>
+  adapterId
+    ? `http://127.0.0.1:${port}/mcp/${encodeURIComponent(adapterId)}/${encodeURIComponent(id)}`
+    : `http://127.0.0.1:${port}/mcp/${encodeURIComponent(id)}`;
 
-/** True when `daemon.json` names a live process that still answers the loopback identity check. */
-export const isLocalDaemonRunning = async (stateDir: string): Promise<boolean> => {
+export interface DaemonRecord { readonly pid: number; readonly port: number; readonly proxyToken: string }
+export interface LocalDaemonStatus { readonly running: boolean; readonly port?: number; readonly proxyToken?: string }
+
+/** Parses `daemon.json` without throwing. `null`, malformed JSON, and missing fields are absent. */
+export const readDaemonRecord = async (stateDir: string): Promise<DaemonRecord | undefined> => {
   const filePath = path.join(stateDir, "daemon.json");
   try {
     await (await containRoot(stateDir)).assertContained(filePath);
+    const text = await fs.readFile(filePath, "utf8");
+    const state = JSON.parse(text) as unknown;
+    if (!state || typeof state !== "object" || Array.isArray(state)) return undefined;
+    const record = state as { pid?: unknown; port?: unknown; proxyToken?: unknown };
+    if (typeof record.pid !== "number" || !Number.isInteger(record.pid) || record.pid <= 0) return undefined;
+    if (typeof record.port !== "number" || !Number.isInteger(record.port) || record.port <= 0 || record.port > 65535) return undefined;
+    if (!validToken(record.proxyToken)) return undefined;
+    return { pid: record.pid, port: record.port, proxyToken: record.proxyToken };
   } catch {
-    return false;
+    return undefined;
   }
-  let text: string;
-  try { text = await fs.readFile(filePath, "utf8"); }
-  catch { return false; }
-  let state: { pid?: unknown; port?: unknown; proxyToken?: unknown };
-  try { state = JSON.parse(text) as { pid?: unknown; port?: unknown; proxyToken?: unknown }; }
-  catch { return false; }
-  if (typeof state.pid !== "number" || !Number.isInteger(state.pid) || state.pid <= 0) return false;
-  if (typeof state.port !== "number" || !Number.isInteger(state.port) || state.port <= 0 || state.port > 65535) return false;
-  if (!validToken(state.proxyToken)) return false;
-  try { process.kill(state.pid, 0); }
+};
+
+const daemonIdentityMatches = async (record: DaemonRecord): Promise<boolean> => {
+  try { process.kill(record.pid, 0); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EPERM") return false;
   }
   try {
-    const response = await fetch(`http://127.0.0.1:${state.port}/__trousse/identity`, {
-      headers: { authorization: `Bearer ${state.proxyToken}` },
+    const response = await fetch(`http://127.0.0.1:${record.port}/__trousse/identity`, {
+      headers: { authorization: `Bearer ${record.proxyToken}` },
       signal: AbortSignal.timeout(1500),
     });
     if (!response.ok) return false;
     const body = await response.json() as { pid?: unknown };
-    return body.pid === state.pid;
+    return body.pid === record.pid;
   } catch {
     return false;
   }
 };
+
+/** Live daemon endpoint when `daemon.json` still answers the loopback identity check. */
+export const localDaemonStatus = async (stateDir: string): Promise<LocalDaemonStatus> => {
+  const record = await readDaemonRecord(stateDir);
+  if (!record || !(await daemonIdentityMatches(record))) return { running: false };
+  return { running: true, port: record.port, proxyToken: record.proxyToken };
+};
+
+export const isLocalDaemonRunning = async (stateDir: string): Promise<boolean> =>
+  (await localDaemonStatus(stateDir)).running;

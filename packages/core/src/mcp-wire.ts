@@ -1,9 +1,12 @@
 import path from "node:path";
 import type { HarnessAdapter } from "./adapters/types";
+import { ValidationError } from "./errors";
 import { PROXY_TOKEN_HEADER, proxyMcpUrl, type ProxyEndpoint } from "./proxy-state";
 import type { McpConfig } from "./schema";
 
 export const DAEMON_PROXY_WARNING = "Start the local Trousse daemon (`trousse daemon start` or `trousse daemon install`) for proxied MCPs.";
+export const DAEMON_ENDPOINT_MISMATCH = "The local Trousse daemon is running with a different proxy port or token than proxy.json. Restart the daemon so proxied MCPs use the installed endpoint.";
+export const sseProxyMessage = (id: string): string => `Trousse cannot proxy legacy SSE for ${id}; use streamable HTTP or native auth.`;
 
 export interface McpWireContext {
   readonly storeRoot: string;
@@ -12,7 +15,7 @@ export interface McpWireContext {
   readonly trousseExecutable?: string;
 }
 
-type AdapterCapabilities = Pick<HarnessAdapter, "capabilities">;
+type AdapterCapabilities = Pick<HarnessAdapter, "id" | "capabilities">;
 
 /** CLI defaults. Flags that match these are omitted so harness configs stay portable. */
 export const defaultTroussePaths = (env: NodeJS.ProcessEnv = process.env): { readonly storeRoot: string; readonly stateDir: string } => {
@@ -40,24 +43,21 @@ export const shouldExecMcp = (config: McpConfig): boolean =>
 
 /**
  * Remote MCPs that need the local daemon: explicit proxy OAuth, header
- * references, vault bearer tokens, and OAuth that the harness cannot perform.
- * Explicit `oauth.mode: "native"` stays on the harness unless another proxy
- * reason (headers or bearer) also applies.
+ * references, vault bearer tokens, and `oauth.mode: "auto"` when the harness
+ * cannot perform OAuth. `auth: "oauth"` without an `oauth` object stays on the
+ * harness because both `trousse auth` and the proxy require `config.oauth`.
  */
 export const shouldProxyMcp = (config: McpConfig, adapter: AdapterCapabilities): boolean => {
   if (typeof config.url !== "string" || config.url.length === 0) return false;
   if (config.oauth?.mode === "proxy") return true;
   if (hasHeaderRefs(config)) return true;
-  // `bearer_env` is resolved from the Trousse vault (then the environment) by
-  // the local proxy. Adapters that cannot interpolate environment variables
-  // have no other way to supply it.
   if (config.bearer_env) return true;
-  const autoOAuth = config.oauth?.mode !== "native" && (config.oauth?.mode === "auto" || config.auth === "oauth");
-  return autoOAuth && !adapter.capabilities.supportsRemoteOAuth;
+  return config.oauth?.mode === "auto" && !adapter.capabilities.supportsRemoteOAuth;
 };
 
-export const trousseExecArgs = (id: string, ctx: McpWireContext): string[] => {
+export const trousseExecArgs = (id: string, ctx: McpWireContext, adapterId?: string): string[] => {
   const args = ["exec", id];
+  if (adapterId) args.push("--adapter", adapterId);
   const defaults = defaultTroussePaths();
   if (path.resolve(ctx.storeRoot) !== defaults.storeRoot) args.push("--store", ctx.storeRoot);
   if (path.resolve(ctx.stateDir) !== defaults.stateDir) args.push("--state-dir", ctx.stateDir);
@@ -65,21 +65,54 @@ export const trousseExecArgs = (id: string, ctx: McpWireContext): string[] => {
   return args;
 };
 
-/** Rewrites the command without removing vault references or copying secret values. */
-export const execWrappedMcpConfig = (id: string, config: McpConfig, ctx: McpWireContext): McpConfig => ({
-  ...config,
-  command: ctx.trousseExecutable ?? "trousse",
-  args: trousseExecArgs(id, ctx),
-});
+/**
+ * Rewrites the command without copying `cwd` or `env`. `trousse exec` applies
+ * those from the store spec once; putting them on the wrapper would resolve a
+ * relative directory twice.
+ */
+export const execWrappedMcpConfig = (id: string, config: McpConfig, ctx: McpWireContext, adapterId?: string): McpConfig => {
+  const { cwd: _cwd, env: _env, ...rest } = config;
+  return { ...rest, command: ctx.trousseExecutable ?? "trousse", args: trousseExecArgs(id, ctx, adapterId) };
+};
 
 /** Points the harness at the loopback proxy and drops upstream credential material. */
-export const proxiedMcpConfig = (id: string, config: McpConfig, endpoint: ProxyEndpoint): McpConfig => ({
+export const proxiedMcpConfig = (id: string, config: McpConfig, endpoint: ProxyEndpoint, adapterId?: string): McpConfig => ({
   enabled: config.enabled,
   targets: config.targets,
-  transport: config.transport === "sse" ? "sse" : "streamable-http",
-  url: proxyMcpUrl(endpoint.port, id),
+  transport: "streamable-http",
+  url: proxyMcpUrl(endpoint.port, id, adapterId),
   headers: { [PROXY_TOKEN_HEADER]: endpoint.proxyToken },
 });
+
+const trousseCommandName = (command: string): boolean => {
+  const base = path.basename(command).toLowerCase();
+  return base === "trousse" || base === "trousse.exe";
+};
+
+const loopbackProxyUrl = (value: unknown): boolean => {
+  if (typeof value !== "string") return false;
+  try {
+    const url = new URL(value);
+    if (!["127.0.0.1", "localhost", "::1"].includes(url.hostname.toLowerCase())) return false;
+    return /^\/mcp\/[^/]+(?:\/[^/]+)?$/.test(url.pathname);
+  } catch {
+    return false;
+  }
+};
+
+const headerCarriesProxyToken = (value: unknown): boolean =>
+  value !== null && typeof value === "object" && !Array.isArray(value) && Object.prototype.hasOwnProperty.call(value, PROXY_TOKEN_HEADER);
+
+/** Native entries Trousse wrote. Adopt must not copy them into the synced store. */
+export const isTrousseManagedNative = (value: Readonly<Record<string, unknown>>): boolean => {
+  const urls = [value["url"], value["httpUrl"], value["serverUrl"]];
+  const headers = value["headers"] ?? value["http_headers"];
+  if (urls.some(loopbackProxyUrl) && headerCarriesProxyToken(headers)) return true;
+  const command = value["command"];
+  const args = value["args"];
+  if (typeof command === "string" && trousseCommandName(command) && Array.isArray(args) && args[0] === "exec") return true;
+  return Array.isArray(command) && command.length >= 2 && typeof command[0] === "string" && trousseCommandName(command[0]) && command[1] === "exec";
+};
 
 export const wiredMcpConfig = async (
   id: string,
@@ -88,8 +121,11 @@ export const wiredMcpConfig = async (
   ctx: McpWireContext,
   loadProxy: () => Promise<ProxyEndpoint>,
 ): Promise<McpConfig> => {
-  if (shouldProxyMcp(config, adapter)) return proxiedMcpConfig(id, config, await loadProxy());
-  if (shouldExecMcp(config)) return execWrappedMcpConfig(id, config, ctx);
+  if (shouldProxyMcp(config, adapter)) {
+    if (config.transport === "sse") throw new ValidationError({ message: sseProxyMessage(id) });
+    return proxiedMcpConfig(id, config, await loadProxy(), adapter.id);
+  }
+  if (shouldExecMcp(config)) return execWrappedMcpConfig(id, config, ctx, adapter.id);
   return config;
 };
 

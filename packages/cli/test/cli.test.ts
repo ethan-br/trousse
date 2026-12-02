@@ -66,12 +66,12 @@ test("daemon install defaults to the persisted proxy port or 3142", async () => 
     const fresh = await runCli(["--store", store, "--state-dir", state, "--json", "daemon", "install", "--dry-run"]);
     expect(fresh.code).toBe(0);
     const freshCommand = (JSON.parse(fresh.stdout) as { command: string[] }).command;
-    expect(freshCommand[freshCommand.indexOf("--port") + 1]).toBe("3142");
+    expect(freshCommand.includes("--port")).toBe(false);
     await fs.mkdir(state, { recursive: true });
     await fs.writeFile(path.join(state, "proxy.json"), `${JSON.stringify({ port: 32111, proxyToken: "persisted-token-value" })}\n`);
     const persisted = await runCli(["--store", store, "--state-dir", state, "--json", "daemon", "install", "--dry-run"]);
     const persistedCommand = (JSON.parse(persisted.stdout) as { command: string[] }).command;
-    expect(persistedCommand[persistedCommand.indexOf("--port") + 1]).toBe("32111");
+    expect(persistedCommand.includes("--port")).toBe(false);
     const explicit = await runCli(["--store", store, "--state-dir", state, "--port", "4050", "--json", "daemon", "install", "--dry-run"]);
     const explicitCommand = (JSON.parse(explicit.stdout) as { command: string[] }).command;
     expect(explicitCommand[explicitCommand.indexOf("--port") + 1]).toBe("4050");
