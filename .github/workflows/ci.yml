@@ -23,4 +23,6 @@ jobs:
           bun-version: "latest"
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
+      - run: bun run typecheck:web
+      - run: bun run build:web
       - run: bun test
