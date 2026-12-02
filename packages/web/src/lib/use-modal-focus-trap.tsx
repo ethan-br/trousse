@@ -35,9 +35,15 @@ export function useModalFocusTrap(ref: RefObject<HTMLElement | null>, onClose: (
       dialogElements.delete(token);
       const underlying = dialogElements.get(dialogStack.at(-1) ?? Symbol());
       if (underlying?.isConnected) {
-        const target = underlying.querySelector<HTMLElement>('a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])');
-        (target ?? underlying).focus();
-      } else previous?.focus();
+        if (previous?.isConnected && underlying.contains(previous)) {
+          previous.focus();
+        } else {
+          const target = underlying.querySelector<HTMLElement>('a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])');
+          (target ?? underlying).focus();
+        }
+      } else if (previous?.isConnected) {
+        previous.focus();
+      }
     };
   }, [ref]);
 }
