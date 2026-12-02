@@ -54,6 +54,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
   const isLoopback = (host: string): boolean => ["127.0.0.1", "::1", "localhost"].includes(normalizeHost(host)) || normalizeHost(host).startsWith("::ffff:127.");
   const publicOrigin = options.publicOrigin === undefined ? undefined : new URL(options.publicOrigin);
   if (options.trustLocalhost === true && !isLoopback(options.hostname ?? "0.0.0.0")) throw new Error("trustLocalhost requires a loopback-bound listener");
+  if (options.trustLocalhost === true && (options.publicOrigin !== undefined || options.trustProxy === true)) throw new Error("trustLocalhost cannot be combined with publicOrigin or trustProxy");
   const guard = await containRoot(options.storeRoot);
   await fs.mkdir(path.dirname(path.resolve(options.dbPath)), { recursive: true });
   const db = new HubDatabase(options.dbPath);
@@ -142,10 +143,17 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         if (serverRef.upgrade(request, { data: { machineId } })) return undefined;
         return json({ error: "websocket upgrade failed" }, 400);
       }
+      const isTransportSecure = (req: Request, ref: HubServerRef, reqUrl: URL): boolean =>
+        reqUrl.protocol === "https:" ||
+        (options.trustProxy === true &&
+          isLoopback(ref.requestIP(req)?.address ?? "") &&
+          req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() === "https");
+
       if (url.pathname === "/api/auth/login" && request.method === "POST") {
         if (!requestBoundary(request, serverRef)) return json({ error: "invalid host or origin" }, 403);
-        const secure: boolean = publicOrigin?.protocol === "https:" || url.protocol === "https:" || options.trustProxy === true && isLoopback(serverRef.requestIP(request)?.address ?? "") && request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() === "https";
-        if (!secure && !isLoopback(url.hostname) && options.allowInsecureRemoteLogin !== true) return json({ error: "HTTPS required" }, 400);
+        const secure = isTransportSecure(request, serverRef, url);
+        const remote = publicOrigin !== undefined ? !isLoopback(publicOrigin.hostname) : !isLoopback(url.hostname);
+        if (!secure && (remote || publicOrigin?.protocol === "https:") && options.allowInsecureRemoteLogin !== true) return json({ error: "HTTPS required" }, 400);
         let body: { passphrase?: unknown };
         try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
         if (typeof body.passphrase !== "string" || !db.verifyOwnerPassphrase(body.passphrase)) return json({ error: "unauthorized" }, 401);
@@ -156,7 +164,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         if (!ownerAuthorized(request, serverRef, true)) return json({ error: "unauthorized" }, 401);
         const cookie = request.headers.get("cookie")?.match(/(?:^|;\s*)trousse_session=([^;]+)/)?.[1];
         if (cookie) db.deleteSession(decodeURIComponent(cookie));
-        const secure = publicOrigin?.protocol === "https:" || url.protocol === "https:" || options.trustProxy === true && isLoopback(serverRef.requestIP(request)?.address ?? "") && request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() === "https";
+        const secure = isTransportSecure(request, serverRef, url);
         return json({ ok: true }, 200, { "set-cookie": `trousse_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure ? "; Secure" : ""}` });
       }
       if (url.pathname === "/api/auth/me" && request.method === "GET") {
@@ -188,6 +196,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         const conflicts = await detectSyncConflicts(guard.root);
         if (conflicts.length) return json({ error: "sync conflicts", files: conflicts }, 409);
         const files: Record<string, { bytes: string; mode: number }> = Object.create(null) as Record<string, { bytes: string; mode: number }>;
+        let nonportable: string | null = null;
         for (const prefix of ["shared", `machines/${machineId}`]) {
           const root = path.join(guard.root, ...prefix.split("/"));
           await guard.assertContained(root);
@@ -198,14 +207,19 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
               if (entry.name === ".git" || entry.name === "node_modules") continue;
               const child = path.join(dir, entry.name); await guard.assertContained(child);
               const childRel = rel ? `${rel}/${entry.name}` : entry.name;
-              if (entry.isDirectory()) await walk(child, childRel);
-              else if (entry.isFile() && isPortableRelativePath(childRel)) {
+              if (entry.isDirectory()) { await walk(child, childRel); if (nonportable !== null) return; }
+              else if (entry.isFile()) {
+                if (!isPortableRelativePath(childRel)) { nonportable = `${prefix}/${childRel}`; return; }
                 const info = await fs.stat(child);
-                files[`${prefix}/${childRel}`] = { bytes: (await fs.readFile(child)).toString("base64"), mode: info.mode & 0o777 };
+                Object.defineProperty(files, `${prefix}/${childRel}`, {
+                  value: { bytes: (await fs.readFile(child)).toString("base64"), mode: info.mode & 0o777 },
+                  enumerable: true, writable: true, configurable: true,
+                });
               }
             }
           };
           await walk(root, "");
+          if (nonportable !== null) return json({ error: "nonportable store path", path: nonportable }, 409);
         }
         const vaultPath = path.join(guard.root, "vault", "vault.enc.json");
         await guard.assertContained(vaultPath);

@@ -15,11 +15,11 @@ export const validateSnapshotPaths = (keys: readonly string[], machineId: string
     const components = key.split("/");
     for (let i = 0; i < components.length; i += 1) {
       const current = components.slice(0, i + 1).join("/");
-      const normalized = current.toLocaleLowerCase("en-US");
+      const normalized = current.normalize("NFC").toLocaleLowerCase("en-US");
       const kind = i === components.length - 1 ? "file" : "dir";
       const previous = tree.get(normalized);
       if (previous !== undefined) {
-        if (previous.key !== current) throw new Error(`case-insensitive snapshot path collision: ${current}`);
+        if (previous.key !== current) throw new Error(`unicode/case-insensitive snapshot path collision: ${current}`);
         if (previous.kind !== kind || kind === "file") throw new Error(`snapshot file/directory collision: ${current}`);
       } else tree.set(normalized, { kind, key: current });
     }

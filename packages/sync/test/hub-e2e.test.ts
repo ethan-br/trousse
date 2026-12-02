@@ -157,6 +157,36 @@ describe("Hub peer protocol", () => {
       const response = await fetch(`http://127.0.0.1:${hub.server.port}/api/auth/login`, { method: "POST", headers: { host: "hub.example", origin: "https://hub.example", "x-forwarded-proto": "https", "content-type": "application/json" }, body: JSON.stringify({ passphrase: "passphrase" }) });
       expect(response.ok).toBe(true);
       expect(response.headers.get("set-cookie")).toContain("; Secure");
+
+      const plainHttp = await fetch(`http://127.0.0.1:${hub.server.port}/api/auth/login`, { method: "POST", headers: { host: "hub.example", origin: "https://hub.example", "content-type": "application/json" }, body: JSON.stringify({ passphrase: "passphrase" }) });
+      expect(plainHttp.status).toBe(400);
     } finally { hub.close(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  test("rejects combining trustLocalhost with publicOrigin/trustProxy, Unicode path aliases, and nonportable snapshot paths", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-guards-"));
+    try {
+      await expect(startHubServer({ storeRoot: path.join(root, "store"), dbPath: path.join(root, "hub.sqlite"), hostname: "127.0.0.1", port: 0, trustLocalhost: true, publicOrigin: "https://hub.example" })).rejects.toThrow("trustLocalhost");
+      await expect(startHubServer({ storeRoot: path.join(root, "store"), dbPath: path.join(root, "hub.sqlite"), hostname: "127.0.0.1", port: 0, trustLocalhost: true, trustProxy: true })).rejects.toThrow("trustLocalhost");
+
+      const client = new HubPeerClient({ hubUrl: "http://hub.invalid", machineId: "peer-a", token: "token", cachePath: path.join(root, "cache") });
+      const priorFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = (async () => Response.json({ revision: "bad", files: { "shared/caf\u00e9.md": { bytes: "YQ==", mode: 0o600 }, "shared/cafe\u0301.md": { bytes: "Yg==", mode: 0o600 } } })) as unknown as typeof fetch;
+        await expect(client.pullSnapshot()).rejects.toThrow("collision");
+      } finally { globalThis.fetch = priorFetch; }
+
+      if (process.platform !== "win32") {
+        const hub = await startHubServer({ storeRoot: path.join(root, "store2"), dbPath: path.join(root, "hub2.sqlite"), hostname: "127.0.0.1", port: 0, trustLocalhost: true });
+        try {
+          await mkdir(path.join(root, "store2/shared"), { recursive: true });
+          await writeFile(path.join(root, "store2/shared/notes."), "nonportable\n");
+          const invite = hub.db.createInvite("peer-a");
+          const creds = await joinHub({ hubUrl: `http://127.0.0.1:${hub.server.port}`, inviteToken: invite.token, machineId: "peer-a" });
+          const snap = await fetch(`http://127.0.0.1:${hub.server.port}/api/sync/snapshot?machine=peer-a`, { headers: { authorization: `Bearer ${creds.token}` } });
+          expect(snap.status).toBe(409);
+        } finally { hub.close(); }
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 });
