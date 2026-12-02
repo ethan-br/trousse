@@ -312,5 +312,17 @@ describe("portable bundles and Fleet migration", () => {
       await expect(importFromFleet(fleet, target, { machineId: "m1" })).rejects.toThrow("case-insensitively");
       await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
     });
+    // 16. Staged regular file at machines/m1/skills/demo still allows valid fallback to shared/skills/demo.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const target = path.join(dir, "trousse-machine-file-fallback");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { demo: {} } }));
+      await writeTextFile(path.join(fleet, "shared", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: SharedFallback\n---\n");
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({ skills: { note: { enabled: false, path: "skills/demo" } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "skills", "demo"), "not a directory\n");
+      await importFromFleet(fleet, target, { machineId: "m1" });
+      const resolved = await resolveScope(target, "m1");
+      expect(resolved.skills["demo"]?.enabled).toBe(true);
+    });
   });
 });

@@ -294,7 +294,10 @@ export const importFromFleet = async (
         set.add(name);
         map.set(key, set);
       }
-    } catch { /* Parent does not yet exist. */ }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+    }
     existingChildrenByParent.set(parentRel, map);
     return map;
   };
@@ -344,11 +347,11 @@ export const importFromFleet = async (
       const prefix = parts.slice(0, i + 1).join("/");
       const staged = foldedPaths.get(fold(prefix));
       if (staged) {
+        if (staged.kind === "file") {
+          return undefined;
+        }
         if (staged.rel !== prefix) {
           throw new ValidationError({ message: "staged Fleet path collides case-insensitively with skill path", path: staged.rel });
-        }
-        if (staged.kind === "file") {
-          throw new ValidationError({ message: "staged Fleet file collides with skill directory path", path: staged.rel });
         }
       }
     }
