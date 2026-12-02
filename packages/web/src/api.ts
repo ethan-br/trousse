@@ -48,7 +48,7 @@ async function request<T>(path: string, init: RequestInit = {}, retryCsrf = true
   try { data = text ? JSON.parse(text) as unknown : undefined; } catch { data = text; }
   if (!response.ok) {
     const body = typeof data === "object" && data !== null ? data as ApiErrorBody : undefined;
-    if (response.status === 403 && body?.code?.toLowerCase().includes("csrf")) { setCsrfToken(undefined); if(retryCsrf&&path!=="/api/auth/me"){try{await getAuthState();return await request<T>(path,init,false);}catch{}} }
+    if ((response.status === 401 || response.status === 403) && body?.code?.toLowerCase().includes("csrf")) { setCsrfToken(undefined); if(retryCsrf&&path!=="/api/auth/me"){await getAuthState();return await request<T>(path,init,false);} }
     if(response.status===401){const browser=globalThis as typeof globalThis&{dispatchEvent?:(event:unknown)=>boolean;Event?:new(type:string)=>unknown};if(browser.dispatchEvent&&browser.Event)browser.dispatchEvent(new browser.Event("trousse:auth-expired"));}
     throw new ApiError(body?.message ?? body?.error ?? `Request failed (${response.status}).`, response.status, body?.code, data);
   }
@@ -65,7 +65,7 @@ export const api = {
   auth: {
     me: (): Promise<AuthState> => getAuthState(),
     login: async (passphrase: string): Promise<AuthState> => { const state = await post<AuthState>("/api/auth/login", { passphrase }); if(state.csrfToken)setCsrfToken(state.csrfToken); authPromise = undefined; return state; },
-    logout: async (): Promise<void> => { await post<void>("/api/auth/logout"); setCsrfToken(undefined); authPromise = undefined; },
+    logout: async (): Promise<void> => { await post<void>("/api/auth/logout"); setCsrfToken(undefined); authPromise = undefined; const browser=globalThis as typeof globalThis&{dispatchEvent?:(event:unknown)=>boolean;Event?:new(type:string)=>unknown};if(browser.dispatchEvent&&browser.Event)browser.dispatchEvent(new browser.Event("trousse:auth-logout")); },
   },
   inventory: (): Promise<Inventory> => get("/api/inventory"),
   saveScope: (scope: ScopeId, manifest: ScopeManifest, expectedRevision: string): Promise<{ revision: string }> => put(`/api/scopes/${segment(scope)}`, { manifest, expectedRevision }),
