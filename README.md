@@ -10,7 +10,7 @@ macOS and Linux:
 curl -fsSL https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/install.sh | sh
 ```
 
-Windows (PowerShell):
+Windows x64 (PowerShell 5.1 or later):
 
 ```powershell
 irm https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/install.ps1 | iex
@@ -18,7 +18,7 @@ irm https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/install.ps1 
 
 `TROUSSE_VERSION` selects a release (`latest` by default). `TROUSSE_INSTALL_DIR` selects the install directory. `TROUSSE_REPO` selects the GitHub repository as `owner/name` (default `ethan-br/trousse`). Set `GITHUB_TOKEN` or `GH_TOKEN` when installing from a private repository or to avoid GitHub API rate limits (for a private repository, fetch the installer with that token or run `scripts/install.sh` / `scripts/install.ps1` from a local clone).
 
-The installer writes the binary to `~/.local/bin` on macOS and Linux, or to `%LOCALAPPDATA%\Trousse\bin` on Windows. On Windows it adds that directory to your user `Path` and updates the current PowerShell session's `$env:Path`; open a new terminal in any other window that was already running. On macOS and Linux it does not edit your shell profile. If `~/.local/bin` is not on `PATH`, it prints `export PATH="$HOME/.local/bin:$PATH"`.
+The installer writes the binary to `~/.local/bin` on macOS and Linux, or to `%LOCALAPPDATA%\Trousse\bin` on Windows. On Windows it adds that directory to your user `Path` and updates the current PowerShell session's `$env:Path`; open a new terminal in any other window that was already running. On macOS and Linux it does not edit your shell profile. If the install directory is not on `PATH`, it prints the `export PATH=...` command for that directory (for the default location, `export PATH="$HOME/.local/bin:$PATH"`).
 
 Release assets on [GitHub Releases](https://github.com/ethan-br/trousse/releases):
 
@@ -59,17 +59,17 @@ trousse discover
 trousse adopt example-mcp
 ```
 
-`init` creates the store and records discovered harnesses in `machine.json`. Running it again is safe: the existing store stays, and harnesses that were not recorded yet are merged in. `discover` scans this machine and prints each harness's config and skills paths. It does not print skill or MCP ids. Read those config files for the ids, or pick items with **Discover & adopt** in the Web UI.
+`init` creates the store and records discovered harnesses in `machine.json`. Running it again is safe: the existing store stays, and harnesses that were not recorded yet are merged in. `discover` scans this machine and prints each harness's config and skills paths. It does not print skill or MCP ids. MCP ids come from the harness config files, and skill ids are the directory names under each printed skills path (or pick items with **Discover & adopt** in the Web UI).
 
 `adopt` copies the ids you name into the store. `trousse adopt` with no ids adopts nothing. Pass every id you want, for example `trousse adopt example-mcp other-skill`. `--shared` writes the shared layer instead of this machine only.
 
-Review the plan before anything is written:
+Review the plan before changing harness files:
 
 ```sh
 trousse plan
 ```
 
-`plan` prints the pending changes and leaves harness files untouched. When that plan is the one you want, write it:
+`plan` prints the pending changes and leaves harness files untouched (it may initialize `~/.trousse/state/proxy.json` if a remote MCP requires the local proxy). When that plan is the one you want, write it:
 
 ```sh
 trousse apply
@@ -155,9 +155,9 @@ A stdio MCP names those secrets in `env_refs` on its manifest entry:
 }
 ```
 
-`apply` rewrites that server so the harness starts `trousse exec <id> --trousse-managed` (plus `--adapter <harness>` when an adapter override applies). `exec` loads `env_refs` from the vault—falling back to the shell environment when the vault is missing, locked, or lacks a secret—and starts the command. `trousse exec <id>` (with optional `--adapter <harness>`) runs the server the same way yourself.
+`apply` rewrites that server so the harness starts `trousse exec <id> --adapter <harness> --trousse-managed`. `exec` loads `env_refs` from the vault—falling back to the shell environment when the vault is missing, locked, or lacks a secret—and starts the command. `trousse exec <id>` (with optional `--adapter <harness>`) runs the server the same way yourself.
 
-A streamable-HTTP remote MCP (`transport: "http"`, the default) that Trousse should authenticate sets `oauth.mode` to `"proxy"`, or uses `header_refs` or `bearer_env` (legacy `transport: "sse"` servers cannot be proxy-wired and are refused during `plan`):
+A streamable-HTTP remote MCP (`transport: "streamable-http"`, or omit `transport`) that Trousse should authenticate sets `oauth.mode` to `"proxy"`, or uses `header_refs` or `bearer_env` (legacy `transport: "sse"` servers cannot be proxy-wired and are refused during `plan`):
 
 ```json
 {
@@ -177,7 +177,7 @@ A streamable-HTTP remote MCP (`transport: "http"`, the default) that Trousse sho
 trousse daemon start
 ```
 
-Or install it as a login service (macOS LaunchAgent, systemd user service, or a Windows logon task). This returns after the service is registered:
+Or install it as a login service (macOS LaunchAgent, systemd user service, or a Windows logon task). On macOS and Linux this registers and starts the service right away; on Windows it registers a logon task that runs at your next logon (use `trousse daemon start` if you need it running immediately):
 
 ```sh
 trousse daemon install
@@ -187,7 +187,7 @@ trousse daemon install
 
 `trousse auth MCP_ID` (with optional `--adapter ID` for adapter-specific overrides) runs Trousse-managed PKCE login for an OAuth MCP. The proxy refreshes expiring credentials. Hub peers coordinate those refresh leases. Native OAuth still works when a harness logs in itself. Antigravity has no native OAuth; use proxy-managed auth for it.
 
-The vault key is stored in the macOS Keychain, Linux Secret Service, or Windows DPAPI. On macOS and Linux, if that backend is unavailable, Trousse writes a mode `0600` key file under `~/.trousse/state/keychain`. `TROUSSE_VAULT_KEY`, when set, is used instead of the stored key. `trousse vault key` prints the key. Store that output safely; it decrypts `vault/vault.enc.json`.
+The vault key is stored in the macOS Keychain, Linux Secret Service, or Windows DPAPI. During initial provisioning, if Linux Secret Service is unavailable or the macOS `security` executable is missing, Trousse writes a mode `0600` key file under `~/.trousse/state/keychain`. Once a native backend is selected, a later outage returns an error instead of switching to the file backend. `TROUSSE_VAULT_KEY`, when set, is used instead of the stored key. `trousse vault key` prints the key. Store that output safely; it decrypts `vault/vault.enc.json`.
 
 ## Multi-machine Hub sync
 
@@ -216,7 +216,7 @@ Keep the peer connected with a foreground daemon, which runs until you interrupt
 trousse daemon start
 ```
 
-Or register the login service instead:
+Or register the login service instead (starts immediately on macOS and Linux; on Windows the logon task starts at your next logon, so use `trousse daemon start` for an immediate connection):
 
 ```sh
 trousse daemon install
@@ -263,7 +263,7 @@ A joined machine keeps a local cache of the store and reconnects through `trouss
 
 `trousse --help`, `trousse -h`, `trousse help`, and `trousse <command> --help` / `-h` print usage immediately without requiring positional arguments (for example, `trousse exec --help` prints usage and does not start the server).
 
-`--json` prints command results as JSON on stdout and errors as JSON on stderr. `trousse ui` is the exception: it prints the bound URL as plain text (`http://127.0.0.1:3141`), including when `--json` is set. `--version --json` prints `{"version":"..."}`.
+`--json` prints command results as JSON on stdout and errors as JSON on stderr. Two commands are exceptions: `trousse ui` prints the bound URL as plain text (`http://127.0.0.1:3141`), and `trousse exec` passes through the child process's stdout and stderr (CLI argument or setup errors before spawning still print JSON on stderr). `--version --json` prints `{"version":"..."}`.
 
 Shared flags, on the commands that read a store:
 
