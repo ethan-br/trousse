@@ -102,107 +102,6 @@ for my $asset (ref($assets) eq "ARRAY" ? @$assets : ()) {
 ' "$1"
 }
 
-parse_release_awk() {
-  awk '
-    function hexval(h,    i, c, v, d) {
-      v = 0
-      for (i = 1; i <= length(h); i++) {
-        c = substr(h, i, 1)
-        if (c >= "0" && c <= "9") d = c + 0
-        else if (c >= "a" && c <= "f") d = index("abcdef", c) + 9
-        else if (c >= "A" && c <= "F") d = index("ABCDEF", c) + 9
-        else return -1
-        v = v * 16 + d
-      }
-      return v
-    }
-    function utf8(cp,    b1, b2, b3) {
-      if (cp < 0) return ""
-      if (cp < 128) return sprintf("%c", cp)
-      if (cp < 2048) return sprintf("%c%c", 192 + int(cp / 64), 128 + (cp % 64))
-      b1 = 224 + int(cp / 4096)
-      b2 = 128 + (int(cp / 64) % 64)
-      b3 = 128 + (cp % 64)
-      return sprintf("%c%c%c", b1, b2, b3)
-    }
-    BEGIN {
-      tag = ""; message = ""; in_string = 0; escape = 0; string = ""
-      depth = 0; expect_colon = 0; expect_value = 0; pending_key = ""
-      in_assets = 0; assets_depth = -1; in_asset = 0; asset_depth = -1
-      asset_name = ""; asset_url = ""
-    }
-    { data = data $0 "\n" }
-    END {
-      n = length(data)
-      for (i = 1; i <= n; i++) {
-        c = substr(data, i, 1)
-        if (in_string) {
-          if (escape) {
-            if (c == "n") string = string "\n"
-            else if (c == "r") string = string "\r"
-            else if (c == "t") string = string "\t"
-            else if (c == "b") string = string "\b"
-            else if (c == "f") string = string "\f"
-            else if (c == "u") {
-              hex = substr(data, i + 1, 4)
-              if (hex ~ /^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/) {
-                string = string utf8(hexval(hex))
-                i += 4
-              } else string = string c
-            } else string = string c
-            escape = 0
-          } else if (c == "\\") escape = 1
-          else if (c == "\"") {
-            in_string = 0
-            if (expect_value) {
-              if (depth == 1 && pending_key == "tag_name") tag = string
-              else if (depth == 1 && pending_key == "message") message = string
-              else if (in_asset && depth == asset_depth && pending_key == "name") asset_name = string
-              else if (in_asset && depth == asset_depth && pending_key == "url") asset_url = string
-              expect_value = 0
-              pending_key = ""
-            } else {
-              pending_key = string
-              expect_colon = 1
-            }
-          } else string = string c
-          continue
-        }
-        if (c == "\"") { in_string = 1; string = ""; continue }
-        if (c == " " || c == "\t" || c == "\r" || c == "\n") continue
-        if (expect_colon) {
-          if (c == ":") { expect_colon = 0; expect_value = 1; continue }
-          expect_colon = 0
-        }
-        if (c == "{" || c == "[") {
-          depth++
-          if (c == "[" && pending_key == "assets" && in_assets == 0) { in_assets = 1; assets_depth = depth }
-          if (c == "{" && in_assets && depth == assets_depth + 1) { in_asset = 1; asset_depth = depth; asset_name = ""; asset_url = "" }
-          pending_key = ""
-          expect_value = 0
-          continue
-        }
-        if (c == "}" || c == "]") {
-          if (in_asset && c == "}" && depth == asset_depth) {
-            if (asset_name != "" && asset_url != "") printf "%s %s %s\n", "asset", asset_name, asset_url
-            in_asset = 0
-            asset_depth = -1
-          }
-          if (in_assets && c == "]" && depth == assets_depth) in_assets = 0
-          depth--
-          pending_key = ""
-          expect_value = 0
-          continue
-        }
-        if (c == ",") { pending_key = ""; expect_value = 0 }
-      }
-      gsub(/\r|\n/, " ", message)
-      if (tag != "") printf "tag=%s\n", tag
-      if (message != "") printf "message=%s\n", message
-    }
-  ' "$1"
-}
-
 parse_release() {
   json_path=$1
   if command -v jq >/dev/null 2>&1; then
@@ -213,10 +112,10 @@ parse_release() {
     parse_release_node "$json_path"
   elif command -v bun >/dev/null 2>&1; then
     parse_release_bun "$json_path"
-  elif command -v perl >/dev/null 2>&1; then
+  elif command -v perl >/dev/null 2>&1 && perl -MJSON::PP -e 1 >/dev/null 2>&1; then
     parse_release_perl "$json_path"
   else
-    parse_release_awk "$json_path"
+    fail "a supported JSON parser (jq, python3, node, bun, or perl with JSON::PP) is required"
   fi
 }
 

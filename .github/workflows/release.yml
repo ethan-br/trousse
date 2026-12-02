@@ -248,12 +248,17 @@ jobs:
             exit 1
           fi
           rm -f "$view_err"
-          gh release create "$tag" --repo "$repo" --draft --verify-tag --generate-notes --title "$tag" >/dev/null
-          release_id=$(gh release view "$tag" --repo "$repo" --json id,isDraft --jq 'select(.isDraft == true) | .id')
+          gh api "repos/${repo}/git/ref/tags/${tag}" >/dev/null
+          created=$(gh api --method POST "repos/${repo}/releases" \
+            -f tag_name="$tag" \
+            -f name="$tag" \
+            -F draft=true \
+            -F generate_release_notes=true)
+          release_id=$(printf '%s' "$created" | jq -r '.id // empty')
           case "$release_id" in
             ''|*[!0-9]*) echo "error: could not capture a numeric draft release id for $tag" >&2; exit 1 ;;
           esac
-          upload_base=$(gh api "repos/${repo}/releases/${release_id}" --jq .upload_url | sed 's/{.*$//')
+          upload_base=$(printf '%s' "$created" | jq -r '.upload_url // empty' | sed 's/{.*$//')
           case "$upload_base" in
             https://uploads.github.com/*/assets) ;;
             *) echo "error: unexpected upload url for release $release_id" >&2; exit 1 ;;
