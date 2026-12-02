@@ -11,14 +11,14 @@ const protectWindowsState = async (dirPath: string) => {
     "$ErrorActionPreference = 'Stop'",
     "$p = [Console]::In.ReadLine()",
     "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User",
-    "$acl = Get-Acl -LiteralPath $p",
+    "$acl = [IO.Directory]::GetAccessControl($p, [Security.AccessControl.AccessControlSections]::Access)",
     "$acl.SetAccessRuleProtection($true, $false)",
     "foreach ($existing in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { [void]$acl.RemoveAccessRuleSpecific($existing) }",
     "$inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit",
     "$prop = [Security.AccessControl.PropagationFlags]::None",
-    "$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, [Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [Security.AccessControl.AccessControlType]::Allow)",
+    "$rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, [Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [Security.AccessControl.AccessControlType]::Allow)",
     "$acl.SetAccessRule($rule)",
-    "Set-Acl -LiteralPath $p -AclObject $acl",
+    "[IO.Directory]::SetAccessControl($p, $acl)",
   ].join("; ");
   const proc = Bun.spawn(
     ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],

@@ -36,12 +36,16 @@ describe("encrypted vault", () => {
     try { await Promise.all(Array.from({ length: 8 }, (_, i) => Effect.runPromise(svc.setSecret(`key${i}`, `${i}`)))); expect(await Effect.runPromise(svc.listSecretNames())).toHaveLength(8); } finally { await rm(dir, { recursive: true, force: true }); }
   });
   test("recovers an interrupted write lock whose pid is no longer alive",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-stale-lock-"));const file=path.join(dir,"vault");const key=generateVaultKey();try{await Bun.write(`${file}.lock`,JSON.stringify({pid:2147483647,createdAt:Date.now()}));await saveVault(file,key,{secrets:{ok:"yes"},oauth:{}});expect((await loadVault(file,key)).payload.secrets.ok).toBe("yes");}finally{await rm(dir,{recursive:true,force:true});}});
-  test("serializes concurrent stale-lock reclaimers without stealing a live lock", async () => {
+  test("serializes concurrent stale-lock reclaimers including abandoned guards without stealing a live lock", async () => {
+    const { createHash } = await import("node:crypto");
     const { acquireFileLock } = await import("../src/file-lock");
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-lock-race-"));
-    const lockPath = path.join(dir, "shared.lock");
+    const lockPath = path.resolve(path.join(dir, "shared.lock"));
     try {
-      await Bun.write(lockPath, JSON.stringify({ pid: 2147483647, token: "dead-owner", createdAt: Date.now() }));
+      const deadMain = JSON.stringify({ pid: 2147483647, token: "dead-owner", createdAt: Date.now() });
+      await Bun.write(lockPath, deadMain);
+      const digest = createHash("sha256").update(`${lockPath}\0${deadMain}`).digest("hex").slice(0, 16);
+      await Bun.write(`${lockPath}.r0-${digest}`, JSON.stringify({ pid: 2147483646, token: "abandoned-guard", createdAt: Date.now() }));
       let activeHolders = 0;
       let maxConcurrent = 0;
       const runContender = async () => {
@@ -82,7 +86,13 @@ describe("keychain and stdio", () => {
     const stateDir = path.join(dir, "state");
     const keychain = makeLiveKeychain({ configDir: vaultDir, platform: "win32", env: {} });
     const readAclSids = async (targetPath: string): Promise<string[]> => {
-      const script = "$ErrorActionPreference='Stop'; $p=[Console]::In.ReadLine(); (Get-Acl -LiteralPath $p).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }";
+      const script = [
+        "$ErrorActionPreference='Stop'",
+        "$p=[Console]::In.ReadLine()",
+        "$sec=[Security.AccessControl.AccessControlSections]::Access",
+        "$acl=if([IO.Directory]::Exists($p)){[IO.Directory]::GetAccessControl($p,$sec)}else{[IO.File]::GetAccessControl($p,$sec)}",
+        "foreach($r in @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))){[Console]::Out.WriteLine($r.IdentityReference.Value)}",
+      ].join("; ");
       const proc = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], { stdin: Buffer.from(`${targetPath}\n`), stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr, code] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect(code, stderr).toBe(0);

@@ -1,10 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants, promises as fs } from "node:fs";
 import path from "node:path";
+import { StorageError } from "@trousse/core";
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const STALE_EMPTY_MS = 2_000;
-const STALE_GUARD_MS = 2_000;
+const MAX_RECLAIM_DEPTH = 4;
 
 export interface FileLockHandle {
   readonly path: string;
@@ -17,7 +17,7 @@ export interface FileLockOptions {
   readonly retryDelayMs?: number;
 }
 
-const createExclusiveFile = async (targetPath: string, payload: string): Promise<void> => {
+const createAtomicExclusiveFile = async (targetPath: string, payload: string): Promise<void> => {
   const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
   let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
   let tmpCreated = false;
@@ -33,17 +33,14 @@ const createExclusiveFile = async (targetPath: string, payload: string): Promise
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EEXIST") throw error;
-      if (!["EXDEV", "ENOTSUP", "ENOSYS", "EPERM", "EACCES"].includes(code ?? "")) throw error;
+      if (["EXDEV", "ENOTSUP", "ENOSYS", "EPERM", "EACCES"].includes(code ?? "")) {
+        throw new StorageError({ message: "Atomic file locking requires filesystem hard-link support", path: targetPath, cause: error });
+      }
+      throw error;
     }
   } finally {
     await handle?.close().catch(() => {});
     if (tmpCreated) await fs.rm(tmpPath, { force: true }).catch(() => {});
-  }
-  const direct = await fs.open(targetPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
-  try {
-    await direct.writeFile(payload, "utf8");
-  } finally {
-    await direct.close();
   }
 };
 
@@ -56,17 +53,17 @@ const isPidDead = (pid: number): boolean => {
   }
 };
 
-const isStaleLock = (raw: string, mtimeMs: number, now: number, emptyMs: number): boolean => {
-  if (!raw.trim()) return now - mtimeMs > emptyMs;
+const isDeadOwnerLock = (raw: string): boolean => {
+  if (!raw.trim()) return false;
   try {
     const parsed = JSON.parse(raw) as { pid?: unknown };
     if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
       return isPidDead(parsed.pid);
     }
   } catch {
-    return now - mtimeMs > emptyMs;
+    return false;
   }
-  return now - mtimeMs > emptyMs;
+  return false;
 };
 
 const releaseOwnedFile = async (filePath: string, token: string): Promise<void> => {
@@ -81,54 +78,46 @@ const releaseOwnedFile = async (filePath: string, token: string): Promise<void> 
   }
 };
 
-const tryReclaimStaleLock = async (lockPath: string): Promise<boolean> => {
+const guardPathFor = (rootLockPath: string, targetPath: string, raw: string, depth: number): string => {
+  const digest = createHash("sha256").update(`${targetPath}\0${raw}`).digest("hex").slice(0, 16);
+  return `${rootLockPath}.r${depth}-${digest}`;
+};
+
+const tryReclaimStaleFile = async (rootLockPath: string, targetPath: string, depth: number): Promise<boolean> => {
   let raw: string;
-  let stat: Awaited<ReturnType<typeof fs.stat>>;
   try {
-    [raw, stat] = await Promise.all([fs.readFile(lockPath, "utf8"), fs.stat(lockPath)]);
+    raw = await fs.readFile(targetPath, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
     return false;
   }
-  if (!isStaleLock(raw, stat.mtimeMs, Date.now(), STALE_EMPTY_MS)) return false;
+  if (!isDeadOwnerLock(raw)) return false;
 
-  const fingerprint = raw.length > 0 ? raw : `empty:${stat.mtimeMs}:${stat.size}`;
-  const digest = createHash("sha256").update(fingerprint).digest("hex").slice(0, 16);
-  const guardPath = `${lockPath}.reclaim-${digest}`;
+  const guardPath = guardPathFor(rootLockPath, targetPath, raw, depth);
   const guardToken = randomBytes(16).toString("hex");
   const guardPayload = JSON.stringify({ pid: process.pid, token: guardToken, createdAt: Date.now() });
 
   try {
-    await createExclusiveFile(guardPath, guardPayload);
+    await createAtomicExclusiveFile(guardPath, guardPayload);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
-    try {
-      const [guardRaw, guardStat] = await Promise.all([fs.readFile(guardPath, "utf8"), fs.stat(guardPath)]);
-      if (Date.now() - guardStat.mtimeMs > STALE_GUARD_MS && isStaleLock(guardRaw, guardStat.mtimeMs, Date.now(), STALE_GUARD_MS)) {
-        const parsed = JSON.parse(guardRaw) as { token?: unknown };
-        if (typeof parsed.token === "string") await releaseOwnedFile(guardPath, parsed.token).catch(() => {});
-        else await fs.unlink(guardPath).catch(() => {});
-      }
-    } catch {
-      // Another reclaimer owns or just finished with the guard.
+    if (depth < MAX_RECLAIM_DEPTH) {
+      await tryReclaimStaleFile(rootLockPath, guardPath, depth + 1);
     }
     return false;
   }
 
   try {
     let currentRaw: string;
-    let currentStat: Awaited<ReturnType<typeof fs.stat>>;
     try {
-      [currentRaw, currentStat] = await Promise.all([fs.readFile(lockPath, "utf8"), fs.stat(lockPath)]);
+      currentRaw = await fs.readFile(targetPath, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
       return false;
     }
-    if (currentRaw !== raw) return false;
-    if (raw.length === 0 && (currentStat.mtimeMs !== stat.mtimeMs || currentStat.size !== stat.size)) return false;
-    if (!isStaleLock(currentRaw, currentStat.mtimeMs, Date.now(), STALE_EMPTY_MS)) return false;
+    if (currentRaw !== raw || !isDeadOwnerLock(currentRaw)) return false;
     try {
-      await fs.unlink(lockPath);
+      await fs.unlink(targetPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
@@ -148,7 +137,7 @@ export const acquireFileLock = async (lockPath: string, options: FileLockOptions
     const token = randomBytes(16).toString("hex");
     const payload = JSON.stringify({ pid: process.pid, token, createdAt: Date.now() });
     try {
-      await createExclusiveFile(absolute, payload);
+      await createAtomicExclusiveFile(absolute, payload);
       let released = false;
       return {
         path: absolute,
@@ -161,7 +150,7 @@ export const acquireFileLock = async (lockPath: string, options: FileLockOptions
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const reclaimed = await tryReclaimStaleLock(absolute);
+      const reclaimed = await tryReclaimStaleFile(absolute, absolute, 0);
       if (reclaimed) continue;
       if (attempt >= maxAttempts) throw error;
       await delay(retryDelayMs);
