@@ -28,6 +28,22 @@ test("CLI initializes a store and emits JSON plan output", async () => {
   }
 });
 
+test("init validates existing store metadata before creating anything else", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-init-preflight-"));
+  try {
+    const store = path.join(directory, "store");
+    const state = path.join(directory, "state");
+    await fs.mkdir(store, { recursive: true });
+    await fs.writeFile(path.join(store, "trousse.json"), '{"version":1,"storeId":3}');
+    const result = await runCli(["--store", store, "--state-dir", state, "init"]);
+    expect(result.code).toBe(2);
+    await expect(fs.access(state)).rejects.toThrow();
+    await expect(fs.access(path.join(store, "shared"))).rejects.toThrow();
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 
 test("CLI rejects invalid arguments and formats inline JSON errors", async () => {
   const unknown = await runCli(["--unknown", "init"]);
@@ -37,6 +53,14 @@ test("CLI rejects invalid arguments and formats inline JSON errors", async () =>
   const jsonError = await runCli(["--json=true", "--machine", "../bad", "init"]);
   expect(jsonError.code).toBe(2);
   expect(JSON.parse(jsonError.stderr)).toHaveProperty("error");
+  const invalidBoolean = await runCli(["--json=true=false", "init"]);
+  expect(invalidBoolean.code).toBe(2);
+  const equalsPath = path.join(os.tmpdir(), `trousse=${Date.now()}`);
+  const equalsState = path.join(os.tmpdir(), `trousse-state=${Date.now()}`);
+  const initWithEquals = await runCli([`--store=${equalsPath}`, `--state-dir=${equalsState}`, "init"]);
+  expect(initWithEquals.code).toBe(0);
+  await fs.rm(equalsPath, { recursive: true, force: true });
+  await fs.rm(equalsState, { recursive: true, force: true });
 });
 
 test("CLI config-only remap retains the configured skills path", async () => {

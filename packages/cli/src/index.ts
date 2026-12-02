@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import {
   adoptItems, applyPlan, atomicWriteFile, canonicalJsonString, discoverTargets, exportBundle,
   importBundle, importFromFleet, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
-  resolveScope, decodeMachineLocalConfig, decodeStoreMeta, ID_PATTERN, containRoot, type AdapterTarget, type EngineContext,
+  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, containRoot, type AdapterTarget, type EngineContext,
 } from "@trousse/core";
 
 interface Args { readonly command: string; readonly positional: readonly string[]; readonly options: Readonly<Record<string, string | boolean>>; }
@@ -20,7 +20,9 @@ const parseArgs = (argv: readonly string[]): Args => {
   for (let i = 0; i < argv.length; i += 1) {
     const value = argv[i]!;
     if (!value.startsWith("--")) { positional.push(value); continue; }
-    const [rawKey, inline] = value.slice(2).split("=", 2);
+    const eq = value.indexOf("=");
+    const rawKey = value.slice(2, eq < 0 ? undefined : eq);
+    const inline = eq < 0 ? undefined : value.slice(eq + 1);
     const key = rawKey!;
     if (!known.has(key)) throw new CliArgumentError(`unknown option: --${key}`);
     if (booleanFlags.has(key)) {
@@ -70,12 +72,10 @@ const init = async (ctx: EngineContext): Promise<unknown> => {
   const stateGuard = await containRoot(ctx.stateDir);
   for (const target of [path.join(ctx.storeRoot, "shared", "skills"), path.join(ctx.storeRoot, "machines", ctx.machineId, "skills"), path.join(ctx.storeRoot, "shared", "config.json"), path.join(ctx.storeRoot, "machines", ctx.machineId, "config.json"), path.join(ctx.storeRoot, "trousse.json")]) await storeGuard.assertContained(target);
   for (const target of [ctx.stateDir, path.join(ctx.stateDir, "machine.json")]) await stateGuard.assertContained(target);
-  await fs.mkdir(path.join(ctx.storeRoot, "shared", "skills"), { recursive: true });
-  await fs.mkdir(path.join(ctx.storeRoot, "machines", ctx.machineId, "skills"), { recursive: true });
-  await fs.mkdir(ctx.stateDir, { recursive: true });
-  for (const manifestPath of [path.join(ctx.storeRoot, "shared", "config.json"), path.join(ctx.storeRoot, "machines", ctx.machineId, "config.json")]) {
-    try { await fs.access(manifestPath); }
-    catch { await atomicWriteFile(manifestPath, "{}\n", 0o600); }
+  const manifestPaths = [path.join(ctx.storeRoot, "shared", "config.json"), path.join(ctx.storeRoot, "machines", ctx.machineId, "config.json")];
+  for (const manifestPath of manifestPaths) {
+    try { decodeScopeManifest(JSON.parse(await fs.readFile(manifestPath, "utf8")) as unknown); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
   const targets = ctx.targets ?? [];
   const machine = {
@@ -84,17 +84,25 @@ const init = async (ctx: EngineContext): Promise<unknown> => {
     targets: Object.fromEntries(targets.map((target) => [target.id, { adapter: target.adapter ?? target.id, config: target.config, skills: target.skills }])),
   };
   const metadataPath = path.join(ctx.storeRoot, "trousse.json");
+  let metadataMissing = false;
   try { decodeStoreMeta(JSON.parse(await fs.readFile(metadataPath, "utf8")) as unknown); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    await atomicWriteFile(metadataPath, canonicalJsonString({ version: 1, storeId: randomUUID(), createdAt: new Date().toISOString() }), 0o600);
-  }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; metadataMissing = true; }
   const machinePath = path.join(ctx.stateDir, "machine.json");
+  let machineMissing = false;
   try { decodeMachineLocalConfig(JSON.parse(await fs.readFile(machinePath, "utf8")) as unknown); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    await atomicWriteFile(machinePath, canonicalJsonString(machine), 0o600);
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; machineMissing = true; }
+  decodeMachineLocalConfig(machine);
+  for (const manifestPath of manifestPaths) await storeGuard.assertContained(manifestPath);
+  await storeGuard.assertContained(metadataPath);
+  await stateGuard.assertContained(machinePath);
+  await fs.mkdir(path.join(ctx.storeRoot, "shared", "skills"), { recursive: true });
+  await fs.mkdir(path.join(ctx.storeRoot, "machines", ctx.machineId, "skills"), { recursive: true });
+  await fs.mkdir(ctx.stateDir, { recursive: true });
+  for (const manifestPath of manifestPaths) {
+    try { await fs.access(manifestPath); } catch { await atomicWriteFile(manifestPath, "{}\n", 0o600); }
   }
+  if (metadataMissing) await atomicWriteFile(metadataPath, canonicalJsonString({ version: 1, storeId: randomUUID(), createdAt: new Date().toISOString() }), 0o600);
+  if (machineMissing) await atomicWriteFile(machinePath, canonicalJsonString(machine), 0o600);
   return { storeRoot: ctx.storeRoot, stateDir: ctx.stateDir, machineId: ctx.machineId, targets: targets.length };
 };
 

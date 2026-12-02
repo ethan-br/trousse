@@ -23,7 +23,27 @@ class CodexTomlDoc implements NativeConfigDoc {
     // Parsing with smol-toml validates the complete document. Rebuild only this
     // named table, retaining every other line and all unrelated comments.
     const lines = this.text.split(/(?<=\n)/);
-    const belongs = (line: string): boolean => {
+    const headers = new Set<number>();
+    let multiline: '"""' | "'''" | null = null;
+    let escaped = false;
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index]!;
+      let comment = false;
+      for (let i = 0; i < line.length; i++) {
+        const char = line[i]!;
+        if (multiline) {
+          if (multiline === '"""' && char === "\\" && !escaped) { escaped = true; continue; }
+          if (line.startsWith(multiline, i) && !escaped) { multiline = null; i += 2; }
+          escaped = false;
+          continue;
+        }
+        if (char === "#") { comment = true; break; }
+        if (line.startsWith('"""', i) || line.startsWith("'''", i)) { multiline = line.slice(i, i + 3) as '"""' | "'''"; i += 2; }
+      }
+      if (!multiline && !comment && /^\s*\[[^\]]+\]\s*(?:#.*)?(?:\r?\n)?$/.test(line)) headers.add(index);
+    }
+    const belongs = (line: string, lineIndex: number): boolean => {
+      if (!headers.has(lineIndex)) return false;
       const match = /^\s*\[\s*(.*?)\s*\]\s*(?:#.*)?$/.exec(line.trimEnd());
       if (!match) return false;
       try { const parsed = parse(`${match[0]}\n`); return Object.hasOwn(tableAt(parsed["mcp_servers"]), id); }
@@ -32,9 +52,9 @@ class CodexTomlDoc implements NativeConfigDoc {
     const remove = new Set<number>();
     let cursor = 0;
     while (cursor < lines.length) {
-      if (!belongs(lines[cursor]!)) { cursor++; continue; }
+      if (!belongs(lines[cursor]!, cursor)) { cursor++; continue; }
       let end = cursor + 1;
-      while (end < lines.length && !/^\s*\[/.test(lines[end]!)) end++;
+      while (end < lines.length && !headers.has(end)) end++;
       let bodyEnd = end;
       while (bodyEnd > cursor + 1 && /^\s*(?:#.*)?(?:\r?\n)?$/.test(lines[bodyEnd - 1]!)) bodyEnd--;
       for (let index = cursor; index < bodyEnd; index++) remove.add(index);
@@ -55,7 +75,7 @@ class CodexTomlDoc implements NativeConfigDoc {
     }
     this.text = lines.join("");
     try { this.parsed = parse(this.text); }
-    catch (error) { throw new AdapterParseError({ adapter: "codex", path: this.path, message: "failed to update TOML config", cause: error }); }
+    catch { throw new AdapterParseError({ adapter: "codex", path: this.path, message: "failed to update TOML config" }); }
   }
   render(): string { return this.text.endsWith("\n") ? this.text : `${this.text}\n`; }
 }

@@ -9,14 +9,16 @@ export class JsonConfigDoc implements NativeConfigDoc {
   private readonly slot: readonly string[];
   private readonly hiddenKeys: ReadonlySet<string>;
   private readonly path: string;
+  private readonly jsonc: boolean;
   readonly legacyEntries?: readonly string[];
 
-  private constructor(text: string, root: RawObject, slot: readonly string[], hiddenKeys: ReadonlySet<string>, path: string, legacyEntries?: readonly string[]) {
+  private constructor(text: string, root: RawObject, slot: readonly string[], hiddenKeys: ReadonlySet<string>, path: string, jsonc: boolean, legacyEntries?: readonly string[]) {
     this.text = text;
     this.root = root;
     this.slot = slot;
     this.hiddenKeys = hiddenKeys;
     this.path = path;
+    this.jsonc = jsonc;
     this.legacyEntries = legacyEntries;
   }
 
@@ -37,7 +39,7 @@ export class JsonConfigDoc implements NativeConfigDoc {
       && Object.values(legacy as RawObject).every((item) => item !== null && typeof item === "object" && !Array.isArray(item));
     const legacyEntries = legacyIsContainer ? Object.keys(legacy as RawObject) : [];
     const hiddenKeys = new Set(legacyIsContainer && legacySlot && legacySlot.length > slot.length ? [legacySlot[slot.length]!] : []);
-    return new JsonConfigDoc(text, root, slot, hiddenKeys, path, legacyEntries);
+    return new JsonConfigDoc(text, root, slot, hiddenKeys, path, jsonc, legacyEntries);
   }
 
   readEntries(): readonly NativeEntry[] {
@@ -49,16 +51,17 @@ export class JsonConfigDoc implements NativeConfigDoc {
   removeEntry(id: string): void { this.update(id, undefined); }
 
   private update(id: string, value: Readonly<Record<string, unknown>> | undefined): void {
+    if (this.legacyEntries?.length) throw new AdapterParseError({ adapter: "json", path: this.path, message: "legacy mcp.servers layout detected; migrate entries to the top-level mcp map before writing" });
     const edits = modify(this.text, [...this.slot, id], value, {
       formattingOptions: { insertSpaces: true, tabSize: 2, eol: "\n" },
     });
     this.text = applyEdits(this.text, edits);
     let errors: ParseError[] = [];
-    let parsed: unknown = parse(this.text, errors, { allowTrailingComma: true, disallowComments: false });
+    let parsed: unknown = parse(this.text, errors, { allowTrailingComma: this.jsonc, disallowComments: !this.jsonc });
     if (errors.length > 0) {
       this.text = removeDanglingCommas(this.text);
       errors = [];
-      parsed = parse(this.text, errors, { allowTrailingComma: true, disallowComments: false });
+      parsed = parse(this.text, errors, { allowTrailingComma: this.jsonc, disallowComments: !this.jsonc });
     }
     this.root = objectOrEmpty(parsed);
     if (errors.length > 0) {
@@ -107,5 +110,7 @@ const removeDanglingCommas = (text: string): string => {
     }
     if (text[look] === "}" || text[look] === "]") remove.add(index);
   }
-  return [...text].filter((_char, index) => !remove.has(index)).join("");
+  let result = text;
+  for (const index of [...remove].sort((a, b) => b - a)) result = result.slice(0, index) + result.slice(index + 1);
+  return result;
 };

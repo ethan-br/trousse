@@ -74,6 +74,37 @@ describe("plan/apply/rollback", () => {
     });
   });
 
+  test("rolls back existing native config and ownership files", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const stateDir = path.join(directory, "state");
+      const config = path.join(directory, "codex", "config.toml");
+      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "new" } } } });
+      await writeTextFile(config, '[mcp_servers.demo]\ncommand = "old"\n');
+      await writeTextFile(path.join(stateDir, "ownership.json"), JSON.stringify({ version: 1, entries: [{ id: "demo", targetId: "codex", kind: "mcp", adapter: "codex", path: config, sha256: "0".repeat(64), installedAt: "2026-01-01T00:00:00.000Z" }] }));
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [{ id: "codex", adapter: "codex", config, skills: path.join(directory, "skills") }] };
+      const applied = await applyPlan(ctx, { force: true });
+      await rollbackApplication(ctx, applied.applicationId);
+      expect(await fs.readFile(config, "utf8")).toContain('command = "old"');
+      expect(JSON.parse(await fs.readFile(path.join(stateDir, "ownership.json"), "utf8")).entries).toHaveLength(1);
+    });
+  });
+
+  test("applied rollback requires every installed skill asset to remain unchanged", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const stateDir = path.join(directory, "state");
+      const skillSource = path.join(store, "shared", "skills", "demo");
+      const machineId = await createStore(store, { shared: { skills: { demo: {} } }, sharedSkills: { demo: "---\nname: demo\ndescription: Demo\n---\n" } });
+      await writeTextFile(path.join(skillSource, "asset.txt"), "asset");
+      const destination = path.join(directory, "codex", "skills");
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: destination }] };
+      const applied = await applyPlan(ctx);
+      await fs.rm(path.join(destination, "demo", "asset.txt"));
+      await expect(rollbackApplication(ctx, applied.applicationId)).rejects.toThrow("changed after apply");
+    });
+  });
+
   test("adopts a native MCP and remaps its owned config", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
@@ -93,6 +124,13 @@ describe("plan/apply/rollback", () => {
       const oldConfig = await fs.readFile(config, "utf8");
       expect(oldConfig).not.toContain("[mcp_servers.legacy]");
       expect(oldConfig).toContain("[mcp_servers.manual]");
+      const journals = (await fs.readdir(path.join(stateDir, "backups"))).filter((name) => name.endsWith(".json"));
+      const remapJournal = await Promise.all(journals.map(async (name) => ({ name, raw: JSON.parse(await fs.readFile(path.join(stateDir, "backups", name), "utf8")) as { entries?: { originalPath: string }[] } })));
+      const remapFile = remapJournal.find((item) => item.raw.entries?.some((entry) => entry.originalPath === path.join(stateDir, "machine.json")))?.name;
+      expect(remapFile).toBeDefined();
+      await rollbackApplication(ctx, path.basename(remapFile!, ".json"));
+      expect(await fs.readFile(config, "utf8")).toContain("[mcp_servers.legacy]");
+      await expect(fs.access(nextConfig)).rejects.toThrow();
     });
   });
 
@@ -172,6 +210,19 @@ describe("plan/apply/rollback", () => {
       const cursor = { ...ctx, targets: [{ id: "cursor", adapter: "cursor" as const, config: path.join(directory, "cursor.json"), skills: path.join(directory, "skills") }] };
       const cursorVerify = await runVerify(cursor, { resolveExecutable: async () => path.join(directory, "Cursor", "agent"), run: async (command) => command[1] === "--version" ? ({ code: 0, output: "Grok agent 1.0" }) : ({ code: 0, output: "should not run" }) });
       expect(cursorVerify[0]?.status).toBe("skipped");
+    });
+  });
+
+  test("verify skips adapter targets whose CLIs cannot read the configured paths", async () => {
+    await withTempDir(async (directory) => {
+      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", targets: [
+        { id: "codex-custom", adapter: "codex", config: path.join(directory, "custom.toml"), skills: path.join(directory, "skills") },
+        { id: "opencode-custom", adapter: "opencode", config: path.join(directory, "opencode.json"), skills: path.join(directory, "skills") },
+        { id: "cursor-custom", adapter: "cursor", config: path.join(directory, "mcp.json"), skills: path.join(directory, "skills") },
+        { id: "antigravity", adapter: "antigravity", config: path.join(directory, "mcp_config.json"), skills: path.join(directory, "skills") },
+      ] };
+      const result = await runVerify(ctx, { resolveExecutable: async () => "/bin/tool", run: async () => ({ code: 0, output: "ok" }) });
+      expect(result.map((item) => item.status)).toEqual(["skipped", "skipped", "skipped", "skipped"]);
     });
   });
 });

@@ -25,16 +25,21 @@ const convertMcp = (raw: unknown): McpConfig => {
   return config as McpConfig;
 };
 
-const convertManifest = (raw: unknown, skipped: string[], scopeLabel: string): ScopeManifest => {
+const convertManifest = (raw: unknown, skipped: string[], scopeLabel: string, storeRelativeBase: string): ScopeManifest => {
   const input = record(raw);
   const skills: Record<string, { enabled?: boolean; targets?: readonly ("claude-code" | "codex" | "cursor" | "opencode" | "antigravity")[]; path?: string }> = Object.create(null) as Record<string, { enabled?: boolean; targets?: readonly ("claude-code" | "codex" | "cursor" | "opencode" | "antigravity")[]; path?: string }>;
   const rawSkills = record(input["skills"]);
   for (const [id, value] of Object.entries(rawSkills)) {
     if (!ID_PATTERN.test(id)) { skipped.push(`${scopeLabel}/${id}: invalid skill id`); continue; }
     const config = record(value);
-    const skill: { enabled?: boolean; targets?: readonly ("claude-code" | "codex" | "cursor" | "opencode" | "antigravity")[]; path?: string } = { enabled: typeof config["enabled"] === "boolean" ? config["enabled"] : true };
+    const skill: { enabled?: boolean; targets?: readonly ("claude-code" | "codex" | "cursor" | "opencode" | "antigravity")[]; path?: string } = {};
+    if (typeof config["enabled"] === "boolean") skill.enabled = config["enabled"];
     if (Array.isArray(config["targets"])) skill.targets = config["targets"] as typeof skill.targets;
-    if (typeof config["path"] === "string") skill.path = config["path"];
+    if (typeof config["path"] === "string") {
+      const sourcePath = config["path"];
+      if (!isPortableRelativePath(sourcePath)) { skipped.push(`${scopeLabel}/${id}: invalid skill path`); continue; }
+      skill.path = path.posix.join(storeRelativeBase.replaceAll(path.sep, "/"), sourcePath.replaceAll("\\", "/"));
+    }
     skills[id] = skill;
   }
   const mcps: Record<string, McpConfig> = Object.create(null) as Record<string, McpConfig>;
@@ -125,21 +130,31 @@ export const importFromFleet = async (
   const sharedBase = path.join(sourceRoot.root, "shared");
   const sharedConfigPath = path.join(sharedBase, "config.json");
   await sourceRoot.assertContained(sharedConfigPath);
-  const sharedConfig = convertManifest(await readJson(sharedConfigPath), skipped, "shared");
+  const sharedConfig = convertManifest(await readJson(sharedConfigPath), skipped, "shared", "shared");
   const sharedTarget = path.join(storeRoot.root, "shared");
   const machineSource = path.join(sourceRoot.root, "machines", machineId);
   const machineConfigPath = path.join(machineSource, "config.json");
   await sourceRoot.assertContained(machineConfigPath);
-  let machineConfig = convertManifest(await readJson(machineConfigPath), skipped, `machines/${machineId}`);
+  let machineConfig = convertManifest(await readJson(machineConfigPath), skipped, `machines/${machineId}`, `machines/${machineId}`);
+  const machineFleetConfig = machineConfig;
+  let privateConfig: ScopeManifest | undefined;
   let privateRoot: Awaited<ReturnType<typeof containRoot>> | undefined;
   if (options.privateDir) {
     privateRoot = await containRoot(options.privateDir);
     const privateConfigPath = path.join(privateRoot.root, "config.json");
     await privateRoot.assertContained(privateConfigPath);
-    const privateConfig = convertManifest(await readJson(privateConfigPath), skipped, "private");
+    privateConfig = convertManifest(await readJson(privateConfigPath), skipped, "private", `machines/${machineId}`);
+    const merge = <T extends Record<string, unknown>>(base: Record<string, T> | undefined, overrides: Record<string, T> | undefined): Record<string, T> => {
+      const result: Record<string, T> = Object.create(null) as Record<string, T>;
+      for (const id of new Set([...Object.keys(base ?? {}), ...Object.keys(overrides ?? {})])) {
+        const left = base?.[id]; const right = overrides?.[id];
+        result[id] = { ...left, ...Object.fromEntries(Object.entries(right ?? {}).filter(([, value]) => value !== undefined)) } as T;
+      }
+      return result;
+    };
     machineConfig = {
-      skills: Object.fromEntries([...new Set([...Object.keys(machineConfig.skills ?? {}), ...Object.keys(privateConfig.skills ?? {})])].map((id) => [id, { ...machineConfig.skills?.[id], ...privateConfig.skills?.[id] }])),
-      mcps: Object.fromEntries([...new Set([...Object.keys(machineConfig.mcps ?? {}), ...Object.keys(privateConfig.mcps ?? {})])].map((id) => [id, { ...machineConfig.mcps?.[id], ...privateConfig.mcps?.[id] }])),
+      skills: merge(machineConfig.skills as Record<string, Record<string, unknown>> | undefined, privateConfig.skills as Record<string, Record<string, unknown>> | undefined) as ScopeManifest["skills"],
+      mcps: merge(machineConfig.mcps as Record<string, Record<string, unknown>> | undefined, privateConfig.mcps as Record<string, Record<string, unknown>> | undefined) as ScopeManifest["mcps"],
     };
   }
   machineConfig = decodeScopeManifest(machineConfig);
@@ -152,6 +167,29 @@ export const importFromFleet = async (
   await preflightSkillCopy(sourceRoot.root, sharedSkillsSource, storeRoot.root, sharedSkillsDestination);
   await preflightSkillCopy(sourceRoot.root, machineSkillsSource, storeRoot.root, machineSkillsDestination);
   if (privateRoot) await preflightSkillCopy(privateRoot.root, path.join(privateRoot.root, "skills"), storeRoot.root, machineSkillsDestination);
+  const customSkillCopies: { source: string; destination: string; private?: boolean }[] = [];
+  for (const [scopeRoot, prefix, manifest] of [[sharedBase, "shared", sharedConfig], [machineSource, `machines/${machineId}`, machineFleetConfig]] as const) {
+    for (const [id, skill] of Object.entries(manifest.skills ?? {})) {
+      if (!skill.path) continue;
+      const relative = path.posix.relative(prefix, skill.path);
+      if (relative === `skills/${id}`) continue;
+      if (!isPortableRelativePath(relative)) throw new ValidationError({ message: "Fleet skill path is outside its scope", path: skill.path });
+      const source = path.join(scopeRoot, ...relative.split("/"));
+      const destination = path.join(storeRoot.root, ...skill.path.split("/"));
+      await preflightSkillCopy(sourceRoot.root, source, storeRoot.root, destination);
+      customSkillCopies.push({ source, destination });
+    }
+  }
+  if (privateRoot && privateConfig) for (const [id, skill] of Object.entries(privateConfig.skills ?? {})) {
+    if (!skill.path) continue;
+    const relative = path.posix.relative(`machines/${machineId}`, skill.path);
+    if (relative === `skills/${id}`) continue;
+    if (!isPortableRelativePath(relative)) throw new ValidationError({ message: "private Fleet skill path is outside its scope", path: skill.path });
+    const source = path.join(privateRoot.root, ...relative.split("/"));
+    const destination = path.join(storeRoot.root, ...skill.path.split("/"));
+    await preflightSkillCopy(privateRoot.root, source, storeRoot.root, destination);
+    customSkillCopies.push({ source, destination, private: true });
+  }
 
   await fs.mkdir(sharedTarget, { recursive: true });
   await atomicWriteFile(path.join(sharedTarget, "config.json"), canonicalJsonString(sharedConfig), 0o600);
@@ -159,6 +197,7 @@ export const importFromFleet = async (
   await fs.mkdir(machineTarget, { recursive: true });
   await atomicWriteFile(path.join(machineTarget, "config.json"), canonicalJsonString(machineConfig), 0o600);
   await copySkills(sourceRoot.root, machineSkillsSource, storeRoot.root, machineSkillsDestination, migrated, skipped);
+  for (const copy of customSkillCopies) await copyTree(copy.private ? privateRoot!.root : sourceRoot.root, copy.source, storeRoot.root, copy.destination);
   if (privateRoot) await copySkills(privateRoot.root, path.join(privateRoot.root, "skills"), storeRoot.root, machineSkillsDestination, migrated, skipped);
 
   const metaPath = path.join(storeRoot.root, "trousse.json");

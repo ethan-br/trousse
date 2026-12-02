@@ -35,15 +35,14 @@ describe("harness adapters", () => {
     });
   });
 
-  test("OpenCode writes top level mcp and reports legacy servers", async () => {
+  test("OpenCode refuses legacy layout writes without changing existing servers", async () => {
     await withTempDir(async (dir) => {
       const file = path.join(dir, "opencode.json");
       await writeTextFile(file, '{"mcp":{"servers":{"legacy":{"command":"x"}}}}\n');
       const doc = await ADAPTER_REGISTRY.opencode.readDocument(file);
       expect(doc.legacyEntries).toEqual(["legacy"]);
-      doc.setEntry("new", { type: "local", command: ["node"] });
-      expect(doc.readEntries().map((entry) => entry.id)).toEqual(["new"]);
-      expect(doc.render()).toContain('"servers"');
+      expect(() => doc.setEntry("new", { type: "local", command: ["node"] })).toThrow("migrate entries");
+      expect(doc.render()).toContain('"legacy"');
     });
   });
 
@@ -73,6 +72,50 @@ describe("harness adapters", () => {
         expect(String(error)).not.toContain("TOP_SECRET_VALUE");
         expect((error as Error).message).toContain("invalid TOML config");
       }
+    });
+  });
+
+  test("Codex does not mistake multiline string contents for TOML tables", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "config.toml");
+      await writeTextFile(file, '[mcp_servers.demo.env]\nPROMPT = """first line\n[not_a_table]\nlast line"""\n\n[other]\nvalue = true\n');
+      const doc = await ADAPTER_REGISTRY.codex.readDocument(file);
+      doc.setEntry("fresh", { command: "new" });
+      expect(doc.render()).toContain("[not_a_table]");
+      expect(doc.render()).toContain("[other]");
+    });
+  });
+
+  test("JSONC trailing comma repair preserves UTF-16 offsets after an emoji comment", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "mcp.json");
+      await writeTextFile(file, '{\n  // 😀 note\n  "mcpServers": {\n    "demo": { "command": "node" },\n  },\n}\n');
+      const doc = await ADAPTER_REGISTRY.cursor.readDocument(file);
+      doc.removeEntry("demo");
+      expect(doc.render()).toContain("😀 note");
+      await writeTextFile(file, doc.render());
+      expect((await ADAPTER_REGISTRY.cursor.readDocument(file)).readEntries()).toEqual([]);
+    });
+  });
+
+  test("strict JSON documents remain strict after editing", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "claude.json");
+      await writeTextFile(file, '{"mcpServers":{"old":{"command":"node"}}}');
+      const doc = await ADAPTER_REGISTRY["claude-code"].readDocument(file);
+      doc.setEntry("new", { command: "next" });
+      await writeTextFile(file, doc.render());
+      expect((await ADAPTER_REGISTRY["claude-code"].readDocument(file)).readEntries().map((entry) => entry.id)).toEqual(["new", "old"]);
+    });
+  });
+
+  test("OpenCode legacy servers cannot be clobbered by an MCP named servers", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "opencode.json");
+      await writeTextFile(file, '{"mcp":{"servers":{"legacy":{"command":"keep"}}}}');
+      const doc = await ADAPTER_REGISTRY.opencode.readDocument(file);
+      expect(() => doc.setEntry("servers", { command: ["replace"] })).toThrow("migrate entries");
+      expect(doc.render()).toContain('"legacy"');
     });
   });
 
@@ -112,6 +155,18 @@ describe("harness adapters", () => {
       const targets = await findT3AntigravityTargets(home);
       expect(targets[0]?.config).toBe(path.join(provider, "config", "mcp_config.json"));
       expect(targets[0]?.skills).toBe(path.join(provider, "config", "skills"));
+    });
+  });
+
+  test("invalid Antigravity provider config directory does not suppress standalone Gemini", async () => {
+    await withTempDir(async (home) => {
+      const providerConfig = path.join(home, ".t3", "userdata", "providers", "antigravity", "hash-dir", "config", "mcp_config.json");
+      await fs.mkdir(providerConfig, { recursive: true });
+      await writeTextFile(path.join(home, ".gemini", "config", "mcp_config.json"), "{}\n");
+      const { discoverTargets } = await import("../src/adapters/discover");
+      const targets = await discoverTargets({ homeDir: home });
+      expect(targets.some((target) => target.id === "antigravity")).toBe(true);
+      expect(targets.some((target) => target.id.startsWith("t3-antigravity-"))).toBe(false);
     });
   });
 });
