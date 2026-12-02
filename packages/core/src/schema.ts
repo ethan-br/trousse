@@ -251,6 +251,9 @@ export type BackupEntry = Schema.Schema.Type<typeof BackupEntry>;
 
 export const BackupJournal = Schema.Struct({
   version: Schema.Literal(1),
+  applicationId: Schema.optional(Schema.String),
+  status: Schema.optional(Schema.Literal("prepared", "applied", "rolling-back", "rolled-back")),
+  createdAt: Schema.optional(Schema.String),
   entries: Schema.Array(BackupEntry),
 });
 export type BackupJournal = Schema.Schema.Type<typeof BackupJournal>;
