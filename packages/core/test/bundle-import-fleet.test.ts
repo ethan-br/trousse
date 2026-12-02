@@ -204,5 +204,48 @@ describe("portable bundles and Fleet migration", () => {
         await expect(fs.access(path.join(targetSymlink, "shared", "config.json"))).rejects.toThrow();
       }
     });
+    // 9. Private copy replacing a valid SKILL.md with invalid frontmatter is rejected before writing manifests.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const privateDir = path.join(dir, "private");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({ skills: { demo: {} } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: Valid\n---\n");
+      await writeTextFile(path.join(privateDir, "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(privateDir, "skills", "demo", "SKILL.md"), "not valid frontmatter\n");
+      await expect(importFromFleet(fleet, target, { machineId: "m1", privateDir })).rejects.toThrow("frontmatter");
+      await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
+    });
+    // 10. Non-overlapping public nested skill is preserved alongside a private parent skill.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const privateDir = path.join(dir, "private");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({ skills: { demo: {}, nested: { path: "skills/demo/nested" } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "skills", "demo", "nested", "SKILL.md"), "---\nname: nested\ndescription: PublicNestedOnly\n---\n");
+      await writeTextFile(path.join(privateDir, "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(privateDir, "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: PrivateParent\n---\n");
+      await importFromFleet(fleet, target, { machineId: "m1", privateDir });
+      const resolved = await resolveScope(target, "m1");
+      expect(resolved.skills["demo"]?.enabled).toBe(true);
+      expect(resolved.skills["nested"]?.enabled).toBe(true);
+      expect(await fs.readFile(path.join(target, "machines", "m1", "skills", "demo", "nested", "SKILL.md"), "utf8")).toContain("PublicNestedOnly");
+    });
+    // 11. File-directory collision between planned copies fails preflight before writing manifests.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({ skills: { demo: {}, other: { path: "skills/demo/conflict" } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: Demo\n---\n");
+      await writeTextFile(path.join(fleet, "machines", "m1", "skills", "demo", "conflict"), "plain-file");
+      const privateDir = path.join(dir, "private");
+      await writeTextFile(path.join(privateDir, "config.json"), JSON.stringify({ skills: { other: { path: "skills/demo/conflict" } } }));
+      await writeTextFile(path.join(privateDir, "skills", "demo", "conflict", "SKILL.md"), "---\nname: other\ndescription: CollidingDir\n---\n");
+      await expect(importFromFleet(fleet, target, { machineId: "m1", privateDir })).rejects.toThrow("collision");
+      await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
+    });
   });
 });

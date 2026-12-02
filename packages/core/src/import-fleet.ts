@@ -58,24 +58,38 @@ const convertManifest = (raw: unknown, skipped: string[], scopeLabel: string, st
   return decodeScopeManifest({ skills, mcps });
 };
 
-const copyTree = async (sourceRoot: string, source: string, destinationRoot: string, destination: string): Promise<void> => {
+const stageTree = async (
+  sourceRoot: string,
+  source: string,
+  destinationRoot: string,
+  destRelPosix: string,
+  isPrivate: boolean,
+  plannedDirs: Set<string>,
+  plannedFiles: Map<string, { bytes: Buffer; mode: number; private: boolean }>,
+): Promise<boolean> => {
   const sourceGuard = await containRoot(sourceRoot);
   const destinationGuard = await containRoot(destinationRoot);
   await sourceGuard.assertContained(source);
+  const destination = path.join(destinationRoot, ...destRelPosix.split("/"));
   await destinationGuard.assertContained(destination);
-  const stat = await fs.lstat(source);
+  let stat;
+  try { stat = await fs.lstat(source); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
   if (stat.isSymbolicLink()) throw new ValidationError({ message: "Fleet skills cannot contain symbolic links", path: source });
   if (stat.isDirectory()) {
-    await fs.mkdir(destination, { recursive: true });
+    plannedDirs.add(destRelPosix);
     for (const child of (await fs.readdir(source)).sort()) {
       if (!isPortableRelativePath(child)) throw new ValidationError({ message: "Fleet skill contains a non-portable asset path", path: child });
-      await copyTree(sourceRoot, path.join(source, child), destinationRoot, path.join(destination, child));
+      await stageTree(sourceRoot, path.join(source, child), destinationRoot, path.posix.join(destRelPosix, child), isPrivate, plannedDirs, plannedFiles);
     }
-    return;
+    return true;
   }
   if (!stat.isFile()) throw new ValidationError({ message: "Fleet skills contain an unsupported filesystem entry", path: source });
-  await fs.mkdir(path.dirname(destination), { recursive: true });
-  await atomicWriteFile(destination, await fs.readFile(source), stat.mode & 0o777);
+  const existing = plannedFiles.get(destRelPosix);
+  if (!existing || isPrivate || !existing.private) {
+    plannedFiles.set(destRelPosix, { bytes: await fs.readFile(source), mode: stat.mode & 0o777, private: isPrivate });
+  }
+  return true;
 };
 
 
@@ -184,36 +198,18 @@ export const importFromFleet = async (
   await preflightSkillCopy(sourceRoot.root, sharedSkillsSource, storeRoot.root, sharedSkillsDestination);
   await preflightSkillCopy(sourceRoot.root, machineSkillsSource, storeRoot.root, machineSkillsDestination);
   if (privateRoot) await preflightSkillCopy(privateRoot.root, path.join(privateRoot.root, "skills"), storeRoot.root, machineSkillsDestination);
-  const copiesByDestination = new Map<string, { source: string; destination: string; private?: boolean }>();
-  const registerCopies = (items: readonly { source: string; destination: string; private?: boolean }[]): void => {
+  const plannedDirs = new Set<string>();
+  const plannedFiles = new Map<string, { bytes: Buffer; mode: number; private: boolean }>();
+  const migratedDirs = new Set<string>();
+  const stageNamedCopies = async (srcRoot: string, items: readonly { source: string; destination: string }[], isPrivate: boolean): Promise<void> => {
     for (const item of items) {
-      const key = path.resolve(item.destination);
-      const existing = copiesByDestination.get(key);
-      if (existing?.private && !item.private) continue;
-      if (!item.private) {
-        let blockedByPrivateParent = false;
-        for (const [existingKey, existingItem] of copiesByDestination) {
-          if (existingItem.private && (key === existingKey || key.startsWith(`${existingKey}${path.sep}`))) {
-            blockedByPrivateParent = true;
-            break;
-          }
-        }
-        if (blockedByPrivateParent) continue;
-      } else {
-        for (const [existingKey, existingItem] of [...copiesByDestination.entries()]) {
-          if (!existingItem.private && (existingKey === key || existingKey.startsWith(`${key}${path.sep}`))) {
-            copiesByDestination.delete(existingKey);
-          }
-        }
-      }
-      copiesByDestination.set(key, item);
+      const relPosix = path.relative(storeRoot.root, item.destination).split(path.sep).join("/");
+      const staged = await stageTree(srcRoot, item.source, storeRoot.root, relPosix, isPrivate, plannedDirs, plannedFiles);
+      if (staged) migratedDirs.add(item.destination);
     }
   };
-  registerCopies(await collectSkillCopies(sourceRoot.root, sharedSkillsSource, storeRoot.root, sharedSkillsDestination, skipped));
-  registerCopies(await collectSkillCopies(sourceRoot.root, machineSkillsSource, storeRoot.root, machineSkillsDestination, skipped));
-  if (privateRoot) {
-    registerCopies((await collectSkillCopies(privateRoot.root, path.join(privateRoot.root, "skills"), storeRoot.root, machineSkillsDestination, skipped)).map((item) => ({ ...item, private: true })));
-  }
+  await stageNamedCopies(sourceRoot.root, await collectSkillCopies(sourceRoot.root, sharedSkillsSource, storeRoot.root, sharedSkillsDestination, skipped), false);
+  await stageNamedCopies(sourceRoot.root, await collectSkillCopies(sourceRoot.root, machineSkillsSource, storeRoot.root, machineSkillsDestination, skipped), false);
   for (const [scopeRoot, prefix, manifest] of [[sharedBase, "shared", sharedConfig], [machineSource, `machines/${machineId}`, machineFleetConfig]] as const) {
     for (const [id, skill] of Object.entries(manifest.skills ?? {})) {
       if (!skill.path) continue;
@@ -223,8 +219,14 @@ export const importFromFleet = async (
       const source = path.join(scopeRoot, ...relative.split("/"));
       const destination = path.join(storeRoot.root, ...skill.path.split("/"));
       const present = await preflightSkillCopy(sourceRoot.root, source, storeRoot.root, destination, false);
-      if (present) registerCopies([{ source, destination }]);
+      if (present) {
+        const staged = await stageTree(sourceRoot.root, source, storeRoot.root, skill.path, false, plannedDirs, plannedFiles);
+        if (staged) migratedDirs.add(destination);
+      }
     }
+  }
+  if (privateRoot) {
+    await stageNamedCopies(privateRoot.root, await collectSkillCopies(privateRoot.root, path.join(privateRoot.root, "skills"), storeRoot.root, machineSkillsDestination, skipped), true);
   }
   if (privateRoot && privateConfig) for (const [id, skill] of Object.entries(privateConfig.skills ?? {})) {
     if (!skill.path) continue;
@@ -234,38 +236,80 @@ export const importFromFleet = async (
     const source = path.join(privateRoot.root, ...relative.split("/"));
     const destination = path.join(storeRoot.root, ...skill.path.split("/"));
     const present = await preflightSkillCopy(privateRoot.root, source, storeRoot.root, destination, false);
-    if (present) registerCopies([{ source, destination, private: true }]);
+    if (present) {
+      const staged = await stageTree(privateRoot.root, source, storeRoot.root, skill.path, true, plannedDirs, plannedFiles);
+      if (staged) migratedDirs.add(destination);
+    }
   }
 
-  const resolveCopySource = (targetDest: string): string | undefined => {
-    const exact = copiesByDestination.get(targetDest);
-    if (exact) return exact.source;
-    let best: { source: string; destination: string } | undefined;
-    for (const copy of copiesByDestination.values()) {
-      const dest = path.resolve(copy.destination);
-      if (targetDest.startsWith(`${dest}${path.sep}`) && (!best || dest.length > path.resolve(best.destination).length)) {
-        best = copy;
-      }
-    }
-    return best ? path.join(best.source, path.relative(path.resolve(best.destination), targetDest)) : undefined;
+  // Build complete ancestor directory set and detect any file/directory or case-insensitive collisions before writing.
+  const allPlannedDirs = new Set<string>(plannedDirs);
+  const addAncestors = (relPosix: string): void => {
+    const parts = relPosix.split("/");
+    for (let i = 1; i < parts.length; i += 1) allPlannedDirs.add(parts.slice(0, i).join("/"));
   };
+  for (const dirRel of plannedDirs) addAncestors(dirRel);
+  for (const fileRel of plannedFiles.keys()) addAncestors(fileRel);
+
+  const foldedPaths = new Map<string, { kind: "file" | "dir"; rel: string }>();
+  for (const dirRel of allPlannedDirs) {
+    const folded = dirRel.normalize("NFC").toLocaleLowerCase("en-US");
+    const prior = foldedPaths.get(folded);
+    if (prior && prior.rel !== dirRel) throw new ValidationError({ message: "case-insensitive path collision in Fleet import", path: dirRel });
+    foldedPaths.set(folded, { kind: "dir", rel: dirRel });
+  }
+  for (const fileRel of plannedFiles.keys()) {
+    const folded = fileRel.normalize("NFC").toLocaleLowerCase("en-US");
+    const prior = foldedPaths.get(folded);
+    if (prior) throw new ValidationError({ message: prior.kind === "dir" ? "file/directory collision in Fleet import" : "case-insensitive path collision in Fleet import", path: fileRel });
+    foldedPaths.set(folded, { kind: "file", rel: fileRel });
+  }
+  for (const dirRel of allPlannedDirs) {
+    const target = path.join(storeRoot.root, ...dirRel.split("/"));
+    await storeRoot.assertContained(target);
+    try {
+      const st = await fs.lstat(target);
+      if (st.isSymbolicLink() || !st.isDirectory()) throw new ValidationError({ message: "Fleet skill destination parent is not a directory", path: target });
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
+  for (const fileRel of plannedFiles.keys()) {
+    const target = path.join(storeRoot.root, ...fileRel.split("/"));
+    await storeRoot.assertContained(target);
+    try {
+      const st = await fs.lstat(target);
+      if (st.isSymbolicLink() || !st.isFile()) throw new ValidationError({ message: "Fleet skill destination has an incompatible filesystem type", path: target });
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
+
   const existingDirectory = async (candidate: string): Promise<boolean> => {
     await storeRoot.assertContained(candidate);
     try { const info = await fs.lstat(candidate); return info.isDirectory() && !info.isSymbolicLink(); } catch { return false; }
   };
-  const validateSkillFile = async (dir: string, inStore: boolean): Promise<void> => {
-    const skillFile = path.join(dir, "SKILL.md");
-    if (inStore) await storeRoot.assertContained(skillFile);
-    let stat;
-    try { stat = await fs.lstat(skillFile); }
-    catch { throw new ValidationError({ message: "enabled Fleet skill is missing SKILL.md", path: skillFile }); }
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      throw new ValidationError({ message: "enabled Fleet skill SKILL.md must be a regular file", path: skillFile });
-    }
-    validateSkillFrontmatter(await fs.readFile(skillFile, "utf8"), skillFile);
+  const willBeDirectory = async (relPosix: string): Promise<boolean> => {
+    const target = path.join(storeRoot.root, ...relPosix.split("/"));
+    await storeRoot.assertContained(target);
+    if (allPlannedDirs.has(relPosix)) return true;
+    return existingDirectory(target);
   };
-  // Validate every effectively enabled skill against the exact resolution rules used by resolveScope,
-  // including pre-existing directories and symlinks in the target store.
+  const validateVirtualSkillMd = async (dirRelPosix: string): Promise<void> => {
+    const skillFileRel = `${dirRelPosix}/SKILL.md`;
+    const fullSkillFile = path.join(storeRoot.root, ...skillFileRel.split("/"));
+    await storeRoot.assertContained(fullSkillFile);
+    const planned = plannedFiles.get(skillFileRel);
+    if (planned) {
+      validateSkillFrontmatter(planned.bytes.toString("utf8"), fullSkillFile);
+      return;
+    }
+    let stat;
+    try { stat = await fs.lstat(fullSkillFile); }
+    catch { throw new ValidationError({ message: "enabled Fleet skill is missing SKILL.md", path: fullSkillFile }); }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new ValidationError({ message: "enabled Fleet skill SKILL.md must be a regular file", path: fullSkillFile });
+    }
+    validateSkillFrontmatter(await fs.readFile(fullSkillFile, "utf8"), fullSkillFile);
+  };
+
+  // Validate every effectively enabled skill against the exact virtual resulting store matching resolveScope.
   const allSkillIds = new Set([...Object.keys(sharedConfig.skills ?? {}), ...Object.keys(machineConfig.skills ?? {})]);
   for (const id of allSkillIds) {
     const sharedEntry = sharedConfig.skills?.[id];
@@ -273,46 +317,34 @@ export const importFromFleet = async (
     const effectiveEnabled = machineEntry?.enabled ?? sharedEntry?.enabled ?? true;
     if (!effectiveEnabled) continue;
     const explicitPath = machineEntry?.path ?? sharedEntry?.path;
-    let selected: { dir: string; inStore: boolean } | undefined;
+    let selectedRel: string | undefined;
     if (explicitPath !== undefined) {
-      const targetDest = path.resolve(path.join(storeRoot.root, ...explicitPath.split("/")));
-      await storeRoot.assertContained(targetDest);
-      const copySource = resolveCopySource(targetDest);
-      if (copySource) selected = { dir: copySource, inStore: false };
-      else if (await existingDirectory(targetDest)) selected = { dir: targetDest, inStore: true };
+      if (await willBeDirectory(explicitPath)) selectedRel = explicitPath;
     } else {
-      const machineDest = path.resolve(path.join(machineSkillsDestination, id));
-      const sharedDest = path.resolve(path.join(sharedSkillsDestination, id));
-      await storeRoot.assertContained(machineDest);
-      const machineCopy = resolveCopySource(machineDest);
-      if (machineCopy) selected = { dir: machineCopy, inStore: false };
-      else if (await existingDirectory(machineDest)) selected = { dir: machineDest, inStore: true };
-      else {
-        await storeRoot.assertContained(sharedDest);
-        const sharedCopy = resolveCopySource(sharedDest);
-        if (sharedCopy) selected = { dir: sharedCopy, inStore: false };
-        else if (await existingDirectory(sharedDest)) selected = { dir: sharedDest, inStore: true };
-      }
+      const machineRel = `machines/${machineId}/skills/${id}`;
+      const sharedRel = `shared/skills/${id}`;
+      if (await willBeDirectory(machineRel)) selectedRel = machineRel;
+      else if (await willBeDirectory(sharedRel)) selectedRel = sharedRel;
     }
-    if (!selected) {
+    if (!selectedRel) {
       throw new ValidationError({ message: "enabled Fleet skill source is missing", path: explicitPath ?? id });
     }
-    await validateSkillFile(selected.dir, selected.inStore);
+    await validateVirtualSkillMd(selectedRel);
   }
-
-  const skillCopies = [
-    ...[...copiesByDestination.values()].filter((item) => !item.private),
-    ...[...copiesByDestination.values()].filter((item) => item.private),
-  ];
 
   await fs.mkdir(sharedTarget, { recursive: true });
   await atomicWriteFile(path.join(sharedTarget, "config.json"), canonicalJsonString(sharedConfig), 0o600);
   await fs.mkdir(machineTarget, { recursive: true });
   await atomicWriteFile(path.join(machineTarget, "config.json"), canonicalJsonString(machineConfig), 0o600);
-  for (const copy of skillCopies) {
-    await copyTree(copy.private ? privateRoot!.root : sourceRoot.root, copy.source, storeRoot.root, copy.destination);
-    migrated.push(copy.destination);
+  for (const dirRel of [...allPlannedDirs].sort()) {
+    await fs.mkdir(path.join(storeRoot.root, ...dirRel.split("/")), { recursive: true });
   }
+  for (const [fileRel, file] of [...plannedFiles.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const target = path.join(storeRoot.root, ...fileRel.split("/"));
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await atomicWriteFile(target, file.bytes, file.mode);
+  }
+  for (const dirPath of [...migratedDirs].sort()) migrated.push(dirPath);
 
   const metaPath = path.join(storeRoot.root, "trousse.json");
   await storeRoot.assertContained(metaPath);
