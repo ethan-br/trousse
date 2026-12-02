@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.trousse-tmp/
+*.tsbuildinfo
+.DS_Store
+coverage/
+packages/cli/src/embedded-assets.generated.ts
