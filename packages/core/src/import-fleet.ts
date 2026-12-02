@@ -348,12 +348,12 @@ export const importFromFleet = async (
   const validateVirtualSkillMd = async (dirRelPosix: string): Promise<void> => {
     const skillFileRel = `${dirRelPosix}/SKILL.md`;
     const fullSkillFile = path.join(storeRoot.root, ...skillFileRel.split("/"));
-    await storeRoot.assertContained(fullSkillFile);
     const foldedPlanned = foldedPlannedFiles.get(fold(skillFileRel));
     if (foldedPlanned) {
       if (foldedPlanned.rel !== skillFileRel) {
         throw new ValidationError({ message: "staged Fleet skill file collides case-insensitively with SKILL.md", path: foldedPlanned.rel });
       }
+      await storeRoot.assertContained(fullSkillFile);
       validateSkillFrontmatter(foldedPlanned.file.bytes.toString("utf8"), fullSkillFile);
       return;
     }
@@ -361,6 +361,7 @@ export const importFromFleet = async (
     if (!existingSkillNames?.has("SKILL.md")) {
       throw new ValidationError({ message: "enabled Fleet skill is missing SKILL.md", path: fullSkillFile });
     }
+    await storeRoot.assertContained(fullSkillFile);
     let stat;
     try { stat = await fs.lstat(fullSkillFile); }
     catch { throw new ValidationError({ message: "enabled Fleet skill is missing SKILL.md", path: fullSkillFile }); }
