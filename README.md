@@ -16,22 +16,6 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/install.ps1 | iex
 ```
 
-Those raw URLs work without authentication only when the repository is public. For a private repository, download the script with `GITHUB_TOKEN` or `GH_TOKEN`, then run it with that variable still set so the installer can fetch the release:
-
-```sh
-curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
-  -o install.sh \
-  https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/install.sh
-GITHUB_TOKEN="$GITHUB_TOKEN" sh install.sh
-```
-
-```powershell
-Invoke-WebRequest -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" } `
-  -Uri https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/install.ps1 `
-  -OutFile install.ps1
-./install.ps1
-```
-
 `TROUSSE_VERSION` selects a release (`latest` by default). `TROUSSE_INSTALL_DIR` selects the install directory. `TROUSSE_REPO` selects the GitHub repository as `owner/name` (default `ethan-br/trousse`).
 
 The installer writes the binary to `~/.local/bin` on macOS and Linux, or to `%LOCALAPPDATA%\Trousse\bin` on Windows. On Windows it adds that directory to your user `Path`; open a new terminal if this one was already running. On macOS and Linux it does not edit your shell profile. If `~/.local/bin` is not on `PATH`, it prints `export PATH="$HOME/.local/bin:$PATH"`.
@@ -140,8 +124,6 @@ trousse import backup.trousse --store ~/trousse-restored
 ```
 
 Importing that bundle straight back into the store you exported fails, because those files already exist. `--overwrite` replaces existing files in the destination. `export` includes `machines/` unless you pass `--include-machines=false`.
-
-`trousse import-fleet REPO` copies an existing Fleet repository into the store. `--private DIR` merges that machine's private Fleet data. `--machine` selects the Fleet machine id (default `default`).
 
 If a sync tool drops a conflicted copy in the store, `plan` and `adopt` stop until you remove it. `doctor` lists those files.
 
@@ -264,7 +246,6 @@ A joined machine keeps a local cache of the store and reconnects through `trouss
 | `verify` | Check supported native harness CLIs. Skips Antigravity and any missing or unsupported CLI. Exit status is 1 when a check fails |
 | `export FILE` | Write a `.trousse` bundle. `--include-machines=false` keeps only `shared/` |
 | `import FILE` | Restore a bundle. `--overwrite` replaces existing files |
-| `import-fleet REPO` | Migrate a Fleet repository. `--private DIR` adds that machine's private data |
 | `ui` | Local Web UI on `127.0.0.1:3141` (`--port`, `--open`). `--host` must be `127.0.0.1` |
 | `daemon start` | Start the MCP proxy. Default port is `3142` (`--port`) |
 | `daemon stop`, `daemon status` | Stop the proxy, or print whether it is running |
@@ -280,7 +261,7 @@ A joined machine keeps a local cache of the store and reconnects through `trouss
 | `hub peers` | List peers |
 | `hub revoke MACHINE` | Revoke one peer |
 
-`trousse --help` and `trousse -h` print usage. On a command, `--help` is checked only after required positional arguments. `trousse exec --help` errors because `exec` requires an MCP id; `trousse exec MCP --help` prints usage and does not start the server. The same order applies to `auth`, `remap`, `rollback`, `export`, `import`, `import-fleet`, `join`, and `hub`.
+`trousse --help` and `trousse -h` print usage. On a command, `--help` is checked only after required positional arguments. `trousse exec --help` errors because `exec` requires an MCP id; `trousse exec MCP --help` prints usage and does not start the server. The same order applies to `auth`, `remap`, `rollback`, `export`, `import`, `join`, and `hub`.
 
 `--json` prints command results as JSON on stdout and errors as JSON on stderr. `trousse ui` is the exception: it prints the bound URL as plain text (`http://127.0.0.1:3141`), including when `--json` is set. `--version --json` prints `{"version":"..."}`.
 
@@ -288,9 +269,9 @@ Shared flags, on the commands that read a store:
 
 | Flag | Default | Used by |
 | --- | --- | --- |
-| `--store PATH` | `~/.trousse/store` | `init`, `adopt`, `effective`, `plan`, `apply`, `status`, `doctor`, `export`, `import`, `import-fleet`, `ui`, `daemon`, `auth`, `exec`, `vault`, `serve`, `join` |
+| `--store PATH` | `~/.trousse/store` | `init`, `adopt`, `effective`, `plan`, `apply`, `status`, `doctor`, `export`, `import`, `ui`, `daemon`, `auth`, `exec`, `vault`, `serve`, `join` |
 | `--state-dir PATH` | `~/.trousse/state` | `init`, `adopt`, `remap`, `plan`, `apply`, `status`, `rollback`, `doctor`, `verify`, `ui`, `daemon`, `auth`, `exec`, `vault`, `serve`, `join` |
-| `--machine ID` | `default` | `init`, `adopt`, `remap`, `effective`, `plan`, `apply`, `status`, `rollback`, `doctor`, `verify`, `import-fleet`, `ui`, `daemon`, `auth`, `exec`, `serve`, `join` |
+| `--machine ID` | `default` | `init`, `adopt`, `remap`, `effective`, `plan`, `apply`, `status`, `rollback`, `doctor`, `verify`, `ui`, `daemon`, `auth`, `exec`, `serve`, `join` |
 | `--config-dir PATH` | `$HOME` or `%USERPROFILE%` | `init`, `discover`, `adopt`, `ui` |
 
 `ui` reads `--config-dir` while auto-initializing a missing store. `auth`, `exec`, and `vault` accept `--config-dir` and ignore it. `discover` scans with `--config-dir`; `--store` and `--state-dir` do not change that scan. `remap` also accepts `--config` and `--skills`. `hub` accepts `--store`, `--state-dir`, `--machine`, and `--config-dir`, but it does not use them. It reads `--db`, `--hub-url`, and `--allow-insecure-remote`.
