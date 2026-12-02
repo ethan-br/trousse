@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { applyPlan, atomicWriteFile, containRoot, planMachine, rollbackApplication, runDoctor, StorageError, type EngineContext } from "@trousse/core";
-import { acquireFileLock, startHttpProxy, withVaultLock, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
+import { acquireFileLock, startHttpProxy, takeCommittedOAuthEnvelope, withVaultLock, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
 import type { RefreshLease } from "@trousse/proxy";
 import { HubPeerClient, type HubPeerClientOptions } from "@trousse/sync";
 import { Effect } from "effect";
@@ -112,7 +112,7 @@ export const createHubRefreshLease = (client: HubPeerClient, vault?: VaultApi): 
     afterCommit: async () => {
       const vaultPath = path.join(client.options.cachePath, "vault", "vault.enc.json");
       if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
-      const contents = await withVaultLock(vaultPath, async () => fs.readFile(vaultPath, "utf8"));
+      const contents = (vault ? takeCommittedOAuthEnvelope(vault, mcpId) : undefined) ?? await withVaultLock(vaultPath, async () => fs.readFile(vaultPath, "utf8"));
       if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
       try { await lease.commitVault(contents); }
       catch (error) {
@@ -124,7 +124,7 @@ export const createHubRefreshLease = (client: HubPeerClient, vault?: VaultApi): 
         await guard.assertContained(vaultPath);
         await withVaultLock(vaultPath, async () => { if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost"); if (authoritative.envelope === null) await fs.rm(vaultPath, { force: true }); else await atomicWriteFile(vaultPath, authoritative.envelope, 0o600); });
         await Effect.runPromise(vault.setOAuthToken(mcpId, refreshed));
-        const retryEnvelope = await withVaultLock(vaultPath, async () => fs.readFile(vaultPath, "utf8"));
+        const retryEnvelope = takeCommittedOAuthEnvelope(vault, mcpId) ?? await withVaultLock(vaultPath, async () => fs.readFile(vaultPath, "utf8"));
         await lease.commitVault(retryEnvelope, authoritative.revision);
       }
     },
