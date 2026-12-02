@@ -36,6 +36,28 @@ describe("encrypted vault", () => {
     try { await Promise.all(Array.from({ length: 8 }, (_, i) => Effect.runPromise(svc.setSecret(`key${i}`, `${i}`)))); expect(await Effect.runPromise(svc.listSecretNames())).toHaveLength(8); } finally { await rm(dir, { recursive: true, force: true }); }
   });
   test("recovers an interrupted write lock whose pid is no longer alive",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-stale-lock-"));const file=path.join(dir,"vault");const key=generateVaultKey();try{await Bun.write(`${file}.lock`,JSON.stringify({pid:2147483647,createdAt:Date.now()}));await saveVault(file,key,{secrets:{ok:"yes"},oauth:{}});expect((await loadVault(file,key)).payload.secrets.ok).toBe("yes");}finally{await rm(dir,{recursive:true,force:true});}});
+  test("serializes concurrent stale-lock reclaimers without stealing a live lock", async () => {
+    const { acquireFileLock } = await import("../src/file-lock");
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-lock-race-"));
+    const lockPath = path.join(dir, "shared.lock");
+    try {
+      await Bun.write(lockPath, JSON.stringify({ pid: 2147483647, token: "dead-owner", createdAt: Date.now() }));
+      let activeHolders = 0;
+      let maxConcurrent = 0;
+      const runContender = async () => {
+        const handle = await acquireFileLock(lockPath, { maxAttempts: 200, retryDelayMs: 5 });
+        activeHolders += 1;
+        maxConcurrent = Math.max(maxConcurrent, activeHolders);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        const onDisk = JSON.parse(await Bun.file(lockPath).text()) as { token: string };
+        expect(onDisk.token).toBe(handle.token);
+        activeHolders -= 1;
+        await handle.release();
+      };
+      await Promise.all(Array.from({ length: 6 }, () => runContender()));
+      expect(maxConcurrent).toBe(1);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
   test("service names never expose secret values", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-service-")); const key = generateVaultKey(); const svc = makeVaultService(path.join(dir, "vault"), key);
     try { await Effect.runPromise(svc.setSecret("token", "super-secret")); expect(await Effect.runPromise(svc.listSecretNames())).toEqual(["token"]); } finally { await rm(dir, { recursive: true, force: true }); }
@@ -52,7 +74,39 @@ describe("keychain and stdio", () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
   test.skipIf(process.platform === "win32")("rejects permissive POSIX vault key modes", async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-posix-key-"));const key=generateVaultKey();const fs=await import("node:fs/promises");const fallback=makeLiveKeychain({configDir:dir,platform:"linux",env:{},commandRunner:async()=>{const e=Object.assign(new Error("missing"),{code:"ENOENT"});throw e;}});try{await fallback.setVaultKey(key);await fs.chmod(path.join(dir,"vault.key"),0o644);await expect(fallback.getVaultKey()).rejects.toThrow("permissions");}finally{await rm(dir,{recursive:true,force:true});}});
-  test.skipIf(process.platform !== "win32")("uses real DPAPI key storage and protects daemon state ACL", async()=>{const {TrousseDaemon}=await import("../../daemon/src/daemon");const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-windows-secure-"));const vaultDir=path.join(dir,"config");const keychain=makeLiveKeychain({configDir:vaultDir,platform:"win32",env:{}});try{const key=generateVaultKey();await keychain.setVaultKey(key);expect(await keychain.getVaultKey()).toBe(key);const daemon=new TrousseDaemon({stateDir:path.join(dir,"state"),mcps:{},vault:makeVaultService(path.join(dir,"vault"),key)});const handle=await daemon.start();try{const who=Bun.spawn(["whoami.exe","/user","/fo","csv","/nh"],{stdout:"pipe"});const sid=(await who.stdout.text()).match(/S-1-\d+(?:-\d+)+/)?.[0];expect(await who.exited).toBe(0);expect(sid).toBeDefined();const proc=Bun.spawn(["icacls.exe",handle.statePath],{stdout:"pipe"});const output=await proc.stdout.text();expect(await proc.exited).toBe(0);const principals=[...output.matchAll(/(\*?S-1-\d+(?:-\d+)+):\(/g)].map(match=>match[1]);expect(principals).toEqual([`*${sid}`]);expect(output).not.toMatch(/Everyone|Authenticated Users|BUILTIN\\Users|\\Users[(:]/i);}finally{await daemon.stop();}}finally{await rm(dir,{recursive:true,force:true});}},15_000);
+  test.skipIf(process.platform !== "win32")("uses real DPAPI key storage and strips explicit directory grants before writing daemon state", async () => {
+    const { mkdir } = await import("node:fs/promises");
+    const { TrousseDaemon } = await import("../../daemon/src/daemon");
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-windows-secure-"));
+    const vaultDir = path.join(dir, "config");
+    const stateDir = path.join(dir, "state");
+    const keychain = makeLiveKeychain({ configDir: vaultDir, platform: "win32", env: {} });
+    const readAclSids = async (targetPath: string): Promise<string[]> => {
+      const script = "$ErrorActionPreference='Stop'; $p=[Console]::In.ReadLine(); (Get-Acl -LiteralPath $p).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }";
+      const proc = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], { stdin: Buffer.from(`${targetPath}\n`), stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, code] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(code, stderr).toBe(0);
+      return [...new Set(stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))];
+    };
+    try {
+      const key = generateVaultKey();
+      await keychain.setVaultKey(key);
+      expect(await keychain.getVaultKey()).toBe(key);
+      await mkdir(stateDir, { recursive: true });
+      const grant = Bun.spawn(["icacls.exe", stateDir, "/grant", "*S-1-5-32-545:(OI)(CI)(RX)"], { stdout: "ignore", stderr: "pipe" });
+      expect(await grant.exited, await grant.stderr.text()).toBe(0);
+      const daemon = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault"), key) });
+      const handle = await daemon.start();
+      try {
+        const who = Bun.spawn(["whoami.exe", "/user", "/fo", "csv", "/nh"], { stdout: "pipe" });
+        const sid = (await who.stdout.text()).match(/S-1-\d+(?:-\d+)+/)?.[0];
+        expect(await who.exited).toBe(0);
+        expect(sid).toBeDefined();
+        expect(await readAclSids(stateDir)).toEqual([sid!]);
+        expect(await readAclSids(handle.statePath)).toEqual([sid!]);
+      } finally { await daemon.stop(); }
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
   test("routes platform operations through the injectable runner", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-os-keychain-")); const key = generateVaultKey(); const seen: string[] = [];
     try {
@@ -150,6 +204,33 @@ describe("OAuth flow", () => {
   test("does not refresh without a lease and returns a peer token", async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-lease-")),vault=makeVaultService(path.join(dir,"vault"),generateVaultKey());const old={accessToken:"old",refreshToken:"r",tokenType:"Bearer",expiresAt:new Date(0).toISOString(),tokenEndpoint:"https://auth.example/token",registrationMode:"dcr" as const,updatedAt:new Date().toISOString()};await Effect.runPromise(vault.setOAuthToken("demo",old));let calls=0;const result=await ensureFreshToken("demo",vault,{lease:{acquire:async()=>{await Effect.runPromise(vault.setOAuthToken("demo",{...old,accessToken:"peer",expiresAt:new Date(Date.now()+3600000).toISOString()}));return undefined;},release:async()=>{}},fetcher:async()=>{calls++;return Response.json({access_token:"bad"});}});expect(result.accessToken).toBe("peer");expect(calls).toBe(0);await rm(dir,{recursive:true,force:true});});
   test("uses a peer's replacement for a rejected credential and checks resource on every read",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-rejected-")),vault=makeVaultService(path.join(dir,"vault"),generateVaultKey()),resource="https://mcp.example/resource";const old={accessToken:"old",refreshToken:"r",tokenType:"Bearer",expiresAt:new Date(Date.now()+60000).toISOString(),tokenEndpoint:"https://auth.example/token",resource,registrationMode:"dcr" as const,updatedAt:new Date().toISOString()};await Effect.runPromise(vault.setOAuthToken("demo",old));await Effect.runPromise(vault.setOAuthToken("demo",{...old,accessToken:"peer"}));let calls=0;const got=await ensureFreshToken("demo",vault,{rejectedAccessToken:"old",expectedResource:resource,fetcher:async()=>{calls++;return Response.json({access_token:"bad"});}});expect(got.accessToken).toBe("peer");expect(calls).toBe(0);await expect(ensureFreshToken("demo",vault,{expectedResource:"https://wrong.example/",force:true})).rejects.toThrow("different MCP resource");await rm(dir,{recursive:true,force:true});});
   test("does not overwrite a fresh authorization that arrives during refresh",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-cas-")),vault=makeVaultService(path.join(dir,"vault"),generateVaultKey()),resource="https://mcp.example/resource";const old={accessToken:"old",refreshToken:"r",tokenType:"Bearer",expiresAt:new Date(0).toISOString(),tokenEndpoint:"https://auth.example/token",resource,registrationMode:"dcr" as const,updatedAt:new Date().toISOString()};await Effect.runPromise(vault.setOAuthToken("demo",old));try{const refreshed=await ensureFreshToken("demo",vault,{fetcher:async()=>{await Effect.runPromise(vault.setOAuthToken("demo",{...old,accessToken:"fresh-authorization",expiresAt:new Date(Date.now()+3600000).toISOString()}));return Response.json({access_token:"stale-refresh",token_type:"Bearer",expires_in:3600});}});expect(refreshed.accessToken).toBe("fresh-authorization");expect((await Effect.runPromise(vault.getOAuthToken("demo")))?.accessToken).toBe("fresh-authorization");}finally{await rm(dir,{recursive:true,force:true});}});
+  test("preserves a replacement authorization reusing the same access token and rejects deleted tokens during refresh", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-cas-full-"));
+    const vault = makeVaultService(path.join(dir, "vault"), generateVaultKey());
+    const resource = "https://mcp.example/resource";
+    const old = { accessToken: "same-token", refreshToken: "r1", tokenType: "Bearer", expiresAt: new Date(0).toISOString(), tokenEndpoint: "https://auth.example/token", resource, registrationMode: "dcr" as const, updatedAt: "2026-01-01T00:00:00.000Z" };
+    await Effect.runPromise(vault.setOAuthToken("demo", old));
+    try {
+      const replacement = { ...old, refreshToken: "r2", expiresAt: new Date(Date.now() + 3600_000).toISOString(), updatedAt: "2026-01-01T00:01:00.000Z" };
+      const kept = await ensureFreshToken("demo", vault, {
+        fetcher: async () => {
+          await Effect.runPromise(vault.setOAuthToken("demo", replacement));
+          return Response.json({ access_token: "stale-refresh", refresh_token: "stale-r", token_type: "Bearer", expires_in: 3600 });
+        },
+      });
+      expect(kept.refreshToken).toBe("r2");
+      expect((await Effect.runPromise(vault.getOAuthToken("demo")))?.refreshToken).toBe("r2");
+
+      await Effect.runPromise(vault.setOAuthToken("demo", old));
+      await expect(ensureFreshToken("demo", vault, {
+        fetcher: async () => {
+          await Effect.runPromise(vault.deleteOAuthToken("demo"));
+          return Response.json({ access_token: "resurrected", token_type: "Bearer", expires_in: 3600 });
+        },
+      })).rejects.toThrow("removed during refresh");
+      expect(await Effect.runPromise(vault.getOAuthToken("demo"))).toBeUndefined();
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
   test("rejects unsupported or missing token response types and malformed expiry",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-token-invalid-")),vault=makeVaultService(path.join(dir,"vault"),generateVaultKey()),resource="https://mcp.example/resource";const old={accessToken:"old",refreshToken:"r",tokenType:"Bearer",expiresAt:new Date(0).toISOString(),tokenEndpoint:"https://auth.example/token",resource,registrationMode:"dcr" as const,updatedAt:new Date().toISOString()};await Effect.runPromise(vault.setOAuthToken("demo",old));await expect(ensureFreshToken("demo",vault,{fetcher:async()=>Response.json({access_token:"new",token_type:"MAC",expires_in:10})})).rejects.toThrow("invalid");await expect(ensureFreshToken("demo",vault,{fetcher:async()=>Response.json({access_token:"new",expires_in:3600})})).rejects.toThrow("invalid");await expect(ensureFreshToken("demo",vault,{fetcher:async()=>Response.json({access_token:"new",token_type:"Bearer",expires_in:Infinity})})).rejects.toThrow("invalid");await rm(dir,{recursive:true,force:true});});
   test("returns a typed native fallback when DCR is forbidden", async () => {
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ error: "invalid_client_metadata" }, { status: 403 }) });

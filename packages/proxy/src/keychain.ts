@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { Context, Effect, Layer } from "effect";
 import { generateVaultKey, parseVaultKey } from "./vault";
+import { withFileLock } from "./file-lock";
 import { StorageError } from "@trousse/core";
 
 export interface CommandResult { readonly code: number; readonly stdout: string; readonly stderr: string }
@@ -62,11 +63,8 @@ export const ensureVaultKey = async (keychain: KeychainApi): Promise<string> => 
 const ensureLocks = new Map<string, Promise<void>>();
 const withKeyLock = async <T>(configDir: string, fn: () => Promise<T>): Promise<T> => {
   const key = path.resolve(configDir); const previous = ensureLocks.get(key) ?? Promise.resolve(); let release!: () => void; const gate = new Promise<void>((resolve) => { release = resolve; }); const queued = previous.then(() => gate); ensureLocks.set(key, queued); await previous;
-  const lockPath = path.join(key, "vault.key.lock"); let handle;
   try {
-    await fs.mkdir(key, { recursive: true, mode: 0o700 });
-    for (let i = 0; ; i++) { try { handle = await fs.open(lockPath, "wx", 0o600); await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() })); break; } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; try { const raw = await fs.readFile(lockPath, "utf8"); let stale = false; if (!raw.trim()) { const stat = await fs.stat(lockPath); stale = Date.now() - stat.mtimeMs > 2_000; } else { const lock = JSON.parse(raw) as { pid?: number }; if (Number.isInteger(lock.pid) && lock.pid! > 0) { try { process.kill(lock.pid!, 0); } catch (probe) { stale = (probe as NodeJS.ErrnoException).code === "ESRCH"; } } } if (stale) { const reclaim = `${lockPath}.reclaim-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`; try { await fs.rename(lockPath, reclaim); await fs.rm(reclaim, { force: true }); continue; } catch (reclaimError) { if ((reclaimError as NodeJS.ErrnoException).code === "ENOENT") continue; } } } catch (readError) { if ((readError as NodeJS.ErrnoException).code === "ENOENT") continue; } if (i >= 240) throw e; await new Promise((resolve) => setTimeout(resolve, 25)); } }
-    return await fn();
-  } finally { try { await handle?.close(); } finally { try { if (handle) await fs.rm(lockPath, { force: true }); } finally { release(); if (ensureLocks.get(key) === queued) ensureLocks.delete(key); } } }
+    return await withFileLock(path.join(key, "vault.key.lock"), fn, { maxAttempts: 240, retryDelayMs: 25 });
+  } finally { release(); if (ensureLocks.get(key) === queued) ensureLocks.delete(key); }
 };
 export const getVaultKeyEffect = Effect.gen(function* () { const keychain = yield* Keychain; return yield* Effect.promise(() => ensureVaultKey(keychain)); });
