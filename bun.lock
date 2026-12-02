@@ -24,10 +24,19 @@
     "packages/daemon": {
       "name": "@trousse/daemon",
       "version": "0.1.0",
+      "dependencies": {
+        "@trousse/core": "workspace:*",
+        "@trousse/proxy": "workspace:*",
+        "effect": "^3.22.5",
+      },
     },
     "packages/proxy": {
       "name": "@trousse/proxy",
       "version": "0.1.0",
+      "dependencies": {
+        "@trousse/core": "workspace:*",
+        "effect": "^3.22.5",
+      },
     },
     "packages/sync": {
       "name": "@trousse/sync",
