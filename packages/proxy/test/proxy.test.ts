@@ -36,20 +36,31 @@ describe("encrypted vault", () => {
     try { await Promise.all(Array.from({ length: 8 }, (_, i) => Effect.runPromise(svc.setSecret(`key${i}`, `${i}`)))); expect(await Effect.runPromise(svc.listSecretNames())).toHaveLength(8); } finally { await rm(dir, { recursive: true, force: true }); }
   });
   test("recovers an interrupted write lock whose pid is no longer alive",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-stale-lock-"));const file=path.join(dir,"vault");const key=generateVaultKey();try{await Bun.write(`${file}.lock`,JSON.stringify({pid:2147483647,createdAt:Date.now()}));await saveVault(file,key,{secrets:{ok:"yes"},oauth:{}});expect((await loadVault(file,key)).payload.secrets.ok).toBe("yes");}finally{await rm(dir,{recursive:true,force:true});}});
-  test("serializes concurrent stale-lock reclaimers including abandoned guards without stealing a live lock", async () => {
+  test("serializes concurrent stale-lock reclaimers including abandoned guards and path aliases without stealing a live lock", async () => {
     const { createHash } = await import("node:crypto");
+    const { symlink } = await import("node:fs/promises");
     const { acquireFileLock } = await import("../src/file-lock");
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-lock-race-"));
-    const lockPath = path.resolve(path.join(dir, "shared.lock"));
+    const lockDir = path.join(dir, "locks");
+    const aliasDir = path.join(dir, "alias-locks");
+    const lockPath = path.resolve(path.join(lockDir, "shared.lock"));
+    let aliasLockPath = lockPath;
     try {
+      await (await import("node:fs/promises")).mkdir(lockDir, { recursive: true });
+      if (process.platform === "win32") {
+        aliasLockPath = path.join(lockDir, "SHARED.LOCK");
+      } else {
+        await symlink(lockDir, aliasDir);
+        aliasLockPath = path.join(aliasDir, "shared.lock");
+      }
       const deadMain = JSON.stringify({ pid: 2147483647, token: "dead-owner", createdAt: Date.now() });
       await Bun.write(lockPath, deadMain);
-      const digest = createHash("sha256").update(`${lockPath}\0${deadMain}`).digest("hex").slice(0, 16);
+      const digest = createHash("sha256").update(deadMain).digest("hex").slice(0, 16);
       await Bun.write(`${lockPath}.r0-${digest}`, JSON.stringify({ pid: 2147483646, token: "abandoned-guard", createdAt: Date.now() }));
       let activeHolders = 0;
       let maxConcurrent = 0;
-      const runContender = async () => {
-        const handle = await acquireFileLock(lockPath, { maxAttempts: 200, retryDelayMs: 5 });
+      const runContender = async (candidatePath: string) => {
+        const handle = await acquireFileLock(candidatePath, { maxAttempts: 200, retryDelayMs: 5 });
         activeHolders += 1;
         maxConcurrent = Math.max(maxConcurrent, activeHolders);
         await new Promise((resolve) => setTimeout(resolve, 25));
@@ -58,7 +69,7 @@ describe("encrypted vault", () => {
         activeHolders -= 1;
         await handle.release();
       };
-      await Promise.all(Array.from({ length: 6 }, () => runContender()));
+      await Promise.all(Array.from({ length: 6 }, (_, i) => runContender(i % 2 === 0 ? lockPath : aliasLockPath)));
       expect(maxConcurrent).toBe(1);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });

@@ -78,8 +78,8 @@ const releaseOwnedFile = async (filePath: string, token: string): Promise<void> 
   }
 };
 
-const guardPathFor = (rootLockPath: string, targetPath: string, raw: string, depth: number): string => {
-  const digest = createHash("sha256").update(`${targetPath}\0${raw}`).digest("hex").slice(0, 16);
+const guardPathFor = (rootLockPath: string, raw: string, depth: number): string => {
+  const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
   return `${rootLockPath}.r${depth}-${digest}`;
 };
 
@@ -93,7 +93,7 @@ const tryReclaimStaleFile = async (rootLockPath: string, targetPath: string, dep
   }
   if (!isDeadOwnerLock(raw)) return false;
 
-  const guardPath = guardPathFor(rootLockPath, targetPath, raw, depth);
+  const guardPath = guardPathFor(rootLockPath, raw, depth);
   const guardToken = randomBytes(16).toString("hex");
   const guardPayload = JSON.stringify({ pid: process.pid, token: guardToken, createdAt: Date.now() });
 
@@ -128,10 +128,12 @@ const tryReclaimStaleFile = async (rootLockPath: string, targetPath: string, dep
 };
 
 export const acquireFileLock = async (lockPath: string, options: FileLockOptions = {}): Promise<FileLockHandle> => {
-  const absolute = path.resolve(lockPath);
+  const resolved = path.resolve(lockPath);
   const maxAttempts = options.maxAttempts ?? 200;
   const retryDelayMs = options.retryDelayMs ?? 25;
-  await fs.mkdir(path.dirname(absolute), { recursive: true, mode: 0o700 });
+  await fs.mkdir(path.dirname(resolved), { recursive: true, mode: 0o700 });
+  const realDir = await fs.realpath(path.dirname(resolved));
+  const absolute = path.join(realDir, path.basename(resolved));
 
   for (let attempt = 0; ; attempt++) {
     const token = randomBytes(16).toString("hex");
