@@ -21,8 +21,8 @@ class CliArgumentError extends Error { readonly exitCode = 2; }
 const parseArgs = (argv: readonly string[]): Args => {
   const options: Record<string, string | boolean> = Object.create(null) as Record<string, string | boolean>;
   const positional: string[] = [];
-  const booleanFlags = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run"]);
-  const known = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "store", "config-dir", "state-dir", "machine", "config", "skills", "digest", "port", "host", "db", "passphrase-env", "public-origin", "public-url", "token", "token-env", "label", "hub-url", "adapter"]);
+  const booleanFlags = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "trousse-managed"]);
+  const known = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "trousse-managed", "store", "config-dir", "state-dir", "machine", "config", "skills", "digest", "port", "host", "db", "passphrase-env", "public-origin", "public-url", "token", "token-env", "label", "hub-url", "adapter"]);
   for (let i = 0; i < argv.length; i += 1) {
     const value = argv[i]!;
     if (value === "-h") { options.help = true; continue; }
@@ -420,7 +420,7 @@ try {
     ui: ["store", "state-dir", "machine", "port", "host", "open", "json", "help"],
     daemon: ["store", "state-dir", "machine", "port", "dry-run", "json", "help"],
     auth: ["store", "state-dir", "machine", "config-dir", "adapter", "json", "help"],
-    exec: ["store", "state-dir", "machine", "config-dir", "adapter", "json", "help"],
+    exec: ["store", "state-dir", "machine", "config-dir", "adapter", "trousse-managed", "json", "help"],
     vault: ["store", "state-dir", "config-dir", "json", "help"],
     serve: ["store", "state-dir", "machine", "port", "host", "db", "passphrase-env", "trust-localhost", "public-origin", "public-url", "trust-proxy", "json", "help"],
     join: ["store", "state-dir", "machine", "token-env", "token-stdin", "allow-insecure-remote", "label", "json", "help"],

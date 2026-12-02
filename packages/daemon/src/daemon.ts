@@ -7,7 +7,7 @@ import type { RefreshLease } from "@trousse/proxy";
 import { HubPeerClient, type HubPeerClientOptions } from "@trousse/sync";
 import type { VaultApi } from "@trousse/proxy";
 
-export interface DaemonOptions extends Omit<HttpProxyOptions, "loopbackToken"> { readonly stateDir: string; readonly proxyToken?: string; readonly hub?: HubPeerClientOptions; readonly engineContext?: EngineContext; readonly beforeStart?: () => Promise<void>; readonly afterStop?: () => Promise<void>; readonly protectStateFile?: (path: string) => Promise<void>; readonly drainTimeoutMs?: number }
+export interface DaemonOptions extends Omit<HttpProxyOptions, "loopbackToken"> { readonly stateDir: string; readonly proxyToken?: string; readonly hub?: HubPeerClientOptions; readonly engineContext?: EngineContext; readonly beforeStart?: () => Promise<void>; readonly afterProxyBind?: () => Promise<void>; readonly afterStop?: () => Promise<void>; readonly protectStateFile?: (path: string) => Promise<void>; readonly drainTimeoutMs?: number }
 export interface DaemonHandle { readonly port: number; readonly proxyToken: string; readonly statePath: string; stop(): Promise<void> }
 export const protectWindowsState = async (dirPath: string): Promise<void> => {
   await protectStateDirectory(dirPath);
@@ -68,6 +68,10 @@ export class TrousseDaemon {
         const bindPort = explicitPort !== undefined ? explicitPort : stored?.port ?? 0;
         server = launch(bindPort, proxyToken);
         port = server.port ?? bindPort;
+        if (this.options.afterProxyBind) {
+          try { await this.options.afterProxyBind(); }
+          catch (error) { await server.stop(true).catch(() => undefined); server = undefined; throw error; }
+        }
         if (explicitPort === 0 && stored) return;
         if (port > 0 && (!stored || stored.port !== port || stored.proxyToken !== proxyToken)) {
           try { await writeProxyEndpoint(this.options.stateDir, { port, proxyToken }); }

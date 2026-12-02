@@ -55,8 +55,10 @@ export const shouldProxyMcp = (config: McpConfig, adapter: AdapterCapabilities):
   return config.oauth?.mode === "auto" && !adapter.capabilities.supportsRemoteOAuth;
 };
 
+export const TROUSSE_MANAGED_FLAG = "--trousse-managed";
+
 export const trousseExecArgs = (id: string, ctx: McpWireContext, adapterId?: string): string[] => {
-  const args = ["exec", id];
+  const args = ["exec", id, TROUSSE_MANAGED_FLAG];
   if (adapterId) args.push("--adapter", adapterId);
   const defaults = defaultTroussePaths();
   if (path.resolve(ctx.storeRoot) !== defaults.storeRoot) args.push("--store", ctx.storeRoot);
@@ -84,7 +86,7 @@ export const proxiedMcpConfig = (id: string, config: McpConfig, endpoint: ProxyE
   headers: { [PROXY_TOKEN_HEADER]: endpoint.proxyToken },
 });
 
-const TROUSSE_BINARY = /^trousse(?:[-._][a-z0-9._-]+)?(?:\.exe)?$/i;
+const TROUSSE_BINARY = /^trousse(?:\.exe)?$/i;
 
 const trousseCommandName = (command: string): boolean => TROUSSE_BINARY.test(path.basename(command));
 
@@ -107,16 +109,28 @@ const sameExecutable = (command: string, executable?: string): boolean => {
   return command === executable || path.resolve(command) === path.resolve(executable);
 };
 
-const generatedExecArgs = (args: readonly unknown[]): boolean => {
-  if (args[0] !== "exec" || typeof args[1] !== "string" || !ID_PATTERN.test(args[1])) return false;
-  const flags = new Set(["--adapter", "--store", "--state-dir", "--machine"]);
-  for (let index = 2; index < args.length; index += 2) {
+const parseGeneratedExecArgs = (args: readonly unknown[]): { readonly valid: boolean; readonly marked: boolean } => {
+  if (args[0] !== "exec" || typeof args[1] !== "string" || !ID_PATTERN.test(args[1])) return { valid: false, marked: false };
+  const valueFlags = new Set(["--adapter", "--store", "--state-dir", "--machine"]);
+  let marked = false;
+  let index = 2;
+  while (index < args.length) {
     const flag = args[index];
+    if (flag === TROUSSE_MANAGED_FLAG) {
+      marked = true;
+      index += 1;
+      continue;
+    }
     const value = args[index + 1];
-    if (typeof flag !== "string" || !flags.has(flag) || typeof value !== "string" || value.startsWith("--")) return false;
-    if (flag === "--adapter" && !(ADAPTER_IDS as readonly string[]).includes(value)) return false;
+    if (typeof flag !== "string" || !valueFlags.has(flag) || typeof value !== "string" || value.startsWith("--")) {
+      return { valid: false, marked: false };
+    }
+    if (flag === "--adapter" && !(ADAPTER_IDS as readonly string[]).includes(value)) {
+      return { valid: false, marked: false };
+    }
+    index += 2;
   }
-  return (args.length - 2) % 2 === 0;
+  return { valid: true, marked };
 };
 
 /** Native entries Trousse wrote. Adopt must not copy them into the synced store. */
@@ -131,8 +145,10 @@ export const isTrousseManagedNative = (value: Readonly<Record<string, unknown>>,
     : Array.isArray(command) && command.length >= 3 && command.every((part) => typeof part === "string")
       ? { command: command[0] as string, args: command.slice(1) }
       : undefined;
-  if (!wrapped || !generatedExecArgs(wrapped.args)) return false;
-  return trousseCommandName(wrapped.command) || sameExecutable(wrapped.command, executable);
+  if (!wrapped) return false;
+  const parsed = parseGeneratedExecArgs(wrapped.args);
+  if (!parsed.valid) return false;
+  return parsed.marked || trousseCommandName(wrapped.command) || sameExecutable(wrapped.command, executable);
 };
 
 export const wiredMcpConfig = async (

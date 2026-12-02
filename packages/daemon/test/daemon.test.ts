@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/pr
 import os from "node:os";
 import path from "node:path";
 import { generateServiceManifest } from "../src/service";
-import { runDoctor } from "@trousse/core";
+import { acquireStateLock, runDoctor } from "@trousse/core";
 import { TrousseDaemon } from "../src/daemon";
 import { makeVaultService, generateVaultKey } from "@trousse/proxy";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
@@ -177,6 +177,49 @@ describe("daemon lifecycle", () => {
       expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ port: occupied, proxyToken: previous.proxyToken });
       await handle.stop();
     } finally { busy.stop(true); await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+  test("holds a single engine state lock across proxy read, bind, and persistence", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-single-lock-"));
+    const stateDir = path.join(dir, "state");
+    await mkdir(stateDir, { recursive: true });
+    const file = path.join(stateDir, "proxy.json");
+    const previous = { port: 32112, proxyToken: "a".repeat(32) };
+    await writeFile(file, `${JSON.stringify(previous)}\n`);
+    const releaseHeld = await acquireStateLock(stateDir);
+    const blocked = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault-a"), generateVaultKey()), proxyPort: 0 });
+    try {
+      await expect(blocked.start()).rejects.toThrow("another Trousse operation holds the state lock");
+      expect(JSON.parse(await readFile(file, "utf8"))).toEqual(previous);
+    } finally {
+      await releaseHeld();
+      await blocked.stop();
+    }
+    let observedLockContention = false;
+    let fileDuringBind: string | undefined;
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+    const nextPort = probe.port ?? 0;
+    probe.stop(true);
+    const daemon = new TrousseDaemon({
+      stateDir,
+      mcps: {},
+      vault: makeVaultService(path.join(dir, "vault-b"), generateVaultKey()),
+      proxyPort: nextPort,
+      afterProxyBind: async () => {
+        fileDuringBind = await readFile(file, "utf8");
+        await expect(acquireStateLock(stateDir)).rejects.toThrow("another Trousse operation holds the state lock");
+        observedLockContention = true;
+      },
+    });
+    try {
+      const handle = await daemon.start();
+      expect(observedLockContention).toBe(true);
+      expect(JSON.parse(fileDuringBind!)).toEqual(previous);
+      expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ port: nextPort, proxyToken: previous.proxyToken });
+      // State lock is released once startup finishes.
+      const releaseAfter = await acquireStateLock(stateDir);
+      await releaseAfter();
+      await handle.stop();
+    } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 });
 

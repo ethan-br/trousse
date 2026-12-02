@@ -89,7 +89,7 @@ describe("MCP wiring decisions", () => {
     expect(shouldProxyMcp({ url: "https://mcp.example/mcp", oauth: { mode: "native" } }, antigravity)).toBe(false);
     expect(shouldProxyMcp({ url: "https://mcp.example/mcp", oauth: { mode: "auto" } }, codex)).toBe(false);
     const defaults = defaultTroussePaths();
-    expect(trousseExecArgs("demo", { storeRoot: defaults.storeRoot, stateDir: defaults.stateDir, machineId: "default" }, "codex")).toEqual(["exec", "demo", "--adapter", "codex"]);
+    expect(trousseExecArgs("demo", { storeRoot: defaults.storeRoot, stateDir: defaults.stateDir, machineId: "default" }, "codex")).toEqual(["exec", "demo", "--trousse-managed", "--adapter", "codex"]);
   });
 });
 
@@ -313,26 +313,32 @@ describe("plan apply rollback wiring", () => {
     });
   });
 
-  test("adopt skips an exec wrapper launched by a custom trousse executable", async () => {
+  test("adopt skips generated wrappers for arbitrary executable names and keeps unrelated commands", async () => {
     await withTempDir(async (directory) => {
       const target = codexTarget(directory);
       const ctx = await contextFor(directory, {
         wrapped: { command: "node", args: ["server.js"], env_refs: ["GITHUB_TOKEN"], targets: ["codex"] },
       }, [target]);
-      await applyPlan({ ...ctx, trousseExecutable: "/opt/bin/trousse-custom" });
+      await applyPlan({ ...ctx, trousseExecutable: "/opt/bin/mcp-launcher" });
       const rendered = await fs.readFile(target.config, "utf8");
-      expect(rendered).toContain('command = "/opt/bin/trousse-custom"');
-      expect(rendered).toContain("--adapter");
-      await fs.appendFile(target.config, '\n[mcp_servers.foreign]\ncommand = "my-mcp-cli"\nargs = ["exec", "demo", "--adapter", "codex"]\n');
+      expect(rendered).toContain('command = "/opt/bin/mcp-launcher"');
+      expect(rendered).toContain("--trousse-managed");
+      await fs.appendFile(
+        target.config,
+        '\n[mcp_servers.foreign]\ncommand = "my-mcp-cli"\nargs = ["exec", "demo", "--adapter", "codex"]\n'
+        + '\n[mcp_servers.trousse_tools]\ncommand = "trousse-tools"\nargs = ["exec", "demo", "--adapter", "codex"]\n',
+      );
       const fresh = path.join(directory, "fresh");
       const machineId = await createStore(fresh, {});
       const adopted = await adoptItems({ storeRoot: fresh, stateDir: path.join(directory, "adopt-state"), machineId, targets: [target] });
       expect(adopted.adopted).toContain("codex/foreign");
+      expect(adopted.adopted).toContain("codex/trousse_tools");
       expect(adopted.skipped.some((item) => item.includes("wrapped") && item.includes("already managed by Trousse proxy/exec"))).toBe(true);
-      expect(adopted.skipped.some((item) => item.includes("foreign"))).toBe(false);
+      expect(adopted.skipped.some((item) => item.includes("foreign") || item.includes("trousse_tools"))).toBe(false);
       const manifest = await fs.readFile(path.join(fresh, "machines", machineId, "config.json"), "utf8");
       expect(manifest).toContain("my-mcp-cli");
-      expect(manifest).not.toContain("trousse-custom");
+      expect(manifest).toContain("trousse-tools");
+      expect(manifest).not.toContain("mcp-launcher");
     });
   });
 });
