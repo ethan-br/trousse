@@ -11,3 +11,8 @@ export function applyScopeSnapshot(current: Inventory, scope: ScopeId, manifest:
       : { ...current.scopes, machines: { ...current.scopes.machines, [scope.slice("machine:".length)]: manifest } },
   };
 }
+
+/** A write response is safe to apply only if no inventory snapshot superseded it. */
+export function canApplyWriteSnapshot(writeGeneration: number, currentGeneration: number): boolean {
+  return writeGeneration === currentGeneration;
+}

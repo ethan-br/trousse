@@ -33,7 +33,7 @@ export const getAuthState = (): Promise<AuthState> => {
   return authPromise;
 };
 
-async function request<T>(path: string, init: RequestInit = {}, retryCsrf = true): Promise<T> {
+async function request<T>(path: string, init: RequestInit = {}, retryCsrf = true, asBlob = false): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body !== undefined && !headers.has("content-type")) headers.set("content-type", "application/json");
   if (init.method && !["GET", "HEAD", "OPTIONS"].includes(init.method.toUpperCase()) && csrfToken) headers.set("x-csrf-token", csrfToken);
@@ -43,6 +43,7 @@ async function request<T>(path: string, init: RequestInit = {}, retryCsrf = true
   const responseCsrf = response.headers.get("x-trousse-csrf");
   if (responseCsrf) setCsrfToken(responseCsrf);
   if (response.status === 401) setCsrfToken(undefined);
+  if (response.ok && asBlob) return await response.blob() as T;
   const text = await response.text();
   let data: unknown;
   try { data = text ? JSON.parse(text) as unknown : undefined; } catch { data = text; }
@@ -73,7 +74,7 @@ export const api = {
   saveSkill: (scope: ScopeId, id: string, spec: SkillConfig, markdown: string, expectedRevision: string): Promise<{ revision: string }> => put(`/api/scopes/${segment(scope)}/skills/${segment(id)}`, { spec, markdown, expectedRevision }),
   resetOverride: (scope: ScopeId, kind: "skill" | "mcp", id: string, expectedRevision: string): Promise<{ revision: string }> => put(`/api/scopes/${segment(scope)}/${kind === "skill" ? "skills" : "mcps"}/${segment(id)}/reset`, { expectedRevision }),
   importSkillFolder: (body: { scope: ScopeId; path: string; id?: string }): Promise<unknown> => post("/api/skills/import-folder", body),
-  exportBundle: (): Promise<Blob> => fetch("/api/bundle/export", { credentials: "same-origin" }).then(async response => { if (!response.ok) throw new ApiError("Bundle export failed.", response.status); return response.blob(); }),
+  exportBundle: (): Promise<Blob> => request<Blob>("/api/bundle/export", {}, true, true),
   importBundle: (body: unknown): Promise<unknown> => post("/api/bundle/import", body),
   plan: (machineId?: string): Promise<PlanResult> => post("/api/plan", machineId ? { machineId } : {}),
   validateMcp(value: unknown): McpConfig { return Schema.decodeUnknownSync(McpConfigSchema, { onExcessProperty: "error" })(value); },
@@ -101,6 +102,7 @@ export const api = {
     source.addEventListener("error", event => onError?.(event));
     return source;
   },
+  getAuthState,
 };
 
 export interface Diagnostic { severity: "error" | "warning" | "notice"; code?: string; message: string; path?: string; hint?: string }

@@ -48,15 +48,13 @@ function mergeEntryFields(shared: RecordValue, local: RecordValue): RecordValue 
       const inherited = adapterTransports[adapter] ?? baseTransport;
       const next = inferTransport(fragment, inherited);
       if (next !== undefined) {
-        if (inherited !== undefined) {
-          for (const field of next === "stdio" ? REMOTE_ONLY : STDIO_ONLY) {
-            const key = `overrides.${adapter}.${field}`;
-            if (overrideSources[key] !== undefined && overrideSources[key] !== source) { delete target[field]; delete overrideSources[key]; }
-          }
-          if (mode(inherited) !== mode(next)) {
-            target.transport = next;
-            overrideSources[`overrides.${adapter}.transport`] = source;
-          }
+        for (const field of next === "stdio" ? REMOTE_ONLY : STDIO_ONLY) {
+          const key = `overrides.${adapter}.${field}`;
+          if (overrideSources[key] !== undefined && overrideSources[key] !== source) { delete target[field]; delete overrideSources[key]; }
+        }
+        if (inherited !== undefined && mode(inherited) !== mode(next)) {
+          target.transport = next;
+          overrideSources[`overrides.${adapter}.transport`] = source;
         }
         adapterTransports[adapter] = next;
       }
