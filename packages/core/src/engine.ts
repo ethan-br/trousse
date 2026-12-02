@@ -594,7 +594,7 @@ export const rollbackApplication = async (ctx: EngineContext, applicationId: str
       const matchesAfter = matchesSnapshot(current, change.after);
       const treeCompatible = current?.kind === "dir" && (
         (change.after?.kind === "dir" && snapshotTreeIsSubset(current, change.after, journal.status === "rolling-back" && change.before === null)) ||
-        (change.before?.kind === "dir" && snapshotTreeIsSubset(current, change.before, journal.status === "prepared" && change.after === null))
+        (change.before?.kind === "dir" && snapshotTreeIsSubset(current, change.before, (journal.status === "prepared" || journal.status === "rolling-back") && change.after === null))
       );
       const interruptedReplacement = journal.status === "rolling-back" && current === null && change.before !== null && change.after !== null;
       const accepted = journal.status === "applied" ? matchesAfter : matchesBefore || matchesAfter || treeCompatible || interruptedReplacement;

@@ -608,6 +608,34 @@ describe("plan/apply/rollback", () => {
       await fs.chmod(path.join(skillsRoot, "demo", "nested"), 0o755);
       await expect(rollbackApplication(ctx, preparedApplied.applicationId)).rejects.toThrow("refusing rollback");
       expect(await fs.readFile(path.join(skillsRoot, "demo", "nested", "info.txt"), "utf8")).toBe("nested\n");
+
+      // Retrying rollback in `rolling-back` state after an interrupted removal widened a 0o555 preimage succeeds.
+      await fs.chmod(path.join(skillsRoot, "demo", "nested"), 0o775);
+      await rollbackApplication(ctx, preparedApplied.applicationId);
+      await fs.chmod(sourceNested, 0o555);
+      await fs.chmod(sourceSkill, 0o555);
+      try {
+        await applyPlan(ctx);
+        await writeTextFile(path.join(store, "shared", "config.json"), JSON.stringify({ skills: { demo: { enabled: false } } }));
+        const removalApplied = await applyPlan(ctx);
+        // Simulate an interrupted removal that widened 0o555 -> 0o755, started rollback (writing rolling-back), and crashed before restoring.
+        const removalJournalFile = path.join(state, "backups", `${removalApplied.applicationId}.json`);
+        const removalJournal = JSON.parse(await fs.readFile(removalJournalFile, "utf8")) as { status: string };
+        removalJournal.status = "rolling-back";
+        await fs.writeFile(removalJournalFile, canonicalJsonString(removalJournal));
+        await writeTextFile(path.join(skillsRoot, "demo", "SKILL.md"), "---\nname: demo\ndescription: Demo\n---\n# Demo\n");
+        await writeTextFile(path.join(skillsRoot, "demo", "nested", "info.txt"), "nested\n");
+        await fs.chmod(path.join(skillsRoot, "demo", "nested"), 0o755);
+        await fs.chmod(path.join(skillsRoot, "demo"), 0o755);
+        await rollbackApplication(ctx, removalApplied.applicationId);
+        expect((await fs.lstat(path.join(skillsRoot, "demo"))).mode & 0o777).toBe(0o555);
+        expect((await fs.lstat(path.join(skillsRoot, "demo", "nested"))).mode & 0o777).toBe(0o555);
+      } finally {
+        await fs.chmod(path.join(skillsRoot, "demo"), 0o755).catch(() => undefined);
+        await fs.chmod(path.join(skillsRoot, "demo", "nested"), 0o755).catch(() => undefined);
+        await fs.chmod(sourceSkill, 0o755).catch(() => undefined);
+        await fs.chmod(sourceNested, 0o755).catch(() => undefined);
+      }
     });
   });
 });
