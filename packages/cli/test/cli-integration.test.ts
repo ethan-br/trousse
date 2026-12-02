@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { generateVaultKey } from "@trousse/proxy";
@@ -38,4 +38,175 @@ describe("integrated CLI commands", () => {
       const stored = await Bun.file(path.join(home, ".trousse", "state", "hub-credentials.json")).text(); expect(stored).toContain("peer-secret-token");
     } finally { server.stop(true); await rm(home, { recursive: true, force: true }); }
   }, 30_000);
+
+  test("ui auto-initializes a fresh machine and preserves an existing machine config", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-ui-"));
+    const store = path.join(home, "store");
+    const state = path.join(home, "state");
+    const env = { HOME: home, USERPROFILE: home };
+    const startUi = async (args: readonly string[]) => {
+      const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const deadline = Date.now() + 15_000;
+      while (!buffer.includes("\n") && Date.now() < deadline) {
+        const remaining = Math.max(1, deadline - Date.now());
+        const next = await Promise.race([
+          reader.read(),
+          new Promise<{ done: true; value?: undefined }>((resolve) => { setTimeout(() => resolve({ done: true }), remaining); }),
+        ]);
+        if (next.done || next.value === undefined) break;
+        buffer += decoder.decode(next.value, { stream: true });
+      }
+      if (!buffer.includes("http://127.0.0.1:")) {
+        const stderr = await new Response(proc.stderr).text();
+        proc.kill("SIGTERM");
+        await proc.exited;
+        throw new Error(`ui did not start\n${buffer}\n${stderr}`);
+      }
+      return { proc, url: buffer.split("\n")[0] ?? "" };
+    };
+    let proc: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await mkdir(path.join(home, ".codex", "skills"), { recursive: true });
+      await writeFile(path.join(home, ".codex", "config.toml"), "\n");
+      const fresh = await startUi(["--store", store, "--state-dir", state, "--config-dir", home, "--machine", "box", "ui", "--port", "0"]);
+      proc = fresh.proc;
+      expect(fresh.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      const created = JSON.parse(await readFile(path.join(state, "machine.json"), "utf8")) as { machine: string; targets: Record<string, { config: string }> };
+      expect(created.machine).toBe("box");
+      expect(created.targets.codex?.config).toBe(path.join(home, ".codex", "config.toml"));
+      expect(await Bun.file(path.join(store, "trousse.json")).exists()).toBe(true);
+      proc.kill("SIGTERM");
+      expect(await proc.exited).toBe(0);
+      proc = undefined;
+      const remapped = path.join(home, "remapped.toml");
+      const remap = await run(home, ["--state-dir", state, "--json", "remap", "codex", "--config", remapped]);
+      expect(remap.exitCode).toBe(0);
+      const machinePath = path.join(state, "machine.json");
+      const before = await readFile(machinePath, "utf8");
+      await rm(path.join(store, "trousse.json"));
+      const resumed = await startUi(["--store", store, "--state-dir", state, "--config-dir", home, "--machine", "box", "ui", "--port", "0"]);
+      proc = resumed.proc;
+      expect(await readFile(machinePath, "utf8")).toBe(before);
+      expect(JSON.parse(await Bun.file(path.join(store, "trousse.json")).text()).version).toBe(1);
+      const response = await fetch(resumed.url, { signal: AbortSignal.timeout(3000) });
+      expect(response.status).toBeLessThan(500);
+    } finally {
+      proc?.kill("SIGTERM");
+      await proc?.exited;
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("ui uses the saved machine and store unless flags override them", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-ui-saved-"));
+    const state = path.join(home, "state");
+    const cache = path.join(home, "hub-cache");
+    const folderStore = path.join(home, "folder-store");
+    const explicitStore = path.join(home, "explicit-store");
+    const machinePath = path.join(state, "machine.json");
+    const env = { HOME: home, USERPROFILE: home };
+    const startUi = async (args: readonly string[]) => {
+      const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const deadline = Date.now() + 15_000;
+      while (!buffer.includes("\n") && Date.now() < deadline) {
+        const remaining = Math.max(1, deadline - Date.now());
+        const next = await Promise.race([
+          reader.read(),
+          new Promise<{ done: true; value?: undefined }>((resolve) => { setTimeout(() => resolve({ done: true }), remaining); }),
+        ]);
+        if (next.done || next.value === undefined) break;
+        buffer += decoder.decode(next.value, { stream: true });
+      }
+      if (!buffer.includes("http://127.0.0.1:")) {
+        const stderr = await new Response(proc.stderr).text();
+        proc.kill("SIGTERM");
+        await proc.exited;
+        throw new Error(`ui did not start\n${buffer}\n${stderr}`);
+      }
+      return { proc, url: buffer.split("\n")[0] ?? "" };
+    };
+    const localMachine = async (url: string): Promise<string> => {
+      const me = await fetch(`${url}/api/auth/me`, { signal: AbortSignal.timeout(3000) });
+      const cookie = me.headers.get("set-cookie")?.split(";")[0] ?? "";
+      const inventory = await fetch(`${url}/api/inventory`, { headers: { cookie }, signal: AbortSignal.timeout(3000) });
+      expect(inventory.status).toBe(200);
+      return String((await inventory.json() as { localMachine?: string }).localMachine);
+    };
+    let proc: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await mkdir(state, { recursive: true });
+      await writeFile(machinePath, JSON.stringify({ machine: "peer-box", sync: { mode: "hub", hubUrl: "https://hub.example", cachePath: cache, machineToken: "keep-me" }, targets: {} }));
+      const hub = await startUi(["--state-dir", state, "--config-dir", home, "ui", "--port", "0"]);
+      proc = hub.proc;
+      expect(await Bun.file(path.join(cache, "trousse.json")).exists()).toBe(true);
+      expect(await Bun.file(path.join(home, ".trousse", "store", "trousse.json")).exists()).toBe(false);
+      expect(await localMachine(hub.url)).toBe("peer-box");
+      proc.kill("SIGTERM");
+      expect(await proc.exited).toBe(0);
+      proc = undefined;
+      await writeFile(machinePath, JSON.stringify({ machine: "laptop", sync: { mode: "folder", storePath: folderStore }, targets: {} }));
+      const folder = await startUi(["--state-dir", state, "--config-dir", home, "ui", "--port", "0"]);
+      proc = folder.proc;
+      expect(await Bun.file(path.join(folderStore, "trousse.json")).exists()).toBe(true);
+      expect(await Bun.file(path.join(home, ".trousse", "store", "trousse.json")).exists()).toBe(false);
+      expect(await localMachine(folder.url)).toBe("laptop");
+      proc.kill("SIGTERM");
+      expect(await proc.exited).toBe(0);
+      proc = undefined;
+      await writeFile(machinePath, JSON.stringify({ machine: "peer-box", sync: { mode: "hub", hubUrl: "https://hub.example", cachePath: cache, machineToken: "keep-me" }, targets: {} }));
+      const overridden = await startUi(["--state-dir", state, "--config-dir", home, "--store", explicitStore, "--machine", "box", "ui", "--port", "0"]);
+      proc = overridden.proc;
+      expect(await Bun.file(path.join(explicitStore, "trousse.json")).exists()).toBe(true);
+      expect(await localMachine(overridden.url)).toBe("box");
+      expect(JSON.parse(await readFile(machinePath, "utf8")).machine).toBe("peer-box");
+    } finally {
+      proc?.kill("SIGTERM");
+      await proc?.exited;
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("ui does not rewrite an existing machine.json when a new harness appears", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-ui-preserve-"));
+    const store = path.join(home, "store");
+    const state = path.join(home, "state");
+    const machinePath = path.join(state, "machine.json");
+    let proc: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await mkdir(path.join(home, ".codex", "skills"), { recursive: true });
+      await writeFile(path.join(home, ".codex", "config.toml"), "\n");
+      const init = await run(home, ["--store", store, "--state-dir", state, "--config-dir", home, "init"]);
+      expect(init.exitCode).toBe(0);
+      await mkdir(path.join(home, ".cursor"), { recursive: true });
+      await writeFile(path.join(home, ".cursor", "mcp.json"), "{}\n");
+      const before = await readFile(machinePath, "utf8");
+      expect(before).not.toContain("cursor");
+      const child = Bun.spawn([process.execPath, cli, "--store", store, "--state-dir", state, "--config-dir", home, "ui", "--port", "0"], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
+      proc = child;
+      const reader = child.stdout.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const deadline = Date.now() + 15_000;
+      while (!buffer.includes("\n") && Date.now() < deadline) {
+        const next = await Promise.race([
+          reader.read(),
+          new Promise<{ done: true; value?: undefined }>((resolve) => { setTimeout(() => resolve({ done: true }), Math.max(1, deadline - Date.now())); }),
+        ]);
+        if (next.done || next.value === undefined) break;
+        buffer += decoder.decode(next.value, { stream: true });
+      }
+      expect(buffer).toMatch(/http:\/\/127\.0\.0\.1:\d+/);
+      expect(await readFile(machinePath, "utf8")).toBe(before);
+    } finally {
+      proc?.kill("SIGTERM");
+      await proc?.exited;
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

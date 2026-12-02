@@ -28,7 +28,7 @@ trousse doctor
 trousse verify
 ```
 
-Use `trousse export backup.trousse` and `trousse import backup.trousse` to move store contents. `trousse import-fleet REPO` migrates an existing Fleet repository; `--private DIR` includes a machine's private Fleet data.
+Use `trousse export backup.trousse` and `trousse import backup.trousse` to move store contents.
 
 ## Hub workflow
 
@@ -74,7 +74,7 @@ The vault encryption key is stored by the platform keychain when available, with
 | `init`, `discover`, `adopt`, `remap` | Set up the store and integrate discovered harness content |
 | `effective`, `plan`, `apply`, `status`, `rollback` | Inspect, apply, and undo configuration changes |
 | `doctor`, `verify` | Diagnose store and harness configuration |
-| `export FILE`, `import FILE`, `import-fleet REPO` | Back up, restore, or migrate a store |
+| `export FILE`, `import FILE` | Back up or restore a store |
 | `ui [--port N] [--host 127.0.0.1] [--open]` | Run the local Web UI |
 | `daemon start\|stop\|status\|install\|uninstall` | Manage the local MCP proxy daemon |
 | `auth MCP`, `exec MCP` | Authenticate or run one configured MCP |
