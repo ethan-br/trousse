@@ -513,4 +513,90 @@ describe("plan/apply/rollback", () => {
       await expect(fs.access(path.join(realSkillsRoot, "demo"))).rejects.toThrow();
     });
   });
+
+  test.skipIf(process.platform === "win32")("accepts legacy pre-mode skill ownership and backup journals on POSIX and rolls back 0o555 skills", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const state = path.join(directory, "state");
+      const config = path.join(directory, "codex", "config.toml");
+      const skillsRoot = path.join(directory, "codex", "skills");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: "---\nname: demo\ndescription: Demo\n---\n# Demo\n" },
+      });
+      await writeTextFile(path.join(store, "shared", "skills", "demo", "nested", "info.txt"), "nested\n");
+      const ctx: EngineContext = {
+        storeRoot: store,
+        stateDir: state,
+        machineId,
+        targets: [{ id: "codex", adapter: "codex", config, skills: skillsRoot }],
+      };
+
+      const applied = await applyPlan(ctx);
+
+      // Rewrite ownership.json and backup journal to legacy format (no dir mode/dirModes).
+      const journalFile = path.join(state, "backups", `${applied.applicationId}.json`);
+      const journal = JSON.parse(await fs.readFile(journalFile, "utf8")) as {
+        entries: { originalPath: string; after: Record<string, unknown> | null; afterHash: string | null; reason: string }[];
+      };
+      let legacySkillHash = "";
+      for (const entry of journal.entries) {
+        if (entry.after && entry.after["kind"] === "dir") {
+          const legacyAfter = { kind: "dir", files: entry.after["files"], dirs: entry.after["dirs"] };
+          legacySkillHash = sha256Hex(canonicalJsonString(legacyAfter));
+          entry.after = legacyAfter;
+          entry.afterHash = legacySkillHash;
+          entry.reason = legacySkillHash;
+        }
+      }
+      expect(legacySkillHash).toMatch(/^[a-f0-9]{64}$/);
+      await fs.writeFile(journalFile, canonicalJsonString(journal));
+
+      const ownPath = path.join(state, "ownership.json");
+      const own = JSON.parse(await fs.readFile(ownPath, "utf8")) as {
+        version: 1;
+        entries: { kind: string; sha256?: string }[];
+      };
+      for (const entry of own.entries) {
+        if (entry.kind === "skill") entry.sha256 = legacySkillHash;
+      }
+      const legacyOwnText = canonicalJsonString(own);
+      await fs.writeFile(ownPath, legacyOwnText);
+      // Also update ownership entry in the journal so rollback sees the matching legacy ownership file.
+      for (const entry of journal.entries) {
+        if (entry.originalPath === ownPath && entry.after && entry.after["kind"] === "file") {
+          const legacyOwnSnap = { kind: "file", bytes: Buffer.from(legacyOwnText).toString("base64"), sha256: sha256Hex(legacyOwnText), mode: 0o600 };
+          entry.after = legacyOwnSnap;
+          entry.afterHash = sha256Hex(canonicalJsonString(legacyOwnSnap));
+          entry.reason = entry.afterHash;
+        }
+      }
+      await fs.writeFile(journalFile, canonicalJsonString(journal));
+
+      // Upgrading must NOT flag the unchanged skill as edited.
+      const upgradedPlan = await planMachine(ctx);
+      expect(upgradedPlan.conflicts).toEqual([]);
+      expect(upgradedPlan.actions.find((a) => a.kind === "skill" && a.id === "demo")?.action).toBe("unchanged");
+
+      // Rollback of the legacy journal succeeds cleanly.
+      await rollbackApplication(ctx, applied.applicationId);
+      await expect(fs.lstat(path.join(skillsRoot, "demo"))).rejects.toThrow();
+
+      // Applying and immediately rolling back a skill with populated 0o555 directories succeeds without EACCES.
+      const sourceSkill = path.join(store, "shared", "skills", "demo");
+      const sourceNested = path.join(sourceSkill, "nested");
+      await fs.chmod(sourceNested, 0o555);
+      await fs.chmod(sourceSkill, 0o555);
+      try {
+        const roApplied = await applyPlan(ctx);
+        expect((await fs.lstat(path.join(skillsRoot, "demo"))).mode & 0o777).toBe(0o555);
+        expect((await fs.lstat(path.join(skillsRoot, "demo", "nested"))).mode & 0o777).toBe(0o555);
+        await rollbackApplication(ctx, roApplied.applicationId);
+        await expect(fs.lstat(path.join(skillsRoot, "demo"))).rejects.toThrow();
+      } finally {
+        await fs.chmod(sourceSkill, 0o755).catch(() => undefined);
+        await fs.chmod(sourceNested, 0o755).catch(() => undefined);
+      }
+    });
+  });
 });

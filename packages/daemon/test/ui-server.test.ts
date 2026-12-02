@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, mkdir, writeFile, readFile, readdir, chmod, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { computeStoreRevision, snapshotPath } from "@trousse/core";
 import { recoverPendingUiTransactions, startLocalUiServer } from "../src/ui-server";
 
@@ -251,4 +252,54 @@ describe("local UI server", () => {
       }
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
+
+  test("startup recovery waits across processes for a live transaction held longer than 5 seconds", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-cross-proc-lock-"));
+    const storeRoot = path.join(dir, "store");
+    const stateDir = path.join(dir, "state");
+    const skillDir = path.join(storeRoot, "shared", "skills", "sample");
+    const manifestPath = path.join(storeRoot, "shared", "config.json");
+    const priorMarkdown = "---\nname: sample\ndescription: Old.\n---\n# Old\n";
+    const nextMarkdown = "---\nname: sample\ndescription: New.\n---\n# New\n";
+    await mkdir(skillDir, { recursive: true });
+    await mkdir(path.join(stateDir, "ui-tx"), { recursive: true });
+    await writeFile(path.join(skillDir, "SKILL.md"), priorMarkdown);
+    await writeFile(manifestPath, JSON.stringify({ skills: { sample: { enabled: false } } }));
+    const readyFile = path.join(dir, "lock-ready");
+    const journalPath = path.join(stateDir, "ui-tx", "fedcba9876543210fedcba98.json");
+    const fileLockModule = pathToFileURL(path.resolve(import.meta.dir, "../../proxy/src/file-lock.ts")).href;
+    const script = [
+      `import { writeFile, rm } from "node:fs/promises";`,
+      `import { acquireFileLock } from ${JSON.stringify(fileLockModule)};`,
+      `const lock = await acquireFileLock(${JSON.stringify(path.join(stateDir, "ui-tx.lock"))});`,
+      `try {`,
+      `  await writeFile(${JSON.stringify(journalPath)}, JSON.stringify({ treePath: ${JSON.stringify(skillDir)}, tree: null, manifestPath: ${JSON.stringify(manifestPath)}, manifest: null }));`,
+      `  await writeFile(${JSON.stringify(readyFile)}, "ready");`,
+      `  await new Promise((resolve) => setTimeout(resolve, 5500));`,
+      `  await writeFile(${JSON.stringify(path.join(skillDir, "SKILL.md"))}, ${JSON.stringify(nextMarkdown)});`,
+      `  await writeFile(${JSON.stringify(manifestPath)}, JSON.stringify({ skills: { sample: { enabled: true } } }));`,
+      `  await rm(${JSON.stringify(journalPath)}, { force: true });`,
+      `} finally { await lock.release(); }`,
+    ].join("\n");
+    const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
+    let server: Awaited<ReturnType<typeof startLocalUiServer>> | undefined;
+    try {
+      const deadline = Date.now() + 5000;
+      while (!(await Bun.file(readyFile).exists())) {
+        if (Date.now() > deadline) throw new Error("child did not acquire ui-tx.lock in time");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const start = Date.now();
+      server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 });
+      expect(Date.now() - start).toBeGreaterThanOrEqual(5000);
+      expect(await child.exited).toBe(0);
+      expect(await readFile(path.join(skillDir, "SKILL.md"), "utf8")).toBe(nextMarkdown);
+      expect(await readFile(manifestPath, "utf8")).toContain('"enabled":true');
+    } finally {
+      child.kill();
+      await child.exited.catch(() => undefined);
+      await server?.stop(true);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

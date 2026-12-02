@@ -170,10 +170,11 @@ const withKeyedTail = async <T>(key: string, fn: () => Promise<T>): Promise<T> =
   try { return await fn(); }
   finally { release(); if (uiTransactionTails.get(key) === queued) uiTransactionTails.delete(key); }
 };
+const UI_TX_LOCK_OPTIONS = { maxAttempts: 2400, retryDelayMs: 25 } as const;
 const withUiTransactionLock = async <T>(stateDir: string, fn: () => Promise<T>): Promise<T> => withKeyedTail(path.resolve(stateDir), async () => {
   await fs.mkdir(stateDir, { recursive: true });
   const canonical = await fs.realpath(stateDir);
-  const run = () => withFileLock(path.join(canonical, "ui-tx.lock"), fn);
+  const run = () => withFileLock(path.join(canonical, "ui-tx.lock"), fn, UI_TX_LOCK_OPTIONS);
   return canonical === path.resolve(stateDir) ? run() : withKeyedTail(canonical, run);
 });
 type UiTransaction = { treePath: string; tree: PathSnapshot | null; manifestPath: string; manifest: PathSnapshot | null };

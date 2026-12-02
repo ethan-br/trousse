@@ -228,6 +228,56 @@ describe("snapshots", () => {
     });
   });
 
+  test.skipIf(process.platform === "win32")("restores, replaces, and removes populated read-only (0o555) directory trees", async () => {
+    await withTempDir(async (directory) => {
+      const source = path.join(directory, "source");
+      const target = path.join(directory, "target");
+      const child = path.join(source, "nested");
+      await writeTextFile(path.join(source, "SKILL.md"), "---\nname: ro\ndescription: Read-only\n---\n");
+      await writeTextFile(path.join(child, "note.txt"), "hello\n");
+      await fs.chmod(child, 0o555);
+      await fs.chmod(source, 0o555);
+      try {
+        const snapshot = await snapshotPath(source);
+        expect(snapshot?.kind).toBe("dir");
+        if (snapshot?.kind === "dir") {
+          expect(snapshot.mode).toBe(0o555);
+          expect(snapshot.dirModes?.nested).toBe(0o555);
+        }
+
+        await restoreSnapshot(target, snapshot);
+        expect((await fs.lstat(target)).mode & 0o777).toBe(0o555);
+        expect((await fs.lstat(path.join(target, "nested"))).mode & 0o777).toBe(0o555);
+        expect(await fs.readFile(path.join(target, "nested", "note.txt"), "utf8")).toBe("hello\n");
+
+        // Replacing an existing populated 0o555 tree succeeds without EACCES.
+        const replacement: PathSnapshot = {
+          kind: "dir",
+          dirs: [],
+          files: {
+            "SKILL.md": {
+              bytes: Buffer.from("# replaced\n").toString("base64"),
+              sha256: sha256Hex("# replaced\n"),
+              mode: 0o644,
+            },
+          },
+          mode: 0o555,
+          dirModes: {},
+        };
+        await restoreSnapshot(target, replacement);
+        expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("# replaced\n");
+
+        // Removing a populated 0o555 tree via null snapshot succeeds without EACCES.
+        await restoreSnapshot(target, null);
+        await expect(fs.lstat(target)).rejects.toThrow();
+      } finally {
+        await fs.chmod(source, 0o755).catch(() => undefined);
+        await fs.chmod(child, 0o755).catch(() => undefined);
+        await fs.chmod(target, 0o755).catch(() => undefined);
+      }
+    });
+  });
+
   test("validates every key before deleting the destination", async () => {
     await withTempDir(async (directory) => {
       const destination = path.join(directory, "skill");

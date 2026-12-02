@@ -407,8 +407,31 @@ const validateSnapshotTree = (snapshot: Extract<PathSnapshot, { kind: "dir" }>):
   }
 };
 
+const makeWritableForRemoval = async (targetPath: string): Promise<void> => {
+  if (process.platform === "win32") return;
+  let stats;
+  try {
+    stats = await fs.lstat(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (stats.isSymbolicLink() || !stats.isDirectory()) return;
+  const currentMode = stats.mode & 0o777;
+  if ((currentMode & 0o700) !== 0o700) {
+    await fs.chmod(targetPath, currentMode | 0o700);
+  }
+  const entries = await fs.readdir(targetPath, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      await makeWritableForRemoval(path.join(targetPath, entry.name));
+    }
+  }
+};
+
 const removeIfPresent = async (targetPath: string): Promise<void> => {
   try {
+    await makeWritableForRemoval(targetPath);
     await fs.rm(targetPath, { recursive: true, force: true });
   } catch (error) {
     throw new StorageError({ message: "failed to remove path", path: targetPath, cause: error });
@@ -452,6 +475,14 @@ export const restoreSnapshot = async (targetPath: string, snapshot: PathSnapshot
         file.mode,
       );
     }
+    if (process.platform !== "win32") {
+      const directories = [...snapshot.dirs].sort((left, right) => right.split("/").length - left.split("/").length);
+      for (const dir of directories) {
+        const mode = snapshot.dirModes?.[dir];
+        if (typeof mode === "number") await fs.chmod(path.join(staged, ...dir.split("/")), mode);
+      }
+      if (typeof snapshot.mode === "number") await fs.chmod(staged, snapshot.mode);
+    }
     try { await fs.rename(targetPath, displaced); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     try { await fs.rename(staged, targetPath); }
@@ -460,14 +491,6 @@ export const restoreSnapshot = async (targetPath: string, snapshot: PathSnapshot
       throw error;
     }
     await removeIfPresent(displaced);
-    if (process.platform !== "win32") {
-      const directories = [...snapshot.dirs].sort((left, right) => right.split("/").length - left.split("/").length);
-      for (const dir of directories) {
-        const mode = snapshot.dirModes?.[dir];
-        if (typeof mode === "number") await fs.chmod(path.join(targetPath, ...dir.split("/")), mode);
-      }
-      if (typeof snapshot.mode === "number") await fs.chmod(targetPath, snapshot.mode);
-    }
   } catch (error) {
     await removeIfPresent(staged).catch(() => undefined);
     throw error instanceof StorageError

@@ -257,7 +257,7 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
       const desiredHash = skillSnapshotHash(desiredTree);
       const action = current === null ? "create" : currentHash === desiredHash ? "unchanged" : "update";
       if (current && !owned && !claimedPhysicalSkills.has(destination)) conflicts.push(`unmanaged skill collision: ${target.id}/${id}`);
-      if (owned && (!current || (owned.sha256 && owned.sha256 !== currentHash))) conflicts.push(`managed skill content edited or missing: ${target.id}/${id}`);
+      if (owned && (!current || !matchesOwnedSkillHash(owned.sha256, current))) conflicts.push(`managed skill content edited or missing: ${target.id}/${id}`);
       actions.push({ kind: "skill", id, targetId: target.id, action, path: destination, beforeHash: currentHash, afterHash: desiredHash });
       claimedPhysicalSkills.add(destination);
     }
@@ -317,7 +317,7 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
     if (desiredPhysicalSkills.has(ownedPhysicalPath)) continue;
     const current = await capture(ownedPhysicalPath);
     const currentHash = skillSnapshotHash(current);
-    if (!current || (owned.sha256 && currentHash !== owned.sha256)) conflicts.push(`managed skill content edited or missing: ${target.id}/${owned.id}`);
+    if (!current || !matchesOwnedSkillHash(owned.sha256, current)) conflicts.push(`managed skill content edited or missing: ${target.id}/${owned.id}`);
     actions.push({ kind: "skill", id: owned.id, targetId: target.id, action: "remove", path: ownedPhysicalPath, beforeHash: currentHash });
   }
   const preimageDigests: Record<string, string | null> = Object.create(null) as Record<string, string | null>;
@@ -411,6 +411,16 @@ const parseJournal = (filePath: string, value: unknown): JournalV1 => {
   return { version: decoded.version, applicationId: raw["applicationId"], status: raw["status"] as JournalV1["status"], createdAt: typeof raw["createdAt"] === "string" ? raw["createdAt"] : "", roots, changes };
 };
 
+const stripDirModes = (snapshot: PathSnapshot | null): PathSnapshot | null => {
+  if (snapshot === null || snapshot.kind !== "dir") return snapshot;
+  return { kind: "dir", files: snapshot.files, dirs: snapshot.dirs };
+};
+const isLegacyDirSnapshot = (snapshot: PathSnapshot | null): snapshot is Extract<PathSnapshot, { kind: "dir" }> =>
+  snapshot !== null && snapshot.kind === "dir" && snapshot.mode === undefined && snapshot.dirModes === undefined;
+const matchesSnapshot = (current: PathSnapshot | null, expected: PathSnapshot | null): boolean =>
+  isLegacyDirSnapshot(expected)
+    ? snapshotDigest(stripDirModes(current)) === snapshotDigest(expected)
+    : snapshotDigest(current) === snapshotDigest(expected);
 const normalizeSnapshotForPlatform = (snapshot: PathSnapshot): PathSnapshot => {
   if (process.platform !== "win32") return snapshot;
   if (snapshot.kind === "file") return { ...snapshot, mode: 0 };
@@ -419,6 +429,11 @@ const normalizeSnapshotForPlatform = (snapshot: PathSnapshot): PathSnapshot => {
 };
 const snapshotDigest = (snapshot: PathSnapshot | null): string | null => snapshot === null ? null : sha256Hex(canonicalJsonString(normalizeSnapshotForPlatform(snapshot)));
 const skillSnapshotHash = (snapshot: PathSnapshot | null): string | undefined => snapshotDigest(snapshot) ?? undefined;
+const matchesOwnedSkillHash = (ownedSha256: string | undefined, current: PathSnapshot | null): boolean => {
+  if (!ownedSha256) return true;
+  if (ownedSha256 === skillSnapshotHash(current)) return true;
+  return current?.kind === "dir" && ownedSha256 === skillSnapshotHash(stripDirModes(current));
+};
 const fileSnapshot = (contents: string): PathSnapshot => ({ kind: "file", bytes: Buffer.from(contents).toString("base64"), sha256: sha256Hex(contents), mode: 0o600 });
 
 const assertNoInterruptedJournals = async (ctx: EngineContext): Promise<void> => {
@@ -575,12 +590,11 @@ export const rollbackApplication = async (ctx: EngineContext, applicationId: str
     }
     for (const change of journal.changes) {
       const current = await snapshotPath(change.path);
-      const currentHash = snapshotDigest(current);
-      const preimageHash = snapshotDigest(change.before);
-      const afterHash = snapshotDigest(change.after);
+      const matchesBefore = matchesSnapshot(current, change.before);
+      const matchesAfter = matchesSnapshot(current, change.after);
       const treeCompatible = current?.kind === "dir" && ((change.after?.kind === "dir" && snapshotTreeIsSubset(current, change.after)) || (change.before?.kind === "dir" && snapshotTreeIsSubset(current, change.before)));
       const interruptedReplacement = journal.status === "rolling-back" && current === null && change.before !== null && change.after !== null;
-      const accepted = journal.status === "applied" ? currentHash === afterHash : currentHash === preimageHash || currentHash === afterHash || treeCompatible || interruptedReplacement;
+      const accepted = journal.status === "applied" ? matchesAfter : matchesBefore || matchesAfter || treeCompatible || interruptedReplacement;
       if (!accepted) {
         throw new ConflictError({ message: `refusing rollback because ${change.path} changed after apply`, conflicts: [change.path] });
       }
