@@ -16,17 +16,42 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/install.ps1 | iex
 ```
 
-`TROUSSE_VERSION` selects a release. `TROUSSE_INSTALL_DIR` selects the install directory. Set `GITHUB_TOKEN` or `GH_TOKEN` when the repository is private.
+Those raw URLs work without authentication only when the repository is public. For a private repository, download the script with `GITHUB_TOKEN` or `GH_TOKEN`, then run it with that variable still set so the installer can fetch the release:
 
-Prebuilt binaries for `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, and `windows-x64` are on the [GitHub Releases](https://github.com/ethan-br/trousse/releases) page, with `SHA256SUMS.txt`.
+```sh
+curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+  -o install.sh \
+  https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/install.sh
+GITHUB_TOKEN="$GITHUB_TOKEN" sh install.sh
+```
 
-Confirm the binary is on your `PATH`:
+```powershell
+Invoke-WebRequest -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" } `
+  -Uri https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/install.ps1 `
+  -OutFile install.ps1
+./install.ps1
+```
+
+`TROUSSE_VERSION` selects a release (`latest` by default). `TROUSSE_INSTALL_DIR` selects the install directory. `TROUSSE_REPO` selects the GitHub repository as `owner/name` (default `ethan-br/trousse`).
+
+The installer writes the binary to `~/.local/bin` on macOS and Linux, or to `%LOCALAPPDATA%\Trousse\bin` on Windows. On Windows it adds that directory to your user `Path`; open a new terminal if this one was already running. On macOS and Linux it does not edit your shell profile. If `~/.local/bin` is not on `PATH`, it prints `export PATH="$HOME/.local/bin:$PATH"`.
+
+Release assets on [GitHub Releases](https://github.com/ethan-br/trousse/releases):
+
+- `trousse-darwin-arm64.tar.gz`
+- `trousse-darwin-x64.tar.gz`
+- `trousse-linux-x64.tar.gz`
+- `trousse-linux-arm64.tar.gz`
+- `trousse-windows-x64.zip`
+- `SHA256SUMS.txt`
+
+After the install directory is on `PATH`, confirm the binary:
 
 ```sh
 trousse --version
 ```
 
-`trousse -v` prints the same version. Building from source is covered at the bottom.
+`trousse -v` and `trousse -V` print the same version. Building from source is covered at the bottom.
 
 ## Quickstart
 
@@ -47,12 +72,26 @@ The UI listens on `127.0.0.1` only. `--port` changes the port (default `3141`). 
 ```sh
 trousse init
 trousse discover
-trousse adopt
+trousse adopt example-mcp
+```
+
+`init` creates the store and records discovered harnesses in `machine.json`. Running it again is safe: the existing store stays, and harnesses that were not recorded yet are merged in. `discover` scans this machine and prints each harness's config and skills paths. It does not print skill or MCP ids. Read those config files for the ids, or pick items with **Discover & adopt** in the Web UI.
+
+`adopt` copies the ids you name into the store. `trousse adopt` with no ids adopts nothing. Pass every id you want, for example `trousse adopt example-mcp other-skill`. `--shared` writes the shared layer instead of this machine only.
+
+Review the plan before anything is written:
+
+```sh
 trousse plan
+```
+
+`plan` prints the pending changes and leaves harness files untouched. When that plan is the one you want, write it:
+
+```sh
 trousse apply
 ```
 
-`init` creates the store and records discovered harnesses in `machine.json`. Running it again is safe: the existing store stays, and harnesses that were not recorded yet are merged in. `discover` scans the harnesses on this machine. `adopt` copies their skills and MCPs into the store (pass ids to limit the set; `--shared` writes the shared layer instead of this machine only). `plan` shows the pending changes. `apply` writes them. With no conflicts, `apply` does not need `--digest`.
+With no conflicts, `apply` does not need `--digest`.
 
 Check the result:
 
@@ -61,7 +100,7 @@ trousse doctor
 trousse verify
 ```
 
-`doctor` reports store and harness problems. `verify` runs each harness's own check and exits non-zero if one fails.
+`doctor` reports store and harness problems. `verify` checks the supported native harness CLIs, skips Antigravity and any CLI that is missing, and exits non-zero when a check fails.
 
 Scripts that must apply one exact plan can read `planDigest` from `trousse plan --json` and run `trousse apply --digest PLAN_DIGEST`. That apply refuses if the plan changed. `--force` applies when the plan lists conflicts.
 
@@ -80,20 +119,27 @@ A folder store is a directory you can commit or copy. `init` creates:
 | `~/.trousse/store/machines/<machine-id>/skills/` | Machine-local skill directories |
 | `~/.trousse/state/machine.json` | Harness paths and sync mode for this machine |
 
-The encrypted vault is `~/.trousse/store/vault/vault.enc.json`. It is created on the first `vault set`, not by `init`. The key is not stored next to it.
+The encrypted vault is `~/.trousse/store/vault/vault.enc.json`. It is created on the first vault write (`vault set`, `trousse auth`, or a save in the Web UI), not by `init`. The key is not stored next to it.
 
 Edit those manifests in the UI, or edit the JSON, then `plan` and `apply`.
 
 To version the store with Git, commit `~/.trousse/store`. Leave `~/.trousse/state` out of that repo: it holds `machine.json`, the vault key fallback, daemon state, and Hub credentials. The encrypted vault file is inside the store; the key is not.
 
-Move the shared and machine layers with a bundle. The bundle does not include `trousse.json` or the vault:
+Do not commit or export the store until inline credentials are gone. Adopting an existing harness config copies native MCP `env` and `headers` values into the store manifests. Replace those with `env_refs`, `header_refs`, or `bearer_env`, and put the secret values in the vault first. A commit or `.trousse` bundle that still contains the inline values publishes them.
+
+Move the shared and machine layers with a bundle. The bundle does not include `trousse.json` or the vault. Export on the source machine:
 
 ```sh
 trousse export backup.trousse
-trousse import backup.trousse
 ```
 
-`export` includes `machines/` unless you pass `--include-machines=false`. `import` refuses to replace existing files unless you pass `--overwrite`.
+Import on the destination machine, into a different store directory:
+
+```sh
+trousse import backup.trousse --store ~/trousse-restored
+```
+
+Importing that bundle straight back into the store you exported fails, because those files already exist. `--overwrite` replaces existing files in the destination. `export` includes `machines/` unless you pass `--include-machines=false`.
 
 `trousse import-fleet REPO` copies an existing Fleet repository into the store. `--private DIR` merges that machine's private Fleet data. `--machine` selects the Fleet machine id (default `default`).
 
@@ -101,12 +147,15 @@ If a sync tool drops a conflicted copy in the store, `plan` and `adopt` stop unt
 
 ## Secrets, vault, and MCP proxy
 
-Refer to credentials by name. The UI never returns secret values. `vault set` reads the value from stdin and strips one trailing newline, so it does not have to appear in shell history:
+Refer to credentials by name. The UI never returns secret values. `vault set` reads the value from stdin and strips one trailing newline. Do not put the secret in the command itself, or it lands in shell history. Prompt without echo, then clear the variable:
 
 ```sh
-printf '%s' 'secret-value' | trousse vault set API_KEY
+read -rs SECRET && printf '%s' "$SECRET" | trousse vault set API_KEY
+unset SECRET
 trousse vault list
 ```
+
+A password manager or a secret file can feed stdin instead: `trousse vault set API_KEY < /path/to/secret-file`.
 
 `vault status` reports whether the vault is unlocked. `vault delete NAME` removes one secret.
 
@@ -140,10 +189,15 @@ A remote MCP that Trousse should authenticate sets `oauth.mode` to `"proxy"`, or
 }
 ```
 
-`apply` points those entries at the local HTTP proxy. The proxy listens on `127.0.0.1:3142` by default, and its bearer token is stored in the state directory. Start it in the foreground, or install it as a login service (macOS LaunchAgent, systemd user service, or a Windows logon task):
+`apply` points those entries at the local HTTP proxy. The proxy listens on `127.0.0.1:3142` by default, and its bearer token is stored in the state directory. Start it in the foreground. This process keeps running until you interrupt it:
 
 ```sh
 trousse daemon start
+```
+
+Or install it as a login service (macOS LaunchAgent, systemd user service, or a Windows logon task). This returns after the service is registered:
+
+```sh
 trousse daemon install
 ```
 
@@ -172,7 +226,18 @@ Create an invite on the Hub host and join from the other machine:
 trousse hub invite workstation-1 --db ~/.trousse/hub.sqlite
 export TROUSSE_JOIN_TOKEN='INVITE_TOKEN'
 trousse join https://hub.example --token-env TROUSSE_JOIN_TOKEN --machine workstation-1 --label "Workstation 1"
+```
+
+Keep the peer connected with a foreground daemon, which runs until you interrupt it:
+
+```sh
 trousse daemon start
+```
+
+Or register the login service instead:
+
+```sh
+trousse daemon install
 ```
 
 `printf '%s' "$TROUSSE_JOIN_TOKEN" | trousse join https://hub.example --token-stdin --machine workstation-1` reads the invite from stdin instead of the environment. Remote Hub URLs must be HTTPS. `--allow-insecure-remote` opts out of that check on a trusted network. Loopback URLs (`localhost`, `127.0.0.1`, `::1`) may use HTTP.
@@ -185,18 +250,18 @@ A joined machine keeps a local cache of the store and reconnects through `trouss
 
 | Command | Purpose |
 | --- | --- |
-| `--version`, `-v` | Print the version and exit |
-| `--help`, `-h`, `help` | Print help and exit |
+| `--version`, `-v`, `-V` | Print the version and exit |
+| `--help`, `-h`, `help` | Print usage. `trousse --help` and `trousse -h` need no command |
 | `init` | Create the store and merge newly discovered harnesses into `machine.json` |
 | `discover` | Scan harnesses on this machine |
-| `adopt [ID...]` | Copy discovered skills and MCPs into the store. `--shared` writes the shared layer |
+| `adopt ID [ID...]` | Copy those skills and MCPs into the store. No ids adopts nothing. `--shared` writes the shared layer |
 | `remap TARGET` | Point a harness at another config or skills directory (`--config`, `--skills`) |
 | `effective` | Print the merged shared and machine configuration |
 | `plan`, `status` | Show pending changes. `plan --json` includes `planDigest` |
 | `apply` | Write the plan. `--digest PLAN_DIGEST` requires that digest. `--force` applies conflicts |
 | `rollback APPLICATION_ID` | Undo one apply. The id is in the `apply` output |
 | `doctor` | Report store and harness problems |
-| `verify` | Run each harness check. The exit status is 1 when a check fails |
+| `verify` | Check supported native harness CLIs. Skips Antigravity and any missing or unsupported CLI. Exit status is 1 when a check fails |
 | `export FILE` | Write a `.trousse` bundle. `--include-machines=false` keeps only `shared/` |
 | `import FILE` | Restore a bundle. `--overwrite` replaces existing files |
 | `import-fleet REPO` | Migrate a Fleet repository. `--private DIR` adds that machine's private data |
@@ -215,7 +280,9 @@ A joined machine keeps a local cache of the store and reconnects through `trouss
 | `hub peers` | List peers |
 | `hub revoke MACHINE` | Revoke one peer |
 
-Every command accepts `--help` / `-h` and `--json`. `--json` prints JSON on stdout, and errors as JSON on stderr.
+`trousse --help` and `trousse -h` print usage. On a command, `--help` is checked only after required positional arguments. `trousse exec --help` errors because `exec` requires an MCP id; `trousse exec MCP --help` prints usage and does not start the server. The same order applies to `auth`, `remap`, `rollback`, `export`, `import`, `import-fleet`, `join`, and `hub`.
+
+`--json` prints command results as JSON on stdout and errors as JSON on stderr. `trousse ui` is the exception: it prints the bound URL as plain text (`http://127.0.0.1:3141`), including when `--json` is set. `--version --json` prints `{"version":"..."}`.
 
 Shared flags, on the commands that read a store:
 
@@ -224,9 +291,9 @@ Shared flags, on the commands that read a store:
 | `--store PATH` | `~/.trousse/store` | `init`, `adopt`, `effective`, `plan`, `apply`, `status`, `doctor`, `export`, `import`, `import-fleet`, `ui`, `daemon`, `auth`, `exec`, `vault`, `serve`, `join` |
 | `--state-dir PATH` | `~/.trousse/state` | `init`, `adopt`, `remap`, `plan`, `apply`, `status`, `rollback`, `doctor`, `verify`, `ui`, `daemon`, `auth`, `exec`, `vault`, `serve`, `join` |
 | `--machine ID` | `default` | `init`, `adopt`, `remap`, `effective`, `plan`, `apply`, `status`, `rollback`, `doctor`, `verify`, `import-fleet`, `ui`, `daemon`, `auth`, `exec`, `serve`, `join` |
-| `--config-dir PATH` | `$HOME` or `%USERPROFILE%` | `init`, `discover`, `adopt`, `auth`, `exec`, `vault` |
+| `--config-dir PATH` | `$HOME` or `%USERPROFILE%` | `init`, `discover`, `adopt`, `ui` |
 
-`discover` accepts `--config-dir` and not the other path flags. `remap` also accepts `--config` and `--skills`. `hub` accepts `--db`, `--hub-url`, and `--allow-insecure-remote`, not the store flags.
+`ui` reads `--config-dir` while auto-initializing a missing store. `auth`, `exec`, and `vault` accept `--config-dir` and ignore it. `discover` scans with `--config-dir`; `--store` and `--state-dir` do not change that scan. `remap` also accepts `--config` and `--skills`. `hub` accepts `--store`, `--state-dir`, `--machine`, and `--config-dir`, but it does not use them. It reads `--db`, `--hub-url`, and `--allow-insecure-remote`.
 
 `serve` also accepts `--port`, `--host` (default `0.0.0.0`), `--db` (default `~/.trousse/hub.sqlite`), `--passphrase-env`, `--trust-localhost`, `--public-origin`, `--public-url`, and `--trust-proxy`.
 
