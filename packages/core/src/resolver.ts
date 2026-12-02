@@ -405,6 +405,9 @@ export const parseFrontmatter = (text: string): Record<string, FrontmatterValue>
       throw new ValidationError({ message: "SKILL.md frontmatter keys must be strings" });
     }
     const key = keyNode.value;
+    if (Object.prototype.hasOwnProperty.call(fields, key)) {
+      throw new ValidationError({ message: `duplicate SKILL.md frontmatter key "${key}"` });
+    }
     const valueNode = resolveYamlNode(document, pair.value);
 
     if (key === "metadata") {
@@ -421,13 +424,19 @@ export const parseFrontmatter = (text: string): Record<string, FrontmatterValue>
             message: "SKILL.md frontmatter metadata keys must be strings",
           });
         }
+        const metaKey = metaKeyNode.value;
+        if (Object.prototype.hasOwnProperty.call(metadata, metaKey)) {
+          throw new ValidationError({
+            message: `duplicate SKILL.md frontmatter metadata key "${metaKey}"`,
+          });
+        }
         const metaValNode = resolveYamlNode(document, metaPair.value);
         if (!isScalar(metaValNode) || typeof metaValNode.value !== "string") {
           throw new ValidationError({
-            message: `SKILL.md frontmatter metadata.${metaKeyNode.value} must be a string`,
+            message: `SKILL.md frontmatter metadata.${metaKey} must be a string`,
           });
         }
-        setOwn(metadata, metaKeyNode.value, metaValNode.value);
+        setOwn(metadata, metaKey, metaValNode.value);
       }
       setOwn(fields, key, metadata);
       continue;

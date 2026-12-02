@@ -749,6 +749,12 @@ describe("skills", () => {
 
   test("rejects duplicate keys and malformed YAML", () => {
     expect(() => parseFrontmatter("---\nname: one\nname: two\ndescription: prose\n---\n")).toThrow(ValidationError);
+    expect(() => parseFrontmatter("---\nname: &k name\n*k : second\ndescription: prose\n---\n")).toThrow(
+      ValidationError,
+    );
+    expect(() =>
+      parseFrontmatter("---\nname: one\ndescription: prose\nmetadata:\n  &k entry: first\n  *k : second\n---\n"),
+    ).toThrow(ValidationError);
     expect(() => parseFrontmatter("---\nname: [unclosed\ndescription: prose\n---\n")).toThrow(ValidationError);
   });
 
