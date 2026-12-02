@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { acquireStateLock } from "@trousse/core";
 
 const runCli = async (args: readonly string[], env?: NodeJS.ProcessEnv): Promise<{ code: number; stdout: string; stderr: string }> => {
   const child = Bun.spawn([process.execPath, path.resolve("packages/cli/src/index.ts"), ...args], { stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
@@ -117,6 +118,240 @@ test("CLI verify exits nonzero when a native check fails", async () => {
     const result = await runCli(["--state-dir", state, "--json", "verify"], { PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}` });
     expect(result.code).toBe(1);
     expect(JSON.parse(result.stdout)[0]).toHaveProperty("status", "failed");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("CLI prints the package version and treats -h as help", async () => {
+  for (const flag of ["--version", "-v", "-V"]) {
+    const result = await runCli([flag]);
+    expect(result.code).toBe(0);
+    expect(result.stdout.trim()).toBe("0.0.1");
+  }
+  const json = await runCli(["--version", "--json"]);
+  expect(json.code).toBe(0);
+  expect(json.stdout.trim()).toBe('{"version":"0.0.1"}');
+  const versionCommand = await runCli(["version"]);
+  expect(versionCommand.code).toBe(0);
+  expect(versionCommand.stdout.trim()).toBe("0.0.1");
+  const disabled = await runCli(["--version=false"]);
+  expect(disabled.code).toBe(0);
+  expect(disabled.stdout).toContain("Commands:");
+  expect(disabled.stdout).not.toMatch(/^0\.0\.1$/m);
+  const execHelp = await runCli(["exec", "--help"]);
+  expect(execHelp.code).toBe(0);
+  expect(execHelp.stdout).toContain("exec MCP");
+  const execShortHelp = await runCli(["exec", "-h"]);
+  expect(execShortHelp.code).toBe(0);
+  expect(execShortHelp.stdout).toContain("--help");
+  const invalidVersion = await runCli(["discover", "--open", "--version"]);
+  expect(invalidVersion.code).toBe(2);
+  expect(invalidVersion.stderr).toContain("--open");
+  expect(invalidVersion.stdout).toBe("");
+  const bogus = await runCli(["bogus", "--version"]);
+  expect(bogus.code).toBe(2);
+  expect(bogus.stderr).toContain("unknown command");
+  expect(bogus.stdout).toBe("");
+  const help = await runCli(["-h"]);
+  expect(help.code).toBe(0);
+  expect(help.stdout).toContain("--version");
+  expect(help.stdout).toContain("-v");
+  expect(help.stdout).toContain("-h");
+  const commandHelp = await runCli(["init", "-h"]);
+  expect(commandHelp.code).toBe(0);
+  expect(commandHelp.stdout).toContain("--help");
+});
+
+test("discover scans harnesses installed after init instead of the saved machine config", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-discover-"));
+  const home = path.join(directory, "home");
+  const store = path.join(home, ".trousse", "store");
+  const env = { HOME: home, USERPROFILE: home };
+  try {
+    await fs.mkdir(path.join(home, ".codex", "skills"), { recursive: true });
+    await fs.writeFile(path.join(home, ".codex", "config.toml"), "\n");
+    const init = await runCli(["--store", store, "--config-dir", home, "--json", "init"], env);
+    expect(init.code).toBe(0);
+    expect(JSON.parse(init.stdout).targets).toBe(1);
+    await fs.mkdir(path.join(home, ".cursor"), { recursive: true });
+    await fs.writeFile(path.join(home, ".cursor", "mcp.json"), "{}\n");
+    const discover = await runCli(["--config-dir", home, "--json", "discover"], env);
+    expect(discover.code).toBe(0);
+    expect((JSON.parse(discover.stdout) as { id: string }[]).map((target) => target.id).sort()).toEqual(["codex", "cursor"]);
+    const machinePath = path.join(home, ".trousse", "state", "machine.json");
+    const saved = JSON.parse(await fs.readFile(machinePath, "utf8")) as { targets: Record<string, unknown> };
+    expect(Object.keys(saved.targets)).toEqual(["codex"]);
+    await fs.rm(path.join(home, ".codex"), { recursive: true, force: true });
+    const live = await runCli(["--config-dir", home, "--json", "discover"], env);
+    expect(live.code).toBe(0);
+    expect((JSON.parse(live.stdout) as { id: string }[]).map((target) => target.id)).toEqual(["cursor"]);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("discover ignores a non-directory state dir and scans config-dir", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-discover-state-"));
+  const home = path.join(directory, "home");
+  const config = path.join(directory, "config");
+  const stateFile = path.join(directory, "state-file");
+  const env = { HOME: home, USERPROFILE: home };
+  try {
+    await fs.mkdir(home, { recursive: true });
+    await fs.writeFile(stateFile, "not-a-directory\n");
+    await fs.mkdir(path.join(config, ".codex", "skills"), { recursive: true });
+    await fs.writeFile(path.join(config, ".codex", "config.toml"), "\n");
+    const discover = await runCli(["--config-dir", config, "--state-dir", stateFile, "--json", "discover"], env);
+    expect(discover.code).toBe(0);
+    expect(discover.stderr).toBe("");
+    expect((JSON.parse(discover.stdout) as { id: string }[]).map((target) => target.id)).toEqual(["codex"]);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("init reports a held state lock without corrupting machine.json, then merges on retry", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-init-race-"));
+  const state = path.join(directory, "state");
+  const store = path.join(directory, "store");
+  const homeA = path.join(directory, "a");
+  const homeB = path.join(directory, "b");
+  const env = { HOME: directory, USERPROFILE: directory };
+  const release = await acquireStateLock(state);
+  try {
+    await fs.mkdir(path.join(homeA, ".cursor"), { recursive: true });
+    await fs.writeFile(path.join(homeA, ".cursor", "mcp.json"), "{}\n");
+    await fs.mkdir(path.join(homeB, ".codex", "skills"), { recursive: true });
+    await fs.writeFile(path.join(homeB, ".codex", "config.toml"), "\n");
+    const spareConfig = path.join(directory, "spare.toml");
+    const spareSkills = path.join(directory, "spare-skills");
+    const machinePath = path.join(state, "machine.json");
+    const original = JSON.stringify({
+      machine: "default",
+      sync: { mode: "folder", storePath: store },
+      targets: { spare: { adapter: "codex", config: spareConfig, skills: spareSkills, label: "Spare" } },
+    });
+    await fs.writeFile(machinePath, original);
+    const blocked = await runCli(["--store", store, "--state-dir", state, "--config-dir", homeA, "--json", "init"], env);
+    expect(blocked.code).toBe(2);
+    expect(blocked.stderr).toContain("state lock");
+    expect(await fs.readFile(machinePath, "utf8")).toBe(original);
+    await release();
+    const cursor = await runCli(["--store", store, "--state-dir", state, "--config-dir", homeA, "--json", "init"], env);
+    const codex = await runCli(["--store", store, "--state-dir", state, "--config-dir", homeB, "--json", "init"], env);
+    expect(cursor.code).toBe(0);
+    expect(codex.code).toBe(0);
+    const merged = JSON.parse(await fs.readFile(machinePath, "utf8")) as {
+      sync: { mode: string; storePath: string };
+      targets: Record<string, { config?: string; skills?: string; label?: string }>;
+    };
+    expect(merged.sync).toEqual({ mode: "folder", storePath: store });
+    expect(merged.targets.spare).toMatchObject({ config: spareConfig, skills: spareSkills, label: "Spare" });
+    expect(merged.targets.cursor?.config).toBe(path.join(homeA, ".cursor", "mcp.json"));
+    expect(merged.targets.codex?.config).toBe(path.join(homeB, ".codex", "config.toml"));
+  } finally {
+    await release().catch(() => undefined);
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("init and ui reject a machine.json symlink that escapes the state directory", async () => {
+  if (process.platform === "win32") return;
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-machine-link-"));
+  const home = path.join(directory, "home");
+  const store = path.join(directory, "store");
+  const state = path.join(directory, "state");
+  const outside = path.join(directory, "outside.json");
+  const env = { HOME: home, USERPROFILE: home };
+  try {
+    await fs.mkdir(state, { recursive: true });
+    await fs.writeFile(outside, "{not json");
+    await fs.symlink(outside, path.join(state, "machine.json"));
+    const init = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "init"], env);
+    expect(init.code).not.toBe(0);
+    expect(init.stderr).toContain("symbolic link");
+    expect(init.stderr).not.toMatch(/Unexpected token|SyntaxError|invalid machine/i);
+    const ui = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "ui", "--port", "0"], env);
+    expect(ui.code).not.toBe(0);
+    expect(ui.stderr).toContain("symbolic link");
+    expect(ui.stderr).not.toMatch(/Unexpected token|SyntaxError|invalid machine/i);
+    expect(ui.stdout).toBe("");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("ui rejects malformed and symlinked store metadata before listening", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-ui-metadata-"));
+  const home = path.join(directory, "home");
+  const store = path.join(directory, "store");
+  const state = path.join(directory, "state");
+  const env = { HOME: home, USERPROFILE: home };
+  try {
+    const init = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "init"], env);
+    expect(init.code).toBe(0);
+    const metadataPath = path.join(store, "trousse.json");
+    await fs.writeFile(metadataPath, "{\"version\":1,\"storeId\":3}");
+    const malformed = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "ui", "--port", "0"], env);
+    expect(malformed.code).toBe(2);
+    expect(malformed.stderr).toContain("store metadata");
+    expect(malformed.stdout).toBe("");
+    if (process.platform !== "win32") {
+      const real = path.join(directory, "real-meta.json");
+      await fs.writeFile(real, await fs.readFile(metadataPath));
+      await fs.rm(metadataPath);
+      await fs.symlink(real, metadataPath);
+      const linked = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "ui", "--port", "0"], env);
+      expect(linked.code).not.toBe(0);
+      expect(linked.stderr).toContain("symbolic link");
+      expect(linked.stdout).toBe("");
+    }
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("init merges newly discovered targets and preserves remapped targets and sync", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-merge-"));
+  const home = path.join(directory, "home");
+  const store = path.join(directory, "store");
+  const state = path.join(directory, "state");
+  const env = { HOME: home, USERPROFILE: home };
+  try {
+    await fs.mkdir(path.join(home, ".codex", "skills"), { recursive: true });
+    await fs.writeFile(path.join(home, ".codex", "config.toml"), "\n");
+    const init = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "--json", "init"], env);
+    expect(init.code).toBe(0);
+    const remapped = path.join(directory, "remapped.toml");
+    const remap = await runCli(["--state-dir", state, "--json", "remap", "codex", "--config", remapped], env);
+    expect(remap.code).toBe(0);
+    const machinePath = path.join(state, "machine.json");
+    const saved = JSON.parse(await fs.readFile(machinePath, "utf8")) as {
+      sync: { mode: string; hubUrl?: string; cachePath?: string; machineToken?: string };
+      targets: Record<string, { adapter: string; config: string; skills: string; label?: string }>;
+    };
+    saved.sync = { mode: "hub", hubUrl: "https://hub.example", cachePath: store, machineToken: "keep-me" };
+    const codex = saved.targets.codex;
+    if (!codex) throw new Error("codex target missing");
+    saved.targets.codex = { ...codex, label: "Work" };
+    saved.targets.spare = { adapter: "codex", config: path.join(directory, "spare.toml"), skills: path.join(directory, "spare-skills"), label: "Spare" };
+    await fs.writeFile(machinePath, JSON.stringify(saved));
+    await fs.mkdir(path.join(home, ".cursor"), { recursive: true });
+    await fs.writeFile(path.join(home, ".cursor", "mcp.json"), "{}\n");
+    const again = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "--json", "init"], env);
+    expect(again.code).toBe(0);
+    expect(JSON.parse(again.stdout).targets).toBe(3);
+    const merged = JSON.parse(await fs.readFile(machinePath, "utf8")) as typeof saved;
+    expect(merged.sync).toEqual({ mode: "hub", hubUrl: "https://hub.example", cachePath: store, machineToken: "keep-me" });
+    expect(merged.targets.codex).toEqual({ ...codex, label: "Work" });
+    expect(merged.targets.spare).toEqual(saved.targets.spare);
+    expect(merged.targets.cursor).toEqual({ adapter: "cursor", config: path.join(home, ".cursor", "mcp.json"), skills: path.join(home, ".cursor", "skills") });
+    await fs.rm(path.join(home, ".cursor"), { recursive: true, force: true });
+    const keptBefore = await fs.readFile(machinePath, "utf8");
+    const third = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "--json", "init"], env);
+    expect(third.code).toBe(0);
+    expect(await fs.readFile(machinePath, "utf8")).toBe(keptBefore);
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
