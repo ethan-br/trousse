@@ -203,12 +203,13 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
     const adapter = target.adapter ? ADAPTER_REGISTRY[target.adapter] : ADAPTER_REGISTRY[target.id as AdapterId];
     if (!adapter) { warnings.push(`Target ${target.id} has no recognized adapter.`); continue; }
     await (await containRoot(path.dirname(target.config))).assertContained(target.config);
-    const configPreimage = await capture(target.config);
-    const documentKey = `${adapter.id}\0${path.resolve(target.config)}`;
+    const physicalConfig = await canonicalizePath(target.config);
+    const configPreimage = await capture(physicalConfig);
+    const documentKey = `${adapter.id}\0${physicalConfig}`;
     let native = documentsByPath.get(documentKey);
     if (!native) {
-      native = await adapter.readDocument(target.config);
-      if (snapshotDigest(await snapshotPath(target.config)) !== snapshotDigest(configPreimage)) throw new ConflictError({ message: `target config changed while planning: ${target.config}`, conflicts: [target.config] });
+      native = await adapter.readDocument(physicalConfig);
+      if (snapshotDigest(await snapshotPath(physicalConfig)) !== snapshotDigest(configPreimage)) throw new ConflictError({ message: `target config changed while planning: ${target.config}`, conflicts: [target.config] });
       documentsByPath.set(documentKey, native);
     }
     documents.set(target.id, native);
@@ -245,8 +246,12 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
       if (!config) continue;
       const nativeConfig = adapter.encodeMcp(id, config);
       const current = nativeEntries.get(id);
-      const owned = ownership.entries.find((entry) => entry.kind === "mcp" && entry.id === id && entry.adapter === adapter.id && (entry.targetId === target.id || (entry.targetId === undefined && path.resolve(entry.path) === path.resolve(target.config))));
-      if (owned && path.resolve(owned.path) !== path.resolve(target.config)) conflicts.push(`target mapping changed; run trousse remap (${target.id}/${id})`);
+      let owned: OwnershipEntry | undefined;
+      for (const entry of ownership.entries) {
+        if (entry.kind !== "mcp" || entry.id !== id || entry.adapter !== adapter.id) continue;
+        if (entry.targetId === target.id || (entry.targetId === undefined && await canonicalizePath(entry.path) === physicalConfig)) { owned = entry; break; }
+      }
+      if (owned && await canonicalizePath(owned.path) !== physicalConfig) conflicts.push(`target mapping changed; run trousse remap (${target.id}/${id})`);
       const after = canonicalJsonString(nativeConfig);
       const before = current ? canonicalJsonString(current.value) : null;
       const action = before === null ? "create" : before === after ? "unchanged" : "update";
@@ -254,7 +259,7 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
       if (current && !owned) conflicts.push(`unmanaged MCP collision: ${target.id}/${id}`);
       if (owned && (!current || (owned.sha256 && owned.sha256 !== textHash(before)))) conflicts.push(`managed MCP content edited or missing: ${target.id}/${id}`);
       if (current && owned && before !== after) warnings.push(`Managed MCP ${target.id}/${id} differs from the desired configuration.`);
-      actions.push({ kind: "mcp", id, targetId: target.id, action, path: target.config,
+      actions.push({ kind: "mcp", id, targetId: target.id, action, path: physicalConfig,
         changedFields: current ? Object.keys(nativeConfig).filter((field) => JSON.stringify(current.value[field]) !== JSON.stringify(nativeConfig[field])) : Object.keys(nativeConfig),
         beforeHash: textHash(before), afterHash: textHash(after) });
       const nativeOAuth = config.auth === "oauth" || config.oauth?.mode === "native";
@@ -264,15 +269,21 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
     for (const warning of adapter.doctorWarnings?.(target, native.readEntries()) ?? []) warnings.push(warning);
   }
   for (const owned of ownership.entries) {
-    const target = targets.find((item) => owned.targetId ? item.id === owned.targetId : (item.adapter ?? item.id as AdapterId) === owned.adapter && path.resolve(item.config) === path.resolve(owned.path));
-    if (!target || owned.kind !== "mcp" || desired.has(`mcp:${target.id}:${owned.id}`)) continue;
+    if (owned.kind !== "mcp") continue;
+    const ownedPhysical = await canonicalizePath(owned.path);
+    let target: AdapterTarget | undefined;
+    for (const item of targets) {
+      if (owned.targetId ? item.id === owned.targetId : (item.adapter ?? item.id as AdapterId) === owned.adapter && await canonicalizePath(item.config) === ownedPhysical) { target = item; break; }
+    }
+    if (!target || desired.has(`mcp:${target.id}:${owned.id}`)) continue;
+    const targetPhysical = await canonicalizePath(target.config);
     const adapter = ADAPTER_REGISTRY[owned.adapter];
     await (await containRoot(path.dirname(target.config))).assertContained(target.config);
-    const doc = documents.get(target.id) ?? await adapter.readDocument(target.config);
+    const doc = documents.get(target.id) ?? await adapter.readDocument(targetPhysical);
     const current = doc.readEntries().find((entry) => entry.id === owned.id);
     const currentHash = current ? textHash(canonicalJsonString(current.value)) : undefined;
     if (!current || (owned.sha256 && currentHash !== owned.sha256)) conflicts.push(`managed MCP content edited or missing: ${target.id}/${owned.id}`);
-    actions.push({ kind: "mcp", id: owned.id, targetId: target.id, action: "remove", path: target.config, beforeHash: currentHash });
+    actions.push({ kind: "mcp", id: owned.id, targetId: target.id, action: "remove", path: targetPhysical, beforeHash: currentHash });
   }
   for (const owned of ownership.entries) {
     if (owned.kind !== "skill") continue;
@@ -287,7 +298,10 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
     actions.push({ kind: "skill", id: owned.id, targetId: target.id, action: "remove", path: ownedPhysicalPath, beforeHash: currentHash });
   }
   const preimageDigests: Record<string, string | null> = Object.create(null) as Record<string, string | null>;
-  for (const target of targets) preimageDigests[target.config] = snapshotDigest(await capture(target.config));
+  for (const target of targets) {
+    const physicalConfig = await canonicalizePath(target.config);
+    preimageDigests[physicalConfig] = snapshotDigest(await capture(physicalConfig));
+  }
   for (const action of actions) if (action.kind === "skill") preimageDigests[action.path] = snapshotDigest(await capture(action.path));
   preimageDigests[ownershipPath] = snapshotDigest(await capture(ownershipPath));
   preimageDigests[machinePath] = snapshotDigest(await capture(machinePath));
@@ -302,7 +316,7 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
       if (spec) doc.setEntry(action.id, ADAPTER_REGISTRY[(target.adapter ?? target.id) as AdapterId].encodeMcp(action.id, spec));
       else doc.removeEntry(action.id);
     }
-    if (targetActions.length) config.set(target.config, doc.render());
+    if (targetActions.length) config.set(await canonicalizePath(target.config), doc.render());
   }
   const skills = new Map<string, PathSnapshot | null>();
   for (const action of actions.filter((item) => item.kind === "skill" && item.action !== "unchanged")) {
@@ -514,8 +528,8 @@ export const rollbackApplication = async (ctx: EngineContext, applicationId: str
         try { await (await containRoot(root)).assertContained(physicalPath); contained = true; break; } catch { /* Try another recorded root. */ }
       }
       if (!contained) throw new ValidationError({ message: "backup journal destination is not contained", path: change.path });
+      await guard.assertContained(change.backupPath);
       const actualBackup = await canonicalizePath(change.backupPath);
-      await guard.assertContained(actualBackup);
       const expectedBackup = await canonicalizePath(path.join(ctx.stateDir, "backups", applicationId, `${index}.json`));
       if (expectedBackup !== actualBackup) throw new ValidationError({ message: "backup snapshot path does not match application journal", path: change.backupPath });
       const backup = await loadSnapshot(change.backupPath);

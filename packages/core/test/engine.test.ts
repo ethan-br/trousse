@@ -443,6 +443,20 @@ describe("plan/apply/rollback", () => {
       await rollbackApplication({ storeRoot: store, stateDir: realState, machineId, machineConfigPath: explicitMachinePath }, remapId);
       const restoredMachine = JSON.parse(await fs.readFile(explicitMachinePath, "utf8")) as { targets: { codex: { config: string } } };
       expect(restoredMachine.targets.codex.config).toBe(realConfig);
+
+      // Applying across two sibling targets that alias the same physical config succeeds cleanly.
+      const dualCtx: EngineContext = { storeRoot: store, stateDir: path.join(realBase, "dual-state"), machineId, targets: [
+        { id: "codex-a", adapter: "codex", config: realConfig, skills: path.join(realBase, "s1") },
+        { id: "codex-b", adapter: "codex", config: aliasConfig, skills: path.join(realBase, "s2") },
+      ] };
+      const dualApplied = await applyPlan(dualCtx, { force: true });
+      // Replacing a backup snapshot file inside backups/ with a symlink is rejected on rollback.
+      const backupFile = path.join(realBase, "dual-state", "backups", dualApplied.applicationId, "0.json");
+      const decoy = path.join(realBase, "decoy.json");
+      await fs.copyFile(backupFile, decoy);
+      await fs.rm(backupFile);
+      await fs.symlink(decoy, backupFile);
+      await expect(rollbackApplication(dualCtx, dualApplied.applicationId)).rejects.toThrow();
     });
   });
 });

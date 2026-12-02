@@ -100,4 +100,51 @@ describe("portable bundles and Fleet migration", () => {
       expect(await fs.readFile(path.join(target, "machines", "m1", "skills", "demo", "SKILL.md"), "utf8")).toContain("Replacement");
     });
   });
+
+  test("validates Fleet skill sources against exact resolveScope semantics across shared, machine, and private layers", async () => {
+    const { resolveScope } = await import("../src/resolver");
+    // 1. Missing inherited shared path fails even when machine has enabled:true and a default dir.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { demo: { path: "missing/demo" } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({ skills: { demo: { enabled: true } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: Default\n---\n");
+      await expect(importFromFleet(fleet, target, { machineId: "m1" })).rejects.toThrow("missing");
+    });
+    // 2. Shared-only manifest entry with valid implicit machine dir succeeds and resolves cleanly.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { demo: {} } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(fleet, "machines", "m1", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: MachineImpl\n---\n");
+      await importFromFleet(fleet, target, { machineId: "m1" });
+      const resolved = await resolveScope(target, "m1");
+      expect(resolved.skills["demo"]?.enabled).toBe(true);
+    });
+    // 3. Valid private custom skill wins over missing public custom path at same relative path.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const privateDir = path.join(dir, "private");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({ skills: { demo: { path: "custom/demo" } } }));
+      await writeTextFile(path.join(privateDir, "config.json"), JSON.stringify({ skills: { demo: { path: "custom/demo" } } }));
+      await writeTextFile(path.join(privateDir, "custom", "demo", "SKILL.md"), "---\nname: demo\ndescription: Private\n---\n");
+      await importFromFleet(fleet, target, { machineId: "m1", privateDir });
+      const resolved = await resolveScope(target, "m1");
+      expect(resolved.skills["demo"]?.enabled).toBe(true);
+    });
+    // 4. Missing private skill declared at skills/demo is rejected.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const privateDir = path.join(dir, "private");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(privateDir, "config.json"), JSON.stringify({ skills: { demo: { path: "skills/demo" } } }));
+      await expect(importFromFleet(fleet, target, { machineId: "m1", privateDir })).rejects.toThrow("missing");
+    });
+  });
 });
