@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import {
   adoptItems, applyPlan, atomicWriteFile, canonicalJsonString, discoverTargets, exportBundle,
   importBundle, importFromFleet, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
-  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, containRoot, type AdapterTarget, type EngineContext,
+  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, containRoot, type EngineContext,
 } from "@trousse/core";
 
 interface Args { readonly command: string; readonly positional: readonly string[]; readonly options: Readonly<Record<string, string | boolean>>; }
@@ -56,14 +56,18 @@ const context = async (args: Args): Promise<EngineContext> => {
   if (!ID_PATTERN.test(machineId)) throw new CliArgumentError("invalid machine id");
   const configDir = path.resolve(value(args, "config-dir", home));
   const machineFile = path.join(stateDir, "machine.json");
-  let targets: readonly AdapterTarget[] | undefined;
+  let machineExists = false;
   try {
-    const decoded = decodeMachineLocalConfig(JSON.parse(await fs.readFile(machineFile, "utf8")) as unknown);
-    targets = Object.entries(decoded.targets).map(([id, target]) => ({ id, ...target }));
+    await fs.access(machineFile);
+    machineExists = true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  if (targets === undefined) targets = (await discoverTargets({ homeDir: configDir })).map((target) => ({ ...target, config: target.config }));
+  const targets = machineExists && !["init", "discover"].includes(args.command)
+    ? undefined
+    : machineExists
+      ? Object.entries(decodeMachineLocalConfig(JSON.parse(await fs.readFile(machineFile, "utf8")) as unknown).targets).map(([id, target]) => ({ id, ...target }))
+      : (await discoverTargets({ homeDir: configDir })).map((target) => ({ ...target, config: target.config }));
   return { storeRoot, stateDir, machineId, targets, machineConfigPath: machineFile };
 };
 

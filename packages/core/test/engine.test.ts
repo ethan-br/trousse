@@ -374,4 +374,43 @@ describe("plan/apply/rollback", () => {
       await expect(fs.access(openCodeCwd)).rejects.toThrow();
     });
   });
+
+  test("canonicalizes symlinked parent roots for skill apply and rollback", async () => {
+    if (process.platform === "win32") return;
+    await withTempDir(async (directory) => {
+      const realBase = path.join(directory, "real-base");
+      const aliasBase = path.join(directory, "alias-base");
+      await fs.mkdir(realBase, { recursive: true });
+      await fs.symlink(realBase, aliasBase);
+      const store = path.join(aliasBase, "store");
+      const stateDir = path.join(aliasBase, "state");
+      const skillSource = path.join(store, "shared", "skills", "demo");
+      const machineId = await createStore(store, { shared: { skills: { demo: {} } }, sharedSkills: { demo: "---\nname: demo\ndescription: Demo\n---\n" } });
+      await writeTextFile(path.join(skillSource, "asset.txt"), "asset");
+      const destination = path.join(aliasBase, "codex", "skills");
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(aliasBase, "codex", "config.toml"), skills: destination }] };
+      const applied = await applyPlan(ctx);
+      await fs.rm(path.join(destination, "demo", "asset.txt"));
+      await expect(rollbackApplication(ctx, applied.applicationId)).rejects.toThrow("changed after apply");
+    });
+  });
+
+  test("prefers live stateDir machine.json over stale context targets and preserves native skill edits during remap", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const stateDir = path.join(directory, "state");
+      const machineId = await createStore(store, { shared: { skills: { demo: {} } }, sharedSkills: { demo: "---\nname: demo\ndescription: Demo\n---\noriginal\n" } });
+      const liveConfig = path.join(directory, "live", "config.toml");
+      const liveSkills = path.join(directory, "live", "skills");
+      const nextSkills = path.join(directory, "remapped", "skills");
+      const staleTarget = { id: "codex", adapter: "codex" as const, config: path.join(directory, "stale", "config.toml"), skills: path.join(directory, "stale", "skills") };
+      await writeTextFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config: liveConfig, skills: liveSkills } } }));
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [staleTarget] };
+      await applyPlan(ctx);
+      await writeTextFile(path.join(liveSkills, "demo", "local-note.txt"), "user-edit");
+      await remapTarget(ctx, "codex", { skills: nextSkills });
+      expect(await fs.readFile(path.join(nextSkills, "demo", "local-note.txt"), "utf8")).toBe("user-edit");
+      await expect(fs.access(path.join(liveSkills, "demo"))).rejects.toThrow();
+    });
+  });
 });

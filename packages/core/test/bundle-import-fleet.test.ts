@@ -72,4 +72,19 @@ describe("portable bundles and Fleet migration", () => {
       await expect(fs.access(path.join(target, "shared", "skills"))).rejects.toThrow();
     });
   });
+
+  test("allows missing skill sources when disabled by a private override", async () => {
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const privateDir = path.join(dir, "private");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { gone: { enabled: true, path: "old/gone" } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(privateDir, "config.json"), JSON.stringify({ skills: { gone: { enabled: false } } }));
+      const result = await importFromFleet(fleet, target, { machineId: "m1", privateDir });
+      expect(result.storeId).toBeTruthy();
+      const machineManifest = JSON.parse(await fs.readFile(path.join(target, "machines", "m1", "config.json"), "utf8")) as { skills: Record<string, { enabled?: boolean }> };
+      expect(machineManifest.skills["gone"]?.enabled).toBe(false);
+    });
+  });
 });
