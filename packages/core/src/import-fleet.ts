@@ -242,7 +242,8 @@ export const importFromFleet = async (
     }
   }
 
-  // Build complete ancestor directory set and detect any file/directory or case-insensitive collisions before writing.
+  // Build complete ancestor directory set and detect any file/directory, reserved-manifest, or case-insensitive collisions before writing.
+  const reservedManifests = new Set<string>(["trousse.json", "shared/config.json", `machines/${machineId}/config.json`]);
   const allPlannedDirs = new Set<string>(plannedDirs);
   const addAncestors = (relPosix: string): void => {
     const parts = relPosix.split("/");
@@ -251,18 +252,58 @@ export const importFromFleet = async (
   for (const dirRel of plannedDirs) addAncestors(dirRel);
   for (const fileRel of plannedFiles.keys()) addAncestors(fileRel);
 
-  const foldedPaths = new Map<string, { kind: "file" | "dir"; rel: string }>();
+  const fold = (relPosix: string): string => relPosix.normalize("NFC").toLocaleLowerCase("en-US");
+  const foldedPaths = new Map<string, { kind: "file" | "dir"; rel: string; reserved?: boolean }>();
+  for (const reserved of reservedManifests) {
+    const parts = reserved.split("/");
+    for (let i = 1; i < parts.length; i += 1) {
+      const parent = parts.slice(0, i).join("/");
+      foldedPaths.set(fold(parent), { kind: "dir", rel: parent, reserved: true });
+    }
+    foldedPaths.set(fold(reserved), { kind: "file", rel: reserved, reserved: true });
+  }
   for (const dirRel of allPlannedDirs) {
-    const folded = dirRel.normalize("NFC").toLocaleLowerCase("en-US");
+    const folded = fold(dirRel);
     const prior = foldedPaths.get(folded);
-    if (prior && prior.rel !== dirRel) throw new ValidationError({ message: "case-insensitive path collision in Fleet import", path: dirRel });
+    if (prior && (prior.kind !== "dir" || prior.rel !== dirRel)) {
+      throw new ValidationError({ message: prior.reserved ? "Fleet skill path collides with a generated manifest" : prior.kind === "file" ? "file/directory collision in Fleet import" : "case-insensitive path collision in Fleet import", path: dirRel });
+    }
     foldedPaths.set(folded, { kind: "dir", rel: dirRel });
   }
   for (const fileRel of plannedFiles.keys()) {
-    const folded = fileRel.normalize("NFC").toLocaleLowerCase("en-US");
+    const folded = fold(fileRel);
     const prior = foldedPaths.get(folded);
-    if (prior) throw new ValidationError({ message: prior.kind === "dir" ? "file/directory collision in Fleet import" : "case-insensitive path collision in Fleet import", path: fileRel });
+    if (prior) {
+      throw new ValidationError({ message: prior.reserved ? "Fleet skill path collides with a generated manifest" : prior.kind === "dir" ? "file/directory collision in Fleet import" : "case-insensitive path collision in Fleet import", path: fileRel });
+    }
     foldedPaths.set(folded, { kind: "file", rel: fileRel });
+  }
+  // Check staged files/dirs against existing entries in the target store for case-insensitive & type collisions.
+  const checkedExistingParents = new Set<string>();
+  const existingChildrenByParent = new Map<string, Map<string, string>>();
+  const loadExistingChildren = async (parentRel: string): Promise<Map<string, string>> => {
+    if (checkedExistingParents.has(parentRel)) return existingChildrenByParent.get(parentRel)!;
+    checkedExistingParents.add(parentRel);
+    const map = new Map<string, string>();
+    const parentAbs = parentRel === "" ? storeRoot.root : path.join(storeRoot.root, ...parentRel.split("/"));
+    try {
+      const entries = await fs.readdir(parentAbs);
+      for (const name of entries) map.set(fold(name), name);
+    } catch { /* Parent does not yet exist. */ }
+    existingChildrenByParent.set(parentRel, map);
+    return map;
+  };
+  for (const rel of [...allPlannedDirs, ...plannedFiles.keys()]) {
+    const parts = rel.split("/");
+    for (let i = 0; i < parts.length; i += 1) {
+      const parentRel = parts.slice(0, i).join("/");
+      const segment = parts[i]!;
+      const existing = await loadExistingChildren(parentRel);
+      const existingName = existing.get(fold(segment));
+      if (existingName !== undefined && existingName !== segment) {
+        throw new ValidationError({ message: "case-insensitive collision with existing store path", path: rel });
+      }
+    }
   }
   for (const dirRel of allPlannedDirs) {
     const target = path.join(storeRoot.root, ...dirRel.split("/"));
@@ -281,21 +322,30 @@ export const importFromFleet = async (
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
 
+  const foldedPlannedDirs = new Map<string, string>([...allPlannedDirs].map((rel) => [fold(rel), rel]));
+  const foldedPlannedFiles = new Map<string, { rel: string; file: { bytes: Buffer; mode: number; private: boolean } }>([...plannedFiles.entries()].map(([rel, file]) => [fold(rel), { rel, file }]));
+  const caseInsensitiveHost = process.platform === "win32" || process.platform === "darwin";
+
   const existingDirectory = async (candidate: string): Promise<boolean> => {
     await storeRoot.assertContained(candidate);
     try { const info = await fs.lstat(candidate); return info.isDirectory() && !info.isSymbolicLink(); } catch { return false; }
   };
-  const willBeDirectory = async (relPosix: string): Promise<boolean> => {
+  const willBeDirectory = async (relPosix: string): Promise<string | undefined> => {
     const target = path.join(storeRoot.root, ...relPosix.split("/"));
     await storeRoot.assertContained(target);
-    if (allPlannedDirs.has(relPosix)) return true;
-    return existingDirectory(target);
+    if (allPlannedDirs.has(relPosix)) return relPosix;
+    if (caseInsensitiveHost) {
+      const foldedDir = foldedPlannedDirs.get(fold(relPosix));
+      if (foldedDir !== undefined) return foldedDir;
+    }
+    if (await existingDirectory(target)) return relPosix;
+    return undefined;
   };
   const validateVirtualSkillMd = async (dirRelPosix: string): Promise<void> => {
     const skillFileRel = `${dirRelPosix}/SKILL.md`;
     const fullSkillFile = path.join(storeRoot.root, ...skillFileRel.split("/"));
     await storeRoot.assertContained(fullSkillFile);
-    const planned = plannedFiles.get(skillFileRel);
+    const planned = plannedFiles.get(skillFileRel) ?? (caseInsensitiveHost ? foldedPlannedFiles.get(fold(skillFileRel))?.file : undefined);
     if (planned) {
       validateSkillFrontmatter(planned.bytes.toString("utf8"), fullSkillFile);
       return;
@@ -319,12 +369,11 @@ export const importFromFleet = async (
     const explicitPath = machineEntry?.path ?? sharedEntry?.path;
     let selectedRel: string | undefined;
     if (explicitPath !== undefined) {
-      if (await willBeDirectory(explicitPath)) selectedRel = explicitPath;
+      selectedRel = await willBeDirectory(explicitPath);
     } else {
       const machineRel = `machines/${machineId}/skills/${id}`;
       const sharedRel = `shared/skills/${id}`;
-      if (await willBeDirectory(machineRel)) selectedRel = machineRel;
-      else if (await willBeDirectory(sharedRel)) selectedRel = sharedRel;
+      selectedRel = (await willBeDirectory(machineRel)) ?? (await willBeDirectory(sharedRel));
     }
     if (!selectedRel) {
       throw new ValidationError({ message: "enabled Fleet skill source is missing", path: explicitPath ?? id });

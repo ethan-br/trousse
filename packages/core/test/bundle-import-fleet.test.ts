@@ -247,5 +247,25 @@ describe("portable bundles and Fleet migration", () => {
       await expect(importFromFleet(fleet, target, { machineId: "m1", privateDir })).rejects.toThrow("collision");
       await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
     });
+    // 12. Staged Fleet file cannot overwrite generated manifests, and staged files cannot collide case-insensitively with existing store files.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const target = path.join(dir, "trousse-manifest-collision");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { bad: { path: "config.json" } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({}));
+      await expect(importFromFleet(fleet, target, { machineId: "m1" })).rejects.toThrow("manifest");
+      await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
+    });
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const target = path.join(dir, "trousse-case-existing");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { demo: {} } }));
+      await writeTextFile(path.join(fleet, "shared", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: Demo\n---\n");
+      await writeTextFile(path.join(fleet, "shared", "skills", "demo", "readme.txt"), "lower");
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(target, "shared", "skills", "demo", "README.txt"), "upper");
+      await expect(importFromFleet(fleet, target, { machineId: "m1" })).rejects.toThrow("case-insensitive collision");
+      await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
+    });
   });
 });
