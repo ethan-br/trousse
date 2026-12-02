@@ -267,5 +267,37 @@ describe("portable bundles and Fleet migration", () => {
       await expect(importFromFleet(fleet, target, { machineId: "m1" })).rejects.toThrow("case-insensitive collision");
       await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
     });
+    // 13. Collision is still detected when BOTH case variants already exist in the target store.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const target = path.join(dir, "trousse-both-cases");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { demo: {} } }));
+      await writeTextFile(path.join(fleet, "shared", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: Demo\n---\n");
+      await writeTextFile(path.join(fleet, "shared", "skills", "demo", "readme.txt"), "lower");
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(target, "shared", "skills", "demo", "README.txt"), "upper");
+      await writeTextFile(path.join(target, "shared", "skills", "demo", "readme.txt"), "lower-existing");
+      const existingNames = await fs.readdir(path.join(target, "shared", "skills", "demo"));
+      if (existingNames.includes("README.txt") && existingNames.includes("readme.txt")) {
+        await expect(importFromFleet(fleet, target, { machineId: "m1" })).rejects.toThrow("case-insensitive collision");
+        await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
+      }
+    });
+    // 14. Staged lowercase skill.md is rejected regardless of platform flag.
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const target = path.join(dir, "trousse-lower-skill");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { demo: { path: "custom/demo" } } }));
+      await writeTextFile(path.join(fleet, "shared", "custom", "demo", "skill.md"), "---\nname: demo\ndescription: Lower\n---\n");
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({}));
+      const originalDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+      Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+      try {
+        await expect(importFromFleet(fleet, target, { machineId: "m1" })).rejects.toThrow("SKILL.md");
+        await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
+      } finally {
+        if (originalDescriptor) Object.defineProperty(process, "platform", originalDescriptor);
+      }
+    });
   });
 });
