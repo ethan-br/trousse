@@ -115,7 +115,7 @@ parse_release() {
   elif command -v perl >/dev/null 2>&1 && perl -MJSON::PP -e 1 >/dev/null 2>&1; then
     parse_release_perl "$json_path"
   else
-    fail "a supported JSON parser (jq, python3, node, bun, or perl with JSON::PP) is required"
+    die "a supported JSON parser (jq, python3, node, bun, or perl with JSON::PP) is required"
   fi
 }
 
