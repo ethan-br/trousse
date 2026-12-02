@@ -1,0 +1,89 @@
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { ADAPTER_IDS, type AdapterId } from "../schema";
+import { ADAPTER_REGISTRY } from "./index";
+import { findT3AntigravityTargets } from "./antigravity";
+import type { AdapterTarget, NativeEntry } from "./types";
+import { containRoot } from "../storage";
+
+export interface DiscoverOptions {
+  readonly homeDir?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+const pathFor = (platform: NodeJS.Platform): typeof path => platform === "win32" ? path.win32 : path.posix;
+
+const platformPaths = (id: AdapterId, home: string, paths: typeof path): AdapterTarget => {
+  switch (id) {
+    case "claude-code": return { id, adapter: id, config: paths.join(home, ".claude.json"), skills: paths.join(home, ".claude", "skills") };
+    case "codex": return { id, adapter: id, config: paths.join(home, ".codex", "config.toml"), skills: paths.join(home, ".codex", "skills") };
+    case "cursor": return { id, adapter: id, config: paths.join(home, ".cursor", "mcp.json"), skills: paths.join(home, ".cursor", "skills") };
+    case "opencode": return { id, adapter: id, config: paths.join(home, ".config", "opencode", "opencode.json"), skills: paths.join(home, ".config", "opencode", "skills") };
+    case "antigravity": return { id, adapter: id, config: paths.join(home, ".gemini", "config", "mcp_config.json"), skills: paths.join(home, ".gemini", "skills") };
+  }
+};
+
+export const discoverTargets = async (options: DiscoverOptions = {}): Promise<readonly AdapterTarget[]> => {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const paths = pathFor(platform);
+  const home = options.homeDir ?? env[platform === "win32" ? "USERPROFILE" : "HOME"] ?? "";
+  if (!home) return [];
+  const result: AdapterTarget[] = [];
+  for (const id of ADAPTER_IDS) result.push(platformPaths(id, home, paths));
+  const providers = await findT3AntigravityTargets(home, paths);
+  result.push(...providers);
+  // Suppress standalone Gemini only when a usable provider target exists.
+  const candidates = result.filter((target) => target.id !== "antigravity" || providers.length === 0);
+  const existing: AdapterTarget[] = [];
+  for (const target of candidates) {
+    let present = false;
+    for (const candidate of [target.config, target.skills]) {
+      try { await fs.access(candidate); present = true; break; } catch { /* Not installed here. */ }
+    }
+    if (present) existing.push(target);
+  }
+  return existing;
+};
+
+export interface ShadowMcp {
+  readonly targetId: string;
+  readonly mcpId: string;
+  readonly reason: string;
+}
+
+export const detectShadowMcps = async (
+  targets: readonly AdapterTarget[],
+  options: { readonly entriesByTarget?: ReadonlyMap<string, readonly NativeEntry[]> } = {},
+): Promise<readonly ShadowMcp[]> => {
+  const result: ShadowMcp[] = [];
+  const owners = new Map<string, string[]>();
+  const legacyEntries: ShadowMcp[] = [];
+  for (const target of targets) {
+    const adapterId = target.adapter ?? (ADAPTER_IDS as readonly string[]).find((id) => target.id.startsWith(id)) as AdapterId | undefined;
+    if (adapterId === undefined) continue;
+    const adapter = ADAPTER_REGISTRY[adapterId];
+    let entries = options.entriesByTarget?.get(target.id);
+    let legacy: readonly string[] = [];
+    if (entries === undefined) {
+      try {
+        await (await containRoot(path.dirname(target.config))).assertContained(target.config);
+        const doc = await adapter.readDocument(target.config);
+        entries = doc.readEntries();
+        legacy = doc.legacyEntries ?? [];
+      } catch { entries = []; }
+    }
+    for (const entry of entries) {
+      const targetIds = owners.get(entry.id) ?? [];
+      targetIds.push(target.id);
+      owners.set(entry.id, targetIds);
+    }
+    for (const id of legacy) legacyEntries.push({ targetId: target.id, mcpId: id, reason: "legacy OpenCode mcp.servers entry" });
+  }
+  for (const [mcpId, targetIds] of owners) if (targetIds.length > 1) {
+    for (const targetId of targetIds) result.push({ targetId, mcpId, reason: `duplicate MCP is configured in ${targetIds.length} host stores` });
+  }
+  result.push(...legacyEntries);
+  return result;
+};

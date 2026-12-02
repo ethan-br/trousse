@@ -227,6 +227,7 @@ export type MachineLocalConfig = Schema.Schema.Type<typeof MachineLocalConfig>;
 
 export const OwnershipEntry = Schema.Struct({
   id: Schema.String,
+  targetId: Schema.optional(TargetId),
   kind: Schema.Literal("skill", "mcp", "mcp-config"),
   adapter: AdapterId,
   path: Schema.String,
@@ -246,11 +247,18 @@ export const BackupEntry = Schema.Struct({
   backupPath: Schema.String,
   createdAt: Schema.String,
   reason: Schema.optional(Schema.String),
+  before: Schema.optional(Schema.Unknown),
+  after: Schema.optional(Schema.Unknown),
+  afterHash: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type BackupEntry = Schema.Schema.Type<typeof BackupEntry>;
 
 export const BackupJournal = Schema.Struct({
   version: Schema.Literal(1),
+  applicationId: Schema.optional(Schema.String),
+  status: Schema.optional(Schema.Literal("prepared", "applied", "rolling-back", "rolled-back")),
+  createdAt: Schema.optional(Schema.String),
+  roots: Schema.optional(Schema.Array(Schema.String)),
   entries: Schema.Array(BackupEntry),
 });
 export type BackupJournal = Schema.Schema.Type<typeof BackupJournal>;
