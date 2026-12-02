@@ -1,4 +1,5 @@
 import { Schema } from "effect";
+import { ValidationError } from "./errors";
 
 /* -------------------------------------------------------------------------- */
 /* Patterns                                                                   */
@@ -51,17 +52,29 @@ export type TransportMode = Schema.Schema.Type<typeof TransportMode>;
 /* -------------------------------------------------------------------------- */
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
-const UNSAFE_URL_CHARS = /[\u0000-\u0020\u007f]/;
+const UNSAFE_URL_CHARS = /[\u0000-\u0020\u007f]|\s/;
+const URL_PREFIX = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//;
 
 /**
  * Accepts `https://` URLs and loopback `http://` URLs only.
  *
  * Loopback HTTP is required for desktop MCP servers such as Figma's local
  * endpoint. Embedded credentials, fragments, whitespace and control characters
- * are always rejected.
+ * are always rejected. Validation happens on the raw string before `URL` gets a
+ * chance to repair slashless forms, drop empty fragments or accept empty
+ * userinfo.
  */
 export const isSafeUrl = (value: string): boolean => {
   if (value.length === 0 || UNSAFE_URL_CHARS.test(value)) return false;
+  if (value.includes("#")) return false;
+
+  const prefix = URL_PREFIX.exec(value);
+  if (prefix === null) return false;
+  const scheme = prefix[1]!.toLowerCase();
+  if (scheme !== "https" && scheme !== "http") return false;
+
+  const authority = value.slice(prefix[0].length).split(/[/?]/, 1)[0] ?? "";
+  if (authority === "" || authority.includes("@")) return false;
 
   let url: URL;
   try {
@@ -72,10 +85,10 @@ export const isSafeUrl = (value: string): boolean => {
 
   if (url.username !== "" || url.password !== "" || url.hash !== "") return false;
   if (url.hostname === "") return false;
+  if (url.protocol !== `${scheme}:`) return false;
 
-  if (url.protocol === "https:") return true;
-  if (url.protocol === "http:") return LOOPBACK_HOSTS.has(url.hostname.toLowerCase());
-  return false;
+  if (scheme === "https") return true;
+  return LOOPBACK_HOSTS.has(url.hostname.toLowerCase());
 };
 
 export const SafeUrl = Schema.String.pipe(
@@ -105,9 +118,7 @@ export const OAuthConfig = Schema.Struct({
 });
 export type OAuthConfig = Schema.Schema.Type<typeof OAuthConfig>;
 
-const mcpFields = {
-  enabled: Schema.optional(Schema.Boolean),
-  targets: Schema.optional(Schema.Array(AdapterId)),
+const mcpTransportFields = {
   transport: Schema.optional(TransportMode),
   command: Schema.optional(Schema.String),
   args: Schema.optional(Schema.Array(Schema.String)),
@@ -122,7 +133,16 @@ const mcpFields = {
   oauth: Schema.optional(OAuthConfig),
 };
 
-export const McpAdapterOverride = Schema.Struct(mcpFields);
+/**
+ * Per-adapter overrides cannot carry `targets`: adapter selection belongs to
+ * the base item, and a per-adapter target list would either be redundant or
+ * silently ignored. Reject it at the decode boundary instead of accepting a
+ * field that has no effect.
+ */
+export const McpAdapterOverride = Schema.Struct({
+  enabled: Schema.optional(Schema.Boolean),
+  ...mcpTransportFields,
+});
 export type McpAdapterOverride = Schema.Schema.Type<typeof McpAdapterOverride>;
 
 /**
@@ -140,7 +160,9 @@ export const McpAdapterOverrides = Schema.Struct({
 export type McpAdapterOverrides = Partial<Record<AdapterId, McpAdapterOverride>>;
 
 export const McpConfig = Schema.Struct({
-  ...mcpFields,
+  enabled: Schema.optional(Schema.Boolean),
+  targets: Schema.optional(Schema.Array(AdapterId)),
+  ...mcpTransportFields,
   overrides: Schema.optional(McpAdapterOverrides),
 });
 export type McpConfig = Schema.Schema.Type<typeof McpConfig>;
@@ -232,3 +254,41 @@ export const BackupJournal = Schema.Struct({
   entries: Schema.Array(BackupEntry),
 });
 export type BackupJournal = Schema.Schema.Type<typeof BackupJournal>;
+
+/* -------------------------------------------------------------------------- */
+/* Persisted-config decoding                                                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Effect v3 strips unknown properties unless told otherwise. Every persisted
+ * config boundary uses these options so a typo such as
+ * `overrides.cdoex.enabled` fails loudly instead of silently applying the
+ * base configuration.
+ */
+const STRICT_DECODE_OPTIONS = {
+  errors: "all",
+  onExcessProperty: "error",
+} as const;
+
+const decodeStrict = <A, I>(schema: Schema.Schema<A, I>, input: unknown, label: string): A => {
+  try {
+    return Schema.decodeUnknownSync(schema, STRICT_DECODE_OPTIONS)(input);
+  } catch (error) {
+    throw new ValidationError({
+      message: `invalid ${label}: ${error instanceof Error ? error.message : String(error)}`,
+    });
+  }
+};
+
+export const decodeScopeManifest = (input: unknown): ScopeManifest => decodeStrict(ScopeManifest, input, "scope manifest");
+
+export const decodeMachineLocalConfig = (input: unknown): MachineLocalConfig =>
+  decodeStrict(MachineLocalConfig, input, "machine config");
+
+export const decodeStoreMeta = (input: unknown): StoreMeta => decodeStrict(StoreMeta, input, "store metadata");
+
+export const decodeOwnershipState = (input: unknown): OwnershipState =>
+  decodeStrict(OwnershipState, input, "ownership state");
+
+export const decodeBackupJournal = (input: unknown): BackupJournal =>
+  decodeStrict(BackupJournal, input, "backup journal");

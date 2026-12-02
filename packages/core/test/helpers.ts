@@ -52,6 +52,14 @@ export const createStore = async (storeRoot: string, fixture: StoreFixture): Pro
   return machineId;
 };
 
+/**
+ * Directory links use junctions on Windows so the fixture works without
+ * Developer Mode or elevated symlink privileges.
+ */
+export const createDirectoryLink = async (target: string, link: string): Promise<void> => {
+  await fs.symlink(target, link, process.platform === "win32" ? "junction" : "dir");
+};
+
 /** Windows only permits symlinks with Developer Mode or elevated rights. */
 export const canCreateSymlinks = async (): Promise<boolean> => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-link-"));

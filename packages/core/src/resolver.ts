@@ -1,6 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { Schema } from "effect";
+import { parse as parseYaml } from "yaml";
 import { ValidationError } from "./errors";
 import {
   ADAPTER_IDS,
@@ -9,11 +9,11 @@ import {
   type McpAdapterOverride,
   type McpConfig,
   type ScopeManifest,
-  ScopeManifest as ScopeManifestSchema,
   type SkillConfig,
   type TransportMode,
+  decodeScopeManifest,
 } from "./schema";
-import { assertWithinRoot } from "./storage";
+import { type ContainedRoot, containRoot } from "./storage";
 
 /* -------------------------------------------------------------------------- */
 /* Layers                                                                     */
@@ -49,6 +49,33 @@ export interface MergedScope {
 const compareStrings = (left: string, right: string): number =>
   left < right ? -1 : left > right ? 1 : 0;
 
+/* -------------------------------------------------------------------------- */
+/* Transports                                                                 */
+/* -------------------------------------------------------------------------- */
+
+const REMOTE_ONLY_FIELDS = ["url", "headers", "header_refs", "bearer_env", "oauth"] as const;
+const STDIO_ONLY_FIELDS = ["command", "args", "cwd", "env", "env_refs"] as const;
+
+const isTransportMode = (value: unknown): value is TransportMode =>
+  value === "stdio" || value === "streamable-http" || value === "sse";
+
+/**
+ * Infers the transport a config fragment implies. An explicit `transport` wins;
+ * otherwise a url means remote and a command means stdio.
+ */
+const inferTransport = (config: Readonly<Record<string, unknown>>): TransportMode | undefined => {
+  if (isTransportMode(config["transport"])) return config["transport"];
+  if (config["url"] !== undefined) return "streamable-http";
+  if (config["command"] !== undefined) return "stdio";
+  return undefined;
+};
+
+/** Transport-specific fields that must not survive a switch. */
+const incompatibleFields = (from: TransportMode, to: TransportMode): readonly string[] => {
+  if (from === to) return [];
+  return to === "stdio" ? REMOTE_ONLY_FIELDS : STDIO_ONLY_FIELDS;
+};
+
 const mergeFields = <T extends object>(
   layers: readonly Layer<T>[],
 ): { config: T; sources: Record<string, SourceLayer> } => {
@@ -76,6 +103,7 @@ const mergeOverrides = (
 } => {
   const overrides: Partial<Record<AdapterId, McpAdapterOverride>> = {};
   const sources: Record<string, SourceLayer> = {};
+  const transports: Partial<Record<AdapterId, TransportMode>> = {};
   let lastSource: SourceLayer | undefined;
 
   for (const { source, value } of layers) {
@@ -84,13 +112,33 @@ const mergeOverrides = (
       const override = value.overrides[adapter];
       if (override === undefined) continue;
       const target = (overrides[adapter] ??= {}) as Record<string, unknown>;
-      for (const [field, fieldValue] of Object.entries(override as Readonly<Record<string, unknown>>)) {
+      const overrideRecord = override as Readonly<Record<string, unknown>>;
+      const previousTransport = transports[adapter];
+      const nextTransport = inferTransport(overrideRecord);
+
+      if (nextTransport !== undefined && previousTransport !== undefined && nextTransport !== previousTransport) {
+        for (const field of incompatibleFields(previousTransport, nextTransport)) {
+          const sourceKey = `overrides.${adapter}.${field}`;
+          if (sources[sourceKey] !== undefined && sources[sourceKey] !== source) {
+            delete target[field];
+            delete sources[sourceKey];
+          }
+        }
+        target["transport"] = nextTransport;
+        sources[`overrides.${adapter}.transport`] = source;
+      }
+
+      for (const [field, fieldValue] of Object.entries(overrideRecord)) {
         if (fieldValue === undefined) continue;
         target[field] = fieldValue;
         sources[`overrides.${adapter}.${field}`] = source;
-        lastSource = source;
       }
+
+      if (nextTransport !== undefined) transports[adapter] = nextTransport;
       sources[`overrides.${adapter}`] = source;
+      // Even an empty override object comes from this layer; attribution must
+      // not fall back to the shared layer.
+      lastSource = source;
     }
   }
 
@@ -104,10 +152,31 @@ const mergeSkill = (id: string, layers: readonly Layer<SkillConfig>[]): MergedSk
 
 const mergeMcp = (id: string, layers: readonly Layer<McpConfig>[]): MergedMcp => {
   const { config, sources } = mergeFields(layers);
-  const overrideMerge = mergeOverrides(layers);
+  const configRecord = config as Record<string, unknown>;
 
+  let transport: TransportMode | undefined;
+  for (const layer of layers) {
+    if (layer.value === undefined) continue;
+    const nextTransport = inferTransport(layer.value as unknown as Record<string, unknown>);
+    if (nextTransport === undefined) continue;
+
+    if (transport !== undefined && nextTransport !== transport) {
+      for (const field of incompatibleFields(transport, nextTransport)) {
+        if (sources[field] !== undefined && sources[field] !== layer.source) {
+          delete configRecord[field];
+          delete sources[field];
+        }
+      }
+      configRecord["transport"] = nextTransport;
+      sources["transport"] = layer.source;
+    }
+
+    transport = nextTransport;
+  }
+
+  const overrideMerge = mergeOverrides(layers);
   if (Object.keys(overrideMerge.overrides).length > 0) {
-    (config as Record<string, unknown>)["overrides"] = overrideMerge.overrides;
+    configRecord["overrides"] = overrideMerge.overrides;
     sources["overrides"] = overrideMerge.lastSource ?? "shared";
     Object.assign(sources, overrideMerge.sources);
   }
@@ -170,24 +239,42 @@ export type EffectiveMcp = Omit<McpConfig, "overrides" | "transport"> & {
  */
 export const resolveForAdapter = (mcp: McpConfig, adapter: AdapterId): EffectiveMcp => {
   const override = mcp.overrides?.[adapter];
-  const fields: Record<string, unknown> = {};
+  const baseRecord = mcp as Readonly<Record<string, unknown>>;
+  const overrideRecord = (override ?? {}) as Readonly<Record<string, unknown>>;
+  const baseTransport = inferTransport(baseRecord);
+  const overrideTransport = override === undefined ? undefined : inferTransport(overrideRecord);
 
-  for (const [field, value] of Object.entries(mcp as Readonly<Record<string, unknown>>)) {
+  const fields: Record<string, unknown> = {};
+  for (const [field, value] of Object.entries(baseRecord)) {
     if (field === "overrides" || field === "transport" || value === undefined) continue;
     fields[field] = value;
   }
 
+  if (
+    overrideTransport !== undefined &&
+    baseTransport !== undefined &&
+    overrideTransport !== baseTransport
+  ) {
+    for (const field of incompatibleFields(baseTransport, overrideTransport)) {
+      delete fields[field];
+    }
+  }
+
   if (override !== undefined) {
-    for (const [field, value] of Object.entries(override as Readonly<Record<string, unknown>>)) {
-      if (value === undefined) continue;
+    for (const [field, value] of Object.entries(overrideRecord)) {
+      if (field === "transport" || value === undefined) continue;
       fields[field] = value;
     }
   }
 
-  const transport =
-    override?.transport ??
-    mcp.transport ??
-    (fields["url"] === undefined ? "stdio" : "streamable-http");
+  let transport: TransportMode;
+  if (override?.transport !== undefined) {
+    transport = override.transport;
+  } else if (overrideTransport !== undefined) {
+    transport = overrideTransport;
+  } else {
+    transport = mcp.transport ?? (fields["url"] === undefined ? "stdio" : "streamable-http");
+  }
 
   return { ...fields, transport } as EffectiveMcp;
 };
@@ -224,65 +311,57 @@ const validateMcpSpec = (id: string, adapter: AdapterId, spec: EffectiveMcp): vo
 /* -------------------------------------------------------------------------- */
 
 /**
- * Parses the small YAML subset used by `SKILL.md`: `key: value` pairs and
- * `|` / `>` block scalars. Returns `null` when no frontmatter block exists.
+ * Parses the YAML frontmatter block used by `SKILL.md`. The block must be a
+ * YAML mapping whose values are all scalars; duplicate keys, sequences and
+ * non-string scalars are rejected. Returns `null` when no frontmatter block
+ * exists.
  */
 export const parseFrontmatter = (text: string): Record<string, string> | null => {
   const lines = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
-  if (lines[0]?.trim() !== "---") return null;
+  if (!/^---\s*$/.test(lines[0] ?? "")) return null;
 
-  const closing = lines.findIndex(
-    (line, index) => index > 0 && (line.trim() === "---" || line.trim() === "..."),
-  );
+  const closing = lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)\s*$/.test(line));
   if (closing === -1) return null;
 
+  const block = lines.slice(1, closing).join("\n");
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(block, { uniqueKeys: true });
+  } catch (error) {
+    throw new ValidationError({
+      message: `invalid YAML frontmatter: ${error instanceof Error ? error.message : String(error)}`,
+    });
+  }
+
+  if (parsed === null || parsed === undefined) return {};
+  if (typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ValidationError({ message: "SKILL.md frontmatter must be a YAML mapping" });
+  }
+
   const fields: Record<string, string> = {};
-  let index = 1;
-
-  while (index < closing) {
-    const line = lines[index]!;
-    const match = /^([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(line);
-    if (match === null) {
-      index += 1;
-      continue;
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof value !== "string") {
+      throw new ValidationError({
+        message: `SKILL.md frontmatter field "${key}" must be a string`,
+      });
     }
-
-    const key = match[1]!;
-    let value = match[2] ?? "";
-    index += 1;
-
-    if (/^[|>][+-]?$/.test(value.trim())) {
-      const folded = value.trim().startsWith(">");
-      const block: string[] = [];
-      while (index < closing) {
-        const next = lines[index]!;
-        if (next.trim() !== "" && !/^[ \t]/.test(next)) break;
-        block.push(next.trim());
-        index += 1;
-      }
-      value = folded ? block.join(" ").trim() : block.join("\n").trim();
-    } else {
-      value = unquote(value.trim());
-    }
-
-    fields[key] = value;
+    fields[key] = value.trim();
   }
 
   return fields;
 };
 
-const unquote = (value: string): string => {
-  if (value.length < 2) return value;
-  const first = value[0];
-  const last = value[value.length - 1];
-  if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-    return value.slice(1, -1);
-  }
-  return value;
-};
-
 export const validateSkillFrontmatter = (content: string, skillFile: string): Record<string, string> => {
-  const fields = parseFrontmatter(content);
+  let fields: Record<string, string> | null;
+  try {
+    fields = parseFrontmatter(content);
+  } catch (error) {
+    if (error instanceof ValidationError) {
+      throw new ValidationError({ message: error.message, path: skillFile, details: error.details });
+    }
+    throw error;
+  }
+
   if (fields === null) {
     throw new ValidationError({ message: "SKILL.md is missing YAML frontmatter", path: skillFile });
   }
@@ -304,8 +383,9 @@ export const validateSkillFrontmatter = (content: string, skillFile: string): Re
 /* -------------------------------------------------------------------------- */
 
 export interface ResolvedSkill extends MergedSkill {
-  readonly directory: string;
-  readonly skillFile: string;
+  /** Present only for enabled skills that passed path and frontmatter checks. */
+  readonly directory?: string;
+  readonly skillFile?: string;
 }
 
 export interface ResolvedMcp extends MergedMcp {
@@ -328,25 +408,28 @@ const isDirectory = async (candidate: string): Promise<boolean> => {
 };
 
 const resolveSkillDirectory = async (
-  storeRoot: string,
+  guard: ContainedRoot,
   machineId: string,
   id: string,
   config: SkillConfig,
 ): Promise<string> => {
   if (config.path !== undefined) {
-    const directory = path.resolve(storeRoot, config.path);
-    await assertWithinRoot(storeRoot, directory);
+    const directory = path.resolve(guard.root, config.path);
+    await guard.assertContained(directory);
     return directory;
   }
 
-  const machineDirectory = path.join(storeRoot, "machines", machineId, "skills", id);
+  const machineDirectory = path.join(guard.root, "machines", machineId, "skills", id);
+  await guard.assertContained(machineDirectory);
   if (await isDirectory(machineDirectory)) return machineDirectory;
 
-  return path.join(storeRoot, "shared", "skills", id);
+  const sharedDirectory = path.join(guard.root, "shared", "skills", id);
+  await guard.assertContained(sharedDirectory);
+  return sharedDirectory;
 };
 
-const readSkillFile = async (storeRoot: string, skillFile: string): Promise<string> => {
-  await assertWithinRoot(storeRoot, skillFile);
+const readSkillFile = async (guard: ContainedRoot, skillFile: string): Promise<string> => {
+  await guard.assertContained(skillFile);
   try {
     return await fs.readFile(skillFile, "utf8");
   } catch (error) {
@@ -370,11 +453,12 @@ const parseManifest = (raw: string, manifestPath: string): ScopeManifest => {
   }
 
   try {
-    return Schema.decodeUnknownSync(ScopeManifestSchema)(parsed);
+    return decodeScopeManifest(parsed);
   } catch (error) {
     throw new ValidationError({
-      message: `invalid scope manifest: ${error instanceof Error ? error.message : String(error)}`,
+      message: error instanceof Error ? error.message : `invalid scope manifest: ${String(error)}`,
       path: manifestPath,
+      details: error instanceof ValidationError ? error.details : undefined,
     });
   }
 };
@@ -409,17 +493,28 @@ export const resolveScope = async (storeRoot: string, machineId: string): Promis
     throw new ValidationError({ message: `invalid machine id: ${machineId}` });
   }
 
-  const shared = await loadManifest(path.join(storeRoot, "shared", "config.json"));
-  const machine = await loadManifest(path.join(storeRoot, "machines", machineId, "config.json"));
+  const guard = await containRoot(storeRoot);
+  const sharedManifest = path.join(guard.root, "shared", "config.json");
+  const machineManifest = path.join(guard.root, "machines", machineId, "config.json");
+  await guard.assertContained(sharedManifest);
+  await guard.assertContained(machineManifest);
+
+  const shared = await loadManifest(sharedManifest);
+  const machine = await loadManifest(machineManifest);
   const merged = mergeManifests(shared, machine, machineId);
 
   const skills: Record<string, ResolvedSkill> = {};
   for (const [id, item] of Object.entries(merged.skills)) {
-    const directory = await resolveSkillDirectory(storeRoot, machineId, id, item.config);
-    const skillFile = path.join(directory, "SKILL.md");
-    if (item.enabled) {
-      validateSkillFrontmatter(await readSkillFile(storeRoot, skillFile), skillFile);
+    // Disabled skills keep their manifest shape but are never resolved against
+    // the filesystem: a missing or out-of-root path must not break resolution.
+    if (!item.enabled) {
+      skills[id] = { ...item };
+      continue;
     }
+
+    const directory = await resolveSkillDirectory(guard, machineId, id, item.config);
+    const skillFile = path.join(directory, "SKILL.md");
+    validateSkillFrontmatter(await readSkillFile(guard, skillFile), skillFile);
     skills[id] = { ...item, directory, skillFile };
   }
 
@@ -440,5 +535,5 @@ export const resolveScope = async (storeRoot: string, machineId: string): Promis
     mcps[id] = { ...item, specs };
   }
 
-  return { storeRoot, machineId, skills, mcps };
+  return { storeRoot: guard.root, machineId, skills, mcps };
 };

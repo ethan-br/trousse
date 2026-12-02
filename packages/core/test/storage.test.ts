@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { StorageError } from "../src/errors";
+import { StorageError, ValidationError } from "../src/errors";
+import type { FileSnapshot, PathSnapshot } from "../src/storage";
 import {
   assertWithinRoot,
   atomicWriteFile,
@@ -9,12 +11,13 @@ import {
   canonicalJsonString,
   computeStoreRevision,
   detectSyncConflicts,
+  isPortableRelativePath,
   isSyncConflictName,
   restoreSnapshot,
   sha256Hex,
   snapshotPath,
 } from "../src/storage";
-import { canCreateSymlinks, withTempDir, writeTextFile } from "./helpers";
+import { canCreateSymlinks, createDirectoryLink, withTempDir, writeTextFile } from "./helpers";
 
 const symlinks = await canCreateSymlinks();
 
@@ -58,6 +61,74 @@ describe("atomic writes", () => {
 
       const siblings = await fs.readdir(path.dirname(target));
       expect(siblings.filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    });
+  });
+
+  test.skipIf(process.platform === "win32")("creates the temporary file with private permissions", async () => {
+    await withTempDir(async (directory) => {
+      const target = path.join(directory, "secret.json");
+      const previousUmask = process.umask(0);
+      let temporaryMode = -1;
+
+      try {
+        await atomicWriteFile(target, "secret", 0o600, {
+          rename: async (temporaryPath, targetPath) => {
+            temporaryMode = (await fs.stat(temporaryPath)).mode & 0o777;
+            await fs.rename(temporaryPath, targetPath);
+          },
+        });
+      } finally {
+        process.umask(previousUmask);
+      }
+
+      expect(temporaryMode).toBe(0o600);
+      expect((await fs.stat(target)).mode & 0o777).toBe(0o600);
+    });
+  });
+
+  test("keeps the original bytes when replacement fails", async () => {
+    await withTempDir(async (directory) => {
+      const target = path.join(directory, "locked.json");
+      await atomicWriteFile(target, "original", 0o600);
+
+      const rename = async (): Promise<void> => {
+        const error = new Error("replacement blocked") as NodeJS.ErrnoException;
+        error.code = "EPERM";
+        throw error;
+      };
+
+      await expect(
+        atomicWriteFile(target, "replacement", 0o644, { rename, retryDelaysMs: [] }),
+      ).rejects.toBeInstanceOf(StorageError);
+
+      expect(await fs.readFile(target, "utf8")).toBe("original");
+      const siblings = await fs.readdir(directory);
+      expect(siblings.filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    });
+  });
+
+  test("retries transient replacement errors without unlinking the destination", async () => {
+    await withTempDir(async (directory) => {
+      const target = path.join(directory, "retry.json");
+      await atomicWriteFile(target, "old", 0o600);
+
+      let attempts = 0;
+      const observed: string[] = [];
+      const rename = async (temporaryPath: string, targetPath: string): Promise<void> => {
+        attempts += 1;
+        observed.push(await fs.readFile(targetPath, "utf8"));
+        if (attempts < 3) {
+          const error = new Error("busy") as NodeJS.ErrnoException;
+          error.code = "EBUSY";
+          throw error;
+        }
+        await fs.rename(temporaryPath, targetPath);
+      };
+
+      await atomicWriteFile(target, "new", 0o600, { rename, retryDelaysMs: [0, 0, 0] });
+      expect(attempts).toBe(3);
+      expect(observed).toEqual(["old", "old", "old"]);
+      expect(await fs.readFile(target, "utf8")).toBe("new");
     });
   });
 });
@@ -114,6 +185,47 @@ describe("snapshots", () => {
     });
   });
 
+  test("validates every key before deleting the destination", async () => {
+    await withTempDir(async (directory) => {
+      const destination = path.join(directory, "skill");
+      const neighbour = path.join(directory, "neighbour.txt");
+      await writeTextFile(path.join(destination, "SKILL.md"), "current\n");
+      await writeTextFile(neighbour, "neighbour\n");
+
+      const file: FileSnapshot = { sha256: sha256Hex("x"), mode: 0o644, bytes: "eA==" };
+      const malformed: readonly PathSnapshot[] = [
+        { kind: "dir", files: { "../escape.txt": file }, dirs: [] },
+        { kind: "dir", files: { "nested/../../escape.txt": file }, dirs: [] },
+        { kind: "dir", files: { "/absolute.txt": file }, dirs: [] },
+        { kind: "dir", files: { "a\\b.txt": file }, dirs: [] },
+        { kind: "dir", files: { "C:/evil.txt": file }, dirs: [] },
+        { kind: "dir", files: {}, dirs: ["bad:name"] },
+        { kind: "dir", files: {}, dirs: ["a//b"] },
+        { kind: "dir", files: { "a/b.txt": file, "A/B.txt": file }, dirs: [] },
+        { kind: "dir", files: { "a/b.txt": file }, dirs: ["A/b.txt"] },
+        { kind: "dir", files: { a: file, "a/b.txt": file }, dirs: [] },
+      ];
+
+      for (const snapshot of malformed) {
+        await expect(restoreSnapshot(destination, snapshot)).rejects.toBeInstanceOf(StorageError);
+        expect(await fs.readFile(path.join(destination, "SKILL.md"), "utf8")).toBe("current\n");
+        expect(await fs.readFile(neighbour, "utf8")).toBe("neighbour\n");
+      }
+
+      expect((await fs.readdir(directory)).sort()).toEqual(["neighbour.txt", "skill"]);
+    });
+  });
+
+  test("portable relative path rules reject Windows and escaping syntax", () => {
+    for (const key of ["a", "a/b", "chapter 2.md", "nested/file.sync-conflict-20260101-120000-X.md"]) {
+      expect(isPortableRelativePath(key)).toBe(true);
+    }
+    const nul = String.fromCharCode(0);
+    for (const key of ["", "/a", "a/", "a//b", ".", "..", "a/../b", "a\\b", "C:/a", "foo:bar", `a${nul}b`]) {
+      expect(isPortableRelativePath(key)).toBe(false);
+    }
+  });
+
   test.skipIf(!symlinks)("rejects symlinks inside a tree", async () => {
     await withTempDir(async (directory) => {
       const target = path.join(directory, "skill");
@@ -162,6 +274,63 @@ describe("path safety", () => {
 
       await expect(assertWithinRoot(real, path.join(link, "nested", "file.txt"))).resolves.toBeUndefined();
       await expect(assertWithinRoot(link, path.join(real, "nested", "file.txt"))).resolves.toBeUndefined();
+    });
+  });
+
+  test("rejects a link at an intermediate directory (junction on Windows)", async () => {
+    await withTempDir(async (directory) => {
+      const root = path.join(directory, "store");
+      const outside = path.join(directory, "outside");
+      await fs.mkdir(root, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+
+      try {
+        await createDirectoryLink(outside, path.join(root, "shared"));
+      } catch {
+        return;
+      }
+      await expect(assertWithinRoot(root, path.join(root, "shared", "config.json"))).rejects.toBeInstanceOf(
+        StorageError,
+      );
+    });
+  });
+
+  test.skipIf(process.platform !== "win32")("rejects a Windows junction at a managed path", async () => {
+    await withTempDir(async (directory) => {
+      const root = path.join(directory, "store");
+      const outside = path.join(directory, "outside");
+      await fs.mkdir(root, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+      await fs.symlink(outside, path.join(root, "machines"), "junction");
+
+      await expect(assertWithinRoot(root, path.join(root, "machines", "m1", "config.json"))).rejects.toBeInstanceOf(
+        StorageError,
+      );
+    });
+  });
+
+  test.skipIf(!symlinks)("rejects a dangling link", async () => {
+    await withTempDir(async (directory) => {
+      const root = path.join(directory, "store");
+      await fs.mkdir(root, { recursive: true });
+      await fs.symlink(path.join(directory, "missing"), path.join(root, "shared"), "dir");
+
+      await expect(assertWithinRoot(root, path.join(root, "shared", "config.json"))).rejects.toBeInstanceOf(
+        StorageError,
+      );
+    });
+  });
+
+  test.skipIf(process.platform !== "win32")("rejects another drive root and accepts case variants", async () => {
+    await withTempDir(async (directory) => {
+      await fs.mkdir(path.join(directory, "store"), { recursive: true });
+
+      await expect(assertWithinRoot("C:\\trousse-store", "D:\\outside\\config.json")).rejects.toBeInstanceOf(
+        StorageError,
+      );
+      await expect(
+        assertWithinRoot(path.join(directory, "Store"), path.join(directory, "store", "nested", "file.txt")),
+      ).resolves.toBeUndefined();
     });
   });
 });
@@ -215,20 +384,76 @@ describe("store revision", () => {
       expect(await computeStoreRevision(storeRoot, "m1")).toBe(before);
     });
   });
+
+  test("keeps ordinary numbered assets in the revision", async () => {
+    await withTempDir(async (directory) => {
+      const storeRoot = path.join(directory, "store");
+      await seedStore(storeRoot);
+      const asset = path.join(storeRoot, "shared", "skills", "writing", "chapter 2.md");
+
+      await writeTextFile(asset, "first draft\n");
+      expect(isSyncConflictName("chapter 2.md")).toBe(false);
+      const before = await computeStoreRevision(storeRoot, "m1");
+      expect(await detectSyncConflicts(storeRoot)).toEqual([]);
+
+      await writeTextFile(asset, "second draft\n");
+      expect(await computeStoreRevision(storeRoot, "m1")).not.toBe(before);
+    });
+  });
+
+  test("rejects an invalid machine id before touching the filesystem", async () => {
+    await withTempDir(async (directory) => {
+      const storeRoot = path.join(directory, "store");
+      await seedStore(storeRoot);
+      await expect(computeStoreRevision(storeRoot, "../outside")).rejects.toBeInstanceOf(ValidationError);
+    });
+  });
+
+  test("rejects links at the scope root", async () => {
+    await withTempDir(async (directory) => {
+      const storeRoot = path.join(directory, "store");
+      const outside = path.join(directory, "outside");
+      await seedStore(storeRoot);
+      await fs.mkdir(outside, { recursive: true });
+      await fs.rm(path.join(storeRoot, "shared"), { recursive: true, force: true });
+
+      try {
+        await createDirectoryLink(outside, path.join(storeRoot, "shared"));
+      } catch {
+        return;
+      }
+
+      await expect(computeStoreRevision(storeRoot)).rejects.toBeInstanceOf(StorageError);
+    });
+  });
 });
 
 describe("sync conflicts", () => {
-  test("recognises conflict file names", () => {
-    for (const name of [
+  test("recognises only unambiguous conflict file names", () => {
+    const hostname = os.hostname();
+    const conflicts = [
       "notes.sync-conflict-20260101-120000-ABCDEF.md",
       "report (conflicted copy 2026-01-01).md",
-      "plan - Copy.md",
-      "plan - Copy (2).md",
-      "plan 2.md",
-    ]) {
+      "report (Alice's conflicted copy 2026-01-01).md",
+      "Copy of notes.md",
+      "notes-conflict-20260101.md",
+    ];
+    if (hostname !== "") conflicts.push(`notes-${hostname}.md`);
+
+    for (const name of conflicts) {
       expect(isSyncConflictName(name)).toBe(true);
     }
-    for (const name of ["notes.md", "config.json", "copy.md", "plan.md"]) {
+    for (const name of [
+      "notes.md",
+      "config.json",
+      "copy.md",
+      "plan.md",
+      "chapter 2.md",
+      "plan 2.md",
+      "plan - Copy.md",
+      "plan - Copy (2).md",
+      "chapter (1).md",
+    ]) {
       expect(isSyncConflictName(name)).toBe(false);
     }
   });
@@ -238,14 +463,13 @@ describe("sync conflicts", () => {
       const storeRoot = path.join(directory, "store");
       await writeTextFile(path.join(storeRoot, "shared", "notes.sync-conflict-20260101-120000-ABCDEF.md"), "x");
       await writeTextFile(path.join(storeRoot, "shared", "report (conflicted copy).md"), "x");
-      await writeTextFile(path.join(storeRoot, "machines", "m1", "plan - Copy.md"), "x");
-      await writeTextFile(path.join(storeRoot, "machines", "m1", "plan 2.md"), "x");
+      await writeTextFile(path.join(storeRoot, "machines", "m1", "Copy of plan.md"), "x");
+      await writeTextFile(path.join(storeRoot, "machines", "m1", "chapter 2.md"), "x");
       await writeTextFile(path.join(storeRoot, "shared", "readme.md"), "ok");
       await writeTextFile(path.join(storeRoot, ".git", "ignored.sync-conflict-x.md"), "ignored");
 
       expect(await detectSyncConflicts(storeRoot)).toEqual([
-        "machines/m1/plan - Copy.md",
-        "machines/m1/plan 2.md",
+        "machines/m1/Copy of plan.md",
         "shared/notes.sync-conflict-20260101-120000-ABCDEF.md",
         "shared/report (conflicted copy).md",
       ]);

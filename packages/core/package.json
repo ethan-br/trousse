@@ -8,6 +8,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "effect": "^3.22.5"
+    "effect": "^3.22.5",
+    "yaml": "^2.9.1"
   }
 }

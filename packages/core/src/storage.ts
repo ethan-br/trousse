@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { constants as fsConstants, promises as fs } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { StorageError, ValidationError } from "./errors";
+import { ID_PATTERN } from "./schema";
 
 /* -------------------------------------------------------------------------- */
 /* Path safety                                                                */
@@ -35,23 +37,97 @@ export const canonicalizePath = async (input: string): Promise<string> => {
   }
 };
 
-const isWithinCanonical = (root: string, target: string): boolean =>
-  target === root || target.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`);
+/**
+ * A configured managed root plus its canonical spelling. The configured
+ * spelling is used to build paths (so callers keep the macOS `/var` alias they
+ * passed in) while the canonical root anchors every containment walk.
+ */
+export interface ContainedRoot {
+  /** Absolute configured root, without resolving symlinked ancestors. */
+  readonly root: string;
+  /** Fully canonical root used to walk and validate descendants. */
+  readonly canonicalRoot: string;
+  readonly assertContained: (target: string) => Promise<void>;
+}
+
+const escapesRoot = (relative: string): boolean =>
+  relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+
+const linkError = (target: string, linkPath: string): StorageError =>
+  new StorageError({
+    message: `managed path contains a symbolic link or junction: ${linkPath}`,
+    path: target,
+  });
 
 /**
- * Ensures `target` resolves inside `root`, rejecting `..` traversal and symlink
- * escapes. Both paths are canonicalized first, so existing symlinked parents
- * (macOS temporary directories, for example) are tolerated.
+ * Walks every segment from the canonical root down to `target` with `lstat`,
+ * rejecting symlinks and junctions (including dangling ones) before any caller
+ * opens or walks the path. Symlinked ancestors *above* the configured root are
+ * tolerated because the root itself was canonicalized first; this is what keeps
+ * macOS `/var` -> `/private/var` working.
+ */
+const assertDescendant = async (
+  canonicalRoot: string,
+  configuredRoot: string,
+  target: string,
+): Promise<void> => {
+  const resolvedTarget = path.resolve(target);
+  let relative = path.relative(configuredRoot, resolvedTarget);
+  if (escapesRoot(relative)) {
+    // The target may be spelled through an alias of the root itself (macOS
+    // `/var` -> `/private/var`). Canonicalize that spelling and re-check; links
+    // *inside* the configured root are still caught by the walk below.
+    const canonicalTarget = await canonicalizePath(resolvedTarget);
+    relative = path.relative(canonicalRoot, canonicalTarget);
+    if (escapesRoot(relative)) {
+      throw new StorageError({ message: `path escapes managed root: ${target}`, path: target });
+    }
+  }
+
+  if (relative === "") return;
+
+  let current = canonicalRoot;
+  for (const segment of relative.split(path.sep)) {
+    if (segment === "" || segment === "." || segment === "..") {
+      throw new StorageError({ message: `path escapes managed root: ${target}`, path: target });
+    }
+    current = path.join(current, segment);
+
+    let stats;
+    try {
+      stats = await fs.lstat(current);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return;
+      throw new StorageError({ message: "failed to inspect managed path", path: current, cause: error });
+    }
+
+    if (stats.isSymbolicLink()) throw linkError(target, current);
+  }
+};
+
+/**
+ * Canonicalizes a configured root once. Public entry points reuse the returned
+ * guard for every descendant check instead of canonicalizing each path again.
+ */
+export const containRoot = async (root: string): Promise<ContainedRoot> => {
+  const configuredRoot = path.resolve(root);
+  const canonicalRoot = await canonicalizePath(configuredRoot);
+  return {
+    root: configuredRoot,
+    canonicalRoot,
+    assertContained: (target: string) => assertDescendant(canonicalRoot, configuredRoot, target),
+  };
+};
+
+/**
+ * Ensures `target` resolves inside `root`, rejecting `..` traversal, symlink
+ * escapes and links at any intermediate segment. Existing symlinked parents
+ * above the root (macOS temporary directories, for example) are tolerated.
  */
 export const assertWithinRoot = async (root: string, target: string): Promise<void> => {
-  const canonicalRoot = await canonicalizePath(root);
-  const canonicalTarget = await canonicalizePath(target);
-  if (!isWithinCanonical(canonicalRoot, canonicalTarget)) {
-    throw new StorageError({
-      message: `path escapes managed root: ${target}`,
-      path: target,
-    });
-  }
+  const guard = await containRoot(root);
+  await guard.assertContained(target);
 };
 
 /* -------------------------------------------------------------------------- */
@@ -203,6 +279,68 @@ export const snapshotPath = async (targetPath: string): Promise<PathSnapshot | n
   }
 };
 
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Snapshot keys must be portable relative paths: forward slashes only, no empty
+ * or dot segments, no drive letters or colons, and no control characters. This
+ * is deliberately stricter than either POSIX or Windows so a snapshot created
+ * on one platform cannot escape the destination on another.
+ */
+export const isPortableRelativePath = (value: string): boolean => {
+  if (value.length === 0) return false;
+  if (value.includes("\\") || value.includes(":") || CONTROL_CHARS.test(value)) return false;
+  if (value.startsWith("/") || value.endsWith("/")) return false;
+  for (const segment of value.split("/")) {
+    if (segment === "" || segment === "." || segment === "..") return false;
+  }
+  return true;
+};
+
+const validateSnapshotEntry = (key: string, kind: string): void => {
+  if (!isPortableRelativePath(key)) {
+    throw new StorageError({ message: `unsafe ${kind} path in snapshot: ${key}`, path: key });
+  }
+};
+
+/**
+ * Validates every snapshot key (case-insensitively, so Windows and macOS
+ * aliases cannot collide) before the destination is touched.
+ */
+const validateSnapshotTree = (snapshot: Extract<PathSnapshot, { kind: "dir" }>): void => {
+  const seen = new Map<string, { readonly kind: "dir" | "file"; readonly key: string }>();
+
+  const register = (key: string, kind: "dir" | "file"): void => {
+    validateSnapshotEntry(key, kind);
+    const normalized = key.toLowerCase();
+    const previous = seen.get(normalized);
+    if (previous !== undefined) {
+      throw new StorageError({
+        message: `snapshot ${kind} path collides with ${previous.kind} ${previous.key}: ${key}`,
+        path: key,
+      });
+    }
+    seen.set(normalized, { kind, key });
+  };
+
+  for (const dir of snapshot.dirs) register(dir, "dir");
+  for (const file of Object.keys(snapshot.files)) register(file, "file");
+
+  // A file cannot also be an ancestor directory of another entry.
+  for (const [normalized, entry] of seen) {
+    const segments = normalized.split("/");
+    for (let index = 1; index < segments.length; index += 1) {
+      const parent = seen.get(segments.slice(0, index).join("/"));
+      if (parent?.kind === "file") {
+        throw new StorageError({
+          message: `snapshot ${entry.kind} path ${entry.key} is nested under file ${parent.key}`,
+          path: entry.key,
+        });
+      }
+    }
+  }
+};
+
 const removeIfPresent = async (targetPath: string): Promise<void> => {
   try {
     await fs.rm(targetPath, { recursive: true, force: true });
@@ -213,13 +351,16 @@ const removeIfPresent = async (targetPath: string): Promise<void> => {
 
 /**
  * Restores a snapshot. A `null` snapshot means "this path must not exist", so
- * any current file or directory at `targetPath` is removed.
+ * any current file or directory at `targetPath` is removed. Directory
+ * snapshots are validated in full before the destination is modified.
  */
 export const restoreSnapshot = async (targetPath: string, snapshot: PathSnapshot | null): Promise<void> => {
   if (snapshot === null) {
     await removeIfPresent(targetPath);
     return;
   }
+
+  if (snapshot.kind === "dir") validateSnapshotTree(snapshot);
 
   await removeIfPresent(targetPath);
 
@@ -251,40 +392,78 @@ export const restoreSnapshot = async (targetPath: string, snapshot: PathSnapshot
 /* Atomic writes                                                              */
 /* -------------------------------------------------------------------------- */
 
-const renameOverExisting = async (temporaryPath: string, targetPath: string): Promise<void> => {
-  try {
-    await fs.rename(temporaryPath, targetPath);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (process.platform === "win32" && (code === "EEXIST" || code === "EPERM" || code === "EACCES")) {
-      await fs.rm(targetPath, { force: true });
-      await fs.rename(temporaryPath, targetPath);
+const TRANSIENT_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const DEFAULT_RENAME_DELAYS_MS: readonly number[] = [10, 25, 50];
+
+export interface AtomicWriteOptions {
+  /** Injectable rename for tests and fault injection. */
+  readonly rename?: (temporaryPath: string, targetPath: string) => Promise<void>;
+  /** Backoff between transient rename retries. Empty disables retrying. */
+  readonly retryDelaysMs?: readonly number[];
+}
+
+const renameWithRetry = async (
+  temporaryPath: string,
+  targetPath: string,
+  rename: (from: string, to: string) => Promise<void>,
+  delays: readonly number[],
+): Promise<void> => {
+  let attempt = 0;
+  for (;;) {
+    try {
+      await rename(temporaryPath, targetPath);
       return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (!TRANSIENT_RENAME_CODES.has(code) || attempt >= delays.length) throw error;
+      const delay = delays[attempt]!;
+      attempt += 1;
+      await new Promise<void>((resolve) => setTimeout(resolve, delay));
     }
-    throw error;
   }
 };
 
 /**
  * Writes through a sibling temporary file and renames into place, so readers
- * never observe a partially written file. POSIX modes are not applied on
- * Windows, where `chmod` has no meaningful equivalent.
+ * never observe a partially written file. The temporary file is created
+ * exclusively with `0600` before any bytes are written, then widened to the
+ * requested mode just before the rename. Replacement never unlinks the
+ * destination: if the rename cannot complete, the old bytes remain in place.
+ * POSIX modes are not applied on Windows, where `chmod` has no meaningful
+ * equivalent.
  */
 export const atomicWriteFile = async (
   targetPath: string,
   content: string | Uint8Array,
   mode = 0o644,
+  options: AtomicWriteOptions = {},
 ): Promise<void> => {
   const directory = path.dirname(targetPath);
   const temporaryPath = path.join(directory, `.${path.basename(targetPath)}.${randomUUID()}.tmp`);
 
   try {
     await fs.mkdir(directory, { recursive: true });
-    await fs.writeFile(temporaryPath, content);
-    if (process.platform !== "win32") {
-      await fs.chmod(temporaryPath, mode);
+    const handle = await fs.open(
+      temporaryPath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+      0o600,
+    );
+    try {
+      await handle.writeFile(content);
+      await handle.sync();
+      if (process.platform !== "win32" && mode !== 0o600) {
+        await handle.chmod(mode);
+      }
+    } finally {
+      await handle.close();
     }
-    await renameOverExisting(temporaryPath, targetPath);
+
+    await renameWithRetry(
+      temporaryPath,
+      targetPath,
+      options.rename ?? fs.rename,
+      options.retryDelaysMs ?? DEFAULT_RENAME_DELAYS_MS,
+    );
   } catch (error) {
     await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
     throw new StorageError({ message: "failed to write file atomically", path: targetPath, cause: error });
@@ -297,21 +476,36 @@ export const atomicWriteFile = async (
 
 const IGNORED_DIRECTORIES = new Set([".git", "node_modules"]);
 
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const HOSTNAME = os.hostname();
+
+/**
+ * Only unambiguous sync-engine markers. Ordinary assets such as
+ * `chapter 2.md` or `plan - Copy.md` must stay in the revision; only names
+ * that a sync engine documents itself are treated as conflicts.
+ */
 const SYNC_CONFLICT_PATTERNS: readonly RegExp[] = [
-  /\.sync-conflict-[^/]*$/i, // Syncthing
-  /conflicted copy/i, // Dropbox
-  /- copy(?: \(\d+\))?(?:\.[^./]+)?$/i, // OneDrive
-  / \d+\.[^./]+$/, // iCloud duplicate
+  /\.sync-conflict-\d{8}-\d{6}[^/]*$/i, // Syncthing
+  /\([^)]*conflicted copy[^)]*\)/i, // Dropbox / Nextcloud / ownCloud
+  /\(conflicted copy \d{4}-\d{2}-\d{2}/i, // Nextcloud / ownCloud
+  /^copy of /i, // OneDrive "Copy of ..." duplicate
+  /-conflict-/i, // OneDrive conflict marker
+  ...(HOSTNAME === ""
+    ? []
+    : [new RegExp(`-${escapeRegExp(HOSTNAME)}(?:\\.|$)`, "i")]), // OneDrive hostname suffix
 ];
 
 export const isSyncConflictName = (name: string): boolean =>
   SYNC_CONFLICT_PATTERNS.some((pattern) => pattern.test(name));
 
 const collectFiles = async (
+  guard: ContainedRoot,
   root: string,
   options: { readonly skipConflicts: boolean },
 ): Promise<string[]> => {
   const files: string[] = [];
+  await guard.assertContained(root);
 
   const walk = async (directory: string, relative: string): Promise<void> => {
     let entries;
@@ -324,9 +518,10 @@ const collectFiles = async (
     entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
 
     for (const entry of entries) {
-      if (IGNORED_DIRECTORIES.has(entry.name) || entry.isSymbolicLink()) continue;
+      if (IGNORED_DIRECTORIES.has(entry.name)) continue;
       const entryRelative = relative === "" ? entry.name : `${relative}/${entry.name}`;
       const entryPath = path.join(directory, entry.name);
+      await guard.assertContained(entryPath);
 
       if (entry.isDirectory()) {
         await walk(entryPath, entryRelative);
@@ -344,17 +539,24 @@ const collectFiles = async (
 
 /**
  * Deterministic revision over the shared layer and, optionally, one machine
- * layer. Git metadata and sync conflict copies never influence the result.
+ * layer. Git metadata and unambiguous sync conflict copies never influence the
+ * result; ordinary assets always do.
  */
 export const computeStoreRevision = async (storeRoot: string, machineId?: string): Promise<string> => {
+  if (machineId !== undefined && !ID_PATTERN.test(machineId)) {
+    throw new ValidationError({ message: `invalid machine id: ${machineId}` });
+  }
+
+  const guard = await containRoot(storeRoot);
   const scopes = machineId === undefined ? ["shared"] : ["shared", `machines/${machineId}`];
   const hash = createHash("sha256");
 
   for (const scope of scopes) {
-    const scopeRoot = path.join(storeRoot, ...scope.split("/"));
-    const files = await collectFiles(scopeRoot, { skipConflicts: true });
+    const scopeRoot = path.join(guard.root, ...scope.split("/"));
+    const files = await collectFiles(guard, scopeRoot, { skipConflicts: true });
     for (const relative of files) {
       const absolute = path.join(scopeRoot, ...relative.split("/"));
+      await guard.assertContained(absolute);
       let bytes: Uint8Array;
       try {
         bytes = await fs.readFile(absolute);
@@ -375,10 +577,11 @@ export const computeStoreRevision = async (storeRoot: string, machineId?: string
 };
 
 /**
- * Finds files created by Syncthing, Dropbox, iCloud or OneDrive when they could
- * not reconcile conflicting edits. `apply` refuses to run while these exist.
+ * Finds files created by Syncthing, Dropbox or OneDrive when they could not
+ * reconcile conflicting edits. `apply` refuses to run while these exist.
  */
 export const detectSyncConflicts = async (storeRoot: string): Promise<readonly string[]> => {
-  const files = await collectFiles(storeRoot, { skipConflicts: false });
+  const guard = await containRoot(storeRoot);
+  const files = await collectFiles(guard, guard.root, { skipConflicts: false });
   return files.filter((relative) => isSyncConflictName(path.basename(relative))).sort();
 };

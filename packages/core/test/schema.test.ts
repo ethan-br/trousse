@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Schema } from "effect";
+import { ValidationError } from "../src/errors";
 import {
   AdapterId,
   AuthMode,
@@ -16,6 +17,11 @@ import {
   StoreMeta,
   SyncModeConfig,
   TargetId,
+  decodeBackupJournal,
+  decodeMachineLocalConfig,
+  decodeOwnershipState,
+  decodeScopeManifest,
+  decodeStoreMeta,
   isSafeUrl,
 } from "../src/schema";
 
@@ -118,6 +124,37 @@ describe("URL validation", () => {
     ]) {
       expect(isSafeUrl(url)).toBe(false);
     }
+  });
+
+  test("rejects empty userinfo, empty fragments and slashless forms before normalization", () => {
+    const invalid = [
+      "https://@example.com",
+      "https://:@example.com",
+      "https://example.com/mcp#",
+      "https:example.com",
+      "https:/example.com",
+      "https:example.com/mcp",
+      "http://@localhost",
+      "https://example.com/mcp?x=1#",
+    ];
+    for (const url of invalid) {
+      expect(isSafeUrl(url)).toBe(false);
+      expect(() => Schema.decodeUnknownSync(SafeUrl)(url)).toThrow();
+    }
+  });
+
+  test("rejects control characters independently of whitespace", () => {
+    const controls = [0x00, 0x01, 0x07, 0x0b, 0x1f, 0x7f];
+    for (const code of controls) {
+      expect(isSafeUrl(`https://example.com/mcp${String.fromCharCode(code)}`)).toBe(false);
+    }
+    expect(isSafeUrl("https://example.com/mcp\t?x=1")).toBe(false);
+  });
+
+  test("preserves valid query parameters", () => {
+    const url = "https://mcp.example.com:8443/sse?token=abc%20123&region=eu&flag";
+    expect(isSafeUrl(url)).toBe(true);
+    expect(Schema.decodeUnknownSync(SafeUrl)(url)).toBe(url);
   });
 });
 
@@ -224,5 +261,79 @@ describe("store and machine config", () => {
         proxyPort: 70000,
       }),
     ).toThrow();
+  });
+});
+
+describe("strict persisted decoding", () => {
+  test("rejects unknown root, nested and override keys", () => {
+    expect(() => decodeScopeManifest({ skills: {}, mcps: {}, extra: true })).toThrow(ValidationError);
+    expect(() =>
+      decodeScopeManifest({ mcps: { tool: { command: "x", unexpected: true } } }),
+    ).toThrow(ValidationError);
+    expect(() =>
+      decodeScopeManifest({ skills: { writing: { enabled: true, unexpected: true } } }),
+    ).toThrow(ValidationError);
+    expect(() =>
+      decodeScopeManifest({ mcps: { tool: { command: "x", overrides: { cdoex: { enabled: false } } } } }),
+    ).toThrow(ValidationError);
+  });
+
+  test("rejects per-adapter targets instead of silently ignoring them", () => {
+    expect(() =>
+      decodeScopeManifest({
+        mcps: { tool: { command: "x", overrides: { codex: { targets: ["codex"] } } } },
+      }),
+    ).toThrow(ValidationError);
+  });
+
+  test("rejects unknown machine, store, ownership and backup keys", () => {
+    expect(() =>
+      decodeMachineLocalConfig({
+        machine: "m1",
+        sync: { mode: "folder", storePath: "/x" },
+        targets: {},
+        extra: true,
+      }),
+    ).toThrow(ValidationError);
+    expect(() =>
+      decodeMachineLocalConfig({
+        machine: "m1",
+        sync: { mode: "folder", storePath: "/x", unexpected: true },
+        targets: {},
+      }),
+    ).toThrow(ValidationError);
+    expect(() => decodeStoreMeta({ version: 1, storeId: "s", createdAt: "now", extra: true })).toThrow(
+      ValidationError,
+    );
+    expect(() => decodeOwnershipState({ version: 1, entries: [], extra: true })).toThrow(ValidationError);
+    expect(() =>
+      decodeOwnershipState({
+        version: 1,
+        entries: [
+          {
+            id: "x",
+            kind: "skill",
+            adapter: "codex",
+            path: "/x",
+            installedAt: "now",
+            extra: true,
+          },
+        ],
+      }),
+    ).toThrow(ValidationError);
+    expect(() => decodeBackupJournal({ version: 1, entries: [], extra: true })).toThrow(ValidationError);
+  });
+
+  test("still accepts valid persisted values", () => {
+    expect(decodeScopeManifest({ skills: {}, mcps: {} })).toEqual({ skills: {}, mcps: {} });
+    expect(
+      decodeStoreMeta({ version: 1, storeId: "s", createdAt: "now" }).storeId,
+    ).toBe("s");
+    expect(
+      decodeBackupJournal({
+        version: 1,
+        entries: [{ originalPath: "/a", backupPath: "/b", createdAt: "now" }],
+      }).entries,
+    ).toHaveLength(1);
   });
 });
