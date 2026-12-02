@@ -7,7 +7,7 @@ import type { RefreshLease } from "@trousse/proxy";
 import { HubPeerClient, type HubPeerClientOptions } from "@trousse/sync";
 import type { VaultApi } from "@trousse/proxy";
 
-export interface DaemonOptions extends Omit<HttpProxyOptions, "loopbackToken"> { readonly stateDir: string; readonly proxyToken?: string; readonly hub?: HubPeerClientOptions; readonly engineContext?: EngineContext; readonly beforeStart?: () => Promise<void>; readonly afterProxyBind?: () => Promise<void>; readonly afterStop?: () => Promise<void>; readonly protectStateFile?: (path: string) => Promise<void>; readonly drainTimeoutMs?: number }
+export interface DaemonOptions extends Omit<HttpProxyOptions, "loopbackToken"> { readonly stateDir: string; readonly proxyToken?: string; readonly hub?: HubPeerClientOptions; readonly engineContext?: EngineContext; readonly beforeStart?: () => Promise<void>; readonly afterStop?: () => Promise<void>; readonly protectStateFile?: (path: string) => Promise<void>; readonly drainTimeoutMs?: number; readonly readProxyEndpoint?: typeof readProxyEndpoint; readonly startHttpProxy?: typeof startHttpProxy; readonly writeProxyEndpoint?: typeof writeProxyEndpoint }
 export interface DaemonHandle { readonly port: number; readonly proxyToken: string; readonly statePath: string; stop(): Promise<void> }
 export const protectWindowsState = async (dirPath: string): Promise<void> => {
   await protectStateDirectory(dirPath);
@@ -57,24 +57,23 @@ export class TrousseDaemon {
         this.peerClient.start();
       }
       const refreshLease = this.peerClient ? createHubRefreshLease(this.peerClient, this.options.vault) : this.options.refreshLease;
-      const launch = (proxyPort: number, loopbackToken: string) => startHttpProxy({ ...this.options, refreshLease, proxyPort, loopbackToken });
+      const readEndpoint = this.options.readProxyEndpoint ?? readProxyEndpoint;
+      const startProxy = this.options.startHttpProxy ?? startHttpProxy;
+      const writeEndpoint = this.options.writeProxyEndpoint ?? writeProxyEndpoint;
+      const launch = (proxyPort: number, loopbackToken: string) => startProxy({ ...this.options, refreshLease, proxyPort, loopbackToken });
       let proxyToken = "";
       let port = 0;
       // Read, bind, and persist under one state lock. startHttpProxy either
       // listens or throws, so a failed port never replaces the saved endpoint.
       await withStateLock(this.options.stateDir, async () => {
-        const stored = await readProxyEndpoint(this.options.stateDir);
+        const stored = await readEndpoint(this.options.stateDir);
         proxyToken = explicitToken ?? stored?.proxyToken ?? randomBytes(32).toString("base64url");
         const bindPort = explicitPort !== undefined ? explicitPort : stored?.port ?? 0;
         server = launch(bindPort, proxyToken);
         port = server.port ?? bindPort;
-        if (this.options.afterProxyBind) {
-          try { await this.options.afterProxyBind(); }
-          catch (error) { await server.stop(true).catch(() => undefined); server = undefined; throw error; }
-        }
         if (explicitPort === 0 && stored) return;
         if (port > 0 && (!stored || stored.port !== port || stored.proxyToken !== proxyToken)) {
-          try { await writeProxyEndpoint(this.options.stateDir, { port, proxyToken }); }
+          try { await writeEndpoint(this.options.stateDir, { port, proxyToken }); }
           catch (error) { await server.stop(true).catch(() => undefined); server = undefined; throw error; }
         }
       });

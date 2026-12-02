@@ -283,7 +283,7 @@ describe("plan apply rollback wiring", () => {
       const child = Bun.spawn([process.execPath, "-e", code], { cwd: directory, stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
       expect(exitCode, stderr).toBe(0);
-      expect(stdout).toBe(path.join(directory, "codex-dir"));
+      expect(stdout).toBe(await fs.realpath(path.join(directory, "codex-dir")));
     });
   });
 
