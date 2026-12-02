@@ -190,13 +190,31 @@ export const importFromFleet = async (
     if (sharedEntry?.enabled !== undefined) return sharedEntry.enabled;
     return true;
   };
+  const pathExists = async (candidate: string): Promise<boolean> => {
+    try { await fs.lstat(candidate); return true; } catch { return false; }
+  };
+  const effectiveSkillPath = async (id: string): Promise<string | undefined> => {
+    const machineEntry = machineConfig.skills?.[id];
+    const sharedEntry = sharedConfig.skills?.[id];
+    if (machineEntry?.path !== undefined) return machineEntry.path;
+    if (machineEntry !== undefined) {
+      if (await pathExists(path.join(machineSource, "skills", id)) || (privateRoot !== undefined && await pathExists(path.join(privateRoot.root, "skills", id)))) {
+        return `machines/${machineId}/skills/${id}`;
+      }
+      if (sharedEntry === undefined) return `machines/${machineId}/skills/${id}`;
+    }
+    if (sharedEntry?.path !== undefined) return sharedEntry.path;
+    if (sharedEntry !== undefined) return `shared/skills/${id}`;
+    return undefined;
+  };
   for (const [scopeRoot, prefix, manifest] of [[sharedBase, "shared", sharedConfig], [machineSource, `machines/${machineId}`, machineFleetConfig]] as const) {
     for (const [id, skill] of Object.entries(manifest.skills ?? {})) {
       if (skill.path && path.posix.relative(prefix, skill.path) !== `skills/${id}`) continue;
       if (prefix !== "shared" && privateConfig?.skills?.[id]?.path !== undefined) continue;
+      const storePath = `${prefix}/skills/${id}`;
       const sourceSkills = path.join(scopeRoot, "skills", id);
       const destinationSkills = path.join(storeRoot.root, prefix, "skills", id);
-      const required = effectiveSkillEnabled(id);
+      const required = effectiveSkillEnabled(id) && (await effectiveSkillPath(id)) === storePath;
       const present = await preflightSkillCopy(sourceRoot.root, sourceSkills, storeRoot.root, destinationSkills, required);
       if (present && required) {
         try { await fs.access(path.join(sourceSkills, "SKILL.md")); }
@@ -214,7 +232,7 @@ export const importFromFleet = async (
       if (!isPortableRelativePath(relative)) throw new ValidationError({ message: "Fleet skill path is outside its scope", path: skill.path });
       const source = path.join(scopeRoot, ...relative.split("/"));
       const destination = path.join(storeRoot.root, ...skill.path.split("/"));
-      const required = effectiveSkillEnabled(id);
+      const required = effectiveSkillEnabled(id) && (await effectiveSkillPath(id)) === skill.path;
       const present = await preflightSkillCopy(sourceRoot.root, source, storeRoot.root, destination, required);
       if (present) customSkillCopies.push({ source, destination });
     }
@@ -226,7 +244,7 @@ export const importFromFleet = async (
     if (!isPortableRelativePath(relative)) throw new ValidationError({ message: "private Fleet skill path is outside its scope", path: skill.path });
     const source = path.join(privateRoot.root, ...relative.split("/"));
     const destination = path.join(storeRoot.root, ...skill.path.split("/"));
-    const required = effectiveSkillEnabled(id);
+    const required = effectiveSkillEnabled(id) && (await effectiveSkillPath(id)) === skill.path;
     const present = await preflightSkillCopy(privateRoot.root, source, storeRoot.root, destination, required);
     if (present) customSkillCopies.push({ source, destination, private: true });
   }

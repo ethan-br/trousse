@@ -122,3 +122,25 @@ test("CLI verify exits nonzero when a native check fails", async () => {
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
+
+test("CLI init succeeds under a symlinked parent directory while rejecting interior symlinks", async () => {
+  if (process.platform === "win32") return;
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-symlink-"));
+  try {
+    const realParent = path.join(directory, "real");
+    const aliasParent = path.join(directory, "alias");
+    await fs.mkdir(realParent, { recursive: true });
+    await fs.symlink(realParent, aliasParent);
+    const store = path.join(aliasParent, "store");
+    const state = path.join(aliasParent, "state");
+    const result = await runCli(["--store", store, "--state-dir", state, "--config-dir", aliasParent, "--json", "init"]);
+    expect(result.code).toBe(0);
+    const badStore = path.join(aliasParent, "bad-store");
+    await fs.mkdir(path.join(badStore, "shared"), { recursive: true });
+    await fs.symlink(realParent, path.join(badStore, "shared", "skills"));
+    const rejected = await runCli(["--store", badStore, "--state-dir", path.join(aliasParent, "bad-state"), "--config-dir", aliasParent, "--json", "init"]);
+    expect(rejected.code).not.toBe(0);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});

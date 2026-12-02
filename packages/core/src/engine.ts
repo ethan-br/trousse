@@ -514,9 +514,10 @@ export const rollbackApplication = async (ctx: EngineContext, applicationId: str
         try { await (await containRoot(root)).assertContained(physicalPath); contained = true; break; } catch { /* Try another recorded root. */ }
       }
       if (!contained) throw new ValidationError({ message: "backup journal destination is not contained", path: change.path });
-      await guard.assertContained(change.backupPath);
-      const expectedBackup = path.join(ctx.stateDir, "backups", applicationId, `${index}.json`);
-      if (path.resolve(expectedBackup) !== path.resolve(change.backupPath)) throw new ValidationError({ message: "backup snapshot path does not match application journal", path: change.backupPath });
+      const actualBackup = await canonicalizePath(change.backupPath);
+      await guard.assertContained(actualBackup);
+      const expectedBackup = await canonicalizePath(path.join(ctx.stateDir, "backups", applicationId, `${index}.json`));
+      if (expectedBackup !== actualBackup) throw new ValidationError({ message: "backup snapshot path does not match application journal", path: change.backupPath });
       const backup = await loadSnapshot(change.backupPath);
       validateSnapshot(backup, change.backupPath);
       if (snapshotDigest(backup) !== snapshotDigest(change.before)) throw new ValidationError({ message: "backup does not match journal preimage", path: change.backupPath });
@@ -783,13 +784,15 @@ export const remapTarget = async (ctx: EngineContext, targetId: string, nextPath
     }
     const nativeWrites = new Map<string, string>();
     const nativePreimages = new Map<string, PathSnapshot | null>();
-    if (path.resolve(currentMapping.config) !== path.resolve(updated.config)) {
+    const updatedPhysicalConfig = await canonicalizePath(updated.config);
+    if (currentPhysicalConfig !== updatedPhysicalConfig) {
       const adapter = ADAPTER_REGISTRY[currentMapping.adapter];
       const ownedMcps: OwnershipEntry[] = [];
       for (const entry of ownership.entries) {
         if (entry.kind === "mcp" && await belongsToTarget(entry) && await canonicalizePath(entry.path) === currentPhysicalConfig) ownedMcps.push(entry);
       }
-      const keepSourceConfig = Object.entries(decoded.targets).some(([otherId, other]) => otherId !== targetId && path.resolve(other.config) === path.resolve(currentMapping.config));
+      const keepSourceChecks = await Promise.all(Object.entries(decoded.targets).filter(([otherId]) => otherId !== targetId).map(async ([, other]) => await canonicalizePath(other.config) === currentPhysicalConfig));
+      const keepSourceConfig = keepSourceChecks.some(Boolean);
       if (ownedMcps.length > 0) {
         const sourceDoc = await adapter.readDocument(currentMapping.config);
         const destinationDoc = await adapter.readDocument(updated.config);
@@ -813,7 +816,7 @@ export const remapTarget = async (ctx: EngineContext, targetId: string, nextPath
       const canonicalEntryPath = await canonicalizePath(entry.path);
       const skillMove = moves.find((item) => item.source === canonicalEntryPath);
       if (skillMove && await belongsToTarget(entry)) return { ...entry, targetId, path: skillMove.destination };
-      if (entry.kind === "mcp" && await belongsToTarget(entry) && canonicalEntryPath === currentPhysicalConfig && path.resolve(currentMapping.config) !== path.resolve(updated.config)) return { ...entry, targetId, path: updated.config };
+      if (entry.kind === "mcp" && await belongsToTarget(entry) && canonicalEntryPath === currentPhysicalConfig && currentPhysicalConfig !== updatedPhysicalConfig) return { ...entry, targetId, path: updated.config };
       return entry;
     }));
     const afterValues = new Map<string, { before: PathSnapshot | null; after: PathSnapshot | null }>();
@@ -834,7 +837,7 @@ export const remapTarget = async (ctx: EngineContext, targetId: string, nextPath
       journalChanges.push({ path: filePath, backupPath, ...value, afterHash: snapshotDigest(value.after) });
     }
     const jPath = journalPath(ctx, appId);
-    const roots = [...new Set(await Promise.all([ctx.stateDir, ctx.storeRoot, path.dirname(currentMapping.config), path.dirname(updated.config), currentMapping.skills, updated.skills].map((root) => canonicalizePath(root))))];
+    const roots = [...new Set(await Promise.all([ctx.stateDir, path.dirname(machinePath), ctx.storeRoot, path.dirname(currentMapping.config), path.dirname(updated.config), currentMapping.skills, updated.skills].map((root) => canonicalizePath(root))))];
     const journal = { version: 1 as const, applicationId: appId, status: "prepared" as const, createdAt: now(), roots,
       entries: journalChanges.map((change) => ({ originalPath: change.path, backupPath: change.backupPath, createdAt: now(), before: change.before, after: change.after, afterHash: snapshotDigest(change.after), reason: change.afterHash ?? "<deleted>" })) };
     await writeJson(jPath, journal);

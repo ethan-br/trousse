@@ -87,4 +87,17 @@ describe("portable bundles and Fleet migration", () => {
       expect(machineManifest.skills["gone"]?.enabled).toBe(false);
     });
   });
+
+  test("ignores a missing shared skill source when superseded by a valid machine skill path", async () => {
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { demo: { enabled: false, path: "legacy/demo" } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({ skills: { demo: { enabled: true, path: "skills/demo" } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: Replacement\n---\n");
+      const result = await importFromFleet(fleet, target, { machineId: "m1" });
+      expect(result.storeId).toBeTruthy();
+      expect(await fs.readFile(path.join(target, "machines", "m1", "skills", "demo", "SKILL.md"), "utf8")).toContain("Replacement");
+    });
+  });
 });

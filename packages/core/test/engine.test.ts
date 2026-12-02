@@ -413,4 +413,36 @@ describe("plan/apply/rollback", () => {
       await expect(fs.access(path.join(liveSkills, "demo"))).rejects.toThrow();
     });
   });
+
+  test("rolls back across symlinked stateDir spellings, explicit machineConfigPath, and aliased config remaps", async () => {
+    if (process.platform === "win32") return;
+    await withTempDir(async (directory) => {
+      const realBase = path.join(directory, "real-base");
+      const aliasBase = path.join(directory, "alias-base");
+      await fs.mkdir(realBase, { recursive: true });
+      await fs.symlink(realBase, aliasBase);
+      const store = path.join(realBase, "store");
+      const aliasState = path.join(aliasBase, "state");
+      const realState = path.join(realBase, "state");
+      const explicitMachinePath = path.join(realBase, "local", "machine.json");
+      const realConfig = path.join(realBase, "codex", "config.toml");
+      const aliasConfig = path.join(aliasBase, "codex", "config.toml");
+      const skills = path.join(realBase, "codex", "skills");
+      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node" } } } });
+      await writeTextFile(explicitMachinePath, JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config: realConfig, skills } } }));
+      const applyCtx: EngineContext = { storeRoot: store, stateDir: aliasState, machineId, machineConfigPath: explicitMachinePath };
+      const applied = await applyPlan(applyCtx);
+      // Roll back via the physical stateDir spelling after applying through the symlinked alias.
+      await rollbackApplication({ storeRoot: store, stateDir: realState, machineId, machineConfigPath: explicitMachinePath }, applied.applicationId);
+      await applyPlan(applyCtx);
+      // Remapping to an alternate symlink spelling of the same config file succeeds and can be rolled back.
+      await remapTarget(applyCtx, "codex", { config: aliasConfig });
+      const backupFiles = (await fs.readdir(path.join(realState, "backups"))).filter((f) => f.endsWith(".json"));
+      const parsedBackups = await Promise.all(backupFiles.map(async (f) => ({ id: f.replace(/\.json$/, ""), raw: JSON.parse(await fs.readFile(path.join(realState, "backups", f), "utf8")) as { entries?: { originalPath: string }[] } })));
+      const remapId = parsedBackups.find((b) => b.raw.entries?.some((e) => e.originalPath === explicitMachinePath))!.id;
+      await rollbackApplication({ storeRoot: store, stateDir: realState, machineId, machineConfigPath: explicitMachinePath }, remapId);
+      const restoredMachine = JSON.parse(await fs.readFile(explicitMachinePath, "utf8")) as { targets: { codex: { config: string } } };
+      expect(restoredMachine.targets.codex.config).toBe(realConfig);
+    });
+  });
 });

@@ -92,27 +92,29 @@ const init = async (ctx: EngineContext): Promise<unknown> => {
   try { decodeStoreMeta(JSON.parse(await fs.readFile(metadataPath, "utf8")) as unknown); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; metadataMissing = true; }
   const machinePath = path.join(ctx.stateDir, "machine.json");
-  const directories = [
-    ctx.storeRoot, path.join(ctx.storeRoot, "shared"), path.join(ctx.storeRoot, "shared", "skills"),
-    path.join(ctx.storeRoot, "machines"), path.join(ctx.storeRoot, "machines", ctx.machineId),
-    path.join(ctx.storeRoot, "machines", ctx.machineId, "skills"), ctx.stateDir,
-  ];
-  for (const directory of directories) {
-    const absolute = path.resolve(directory);
-    const parsed = path.parse(absolute);
-    const parts = absolute.slice(parsed.root.length).split(path.sep).filter(Boolean);
-    let current = parsed.root;
-    for (const part of parts) {
-      current = path.join(current, part);
-      try {
-        const stat = await fs.lstat(current);
-        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new CliArgumentError(`init destination is not a directory: ${current}`);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
-        throw error;
+  const checkTree = async (root: string, relatives: readonly string[]): Promise<void> => {
+    try {
+      const rootStat = await fs.lstat(root);
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new CliArgumentError(`init destination is not a directory: ${root}`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    for (const rel of relatives) {
+      let current = root;
+      for (const part of rel.split("/").filter(Boolean)) {
+        current = path.join(current, part);
+        try {
+          const stat = await fs.lstat(current);
+          if (!stat.isDirectory() || stat.isSymbolicLink()) throw new CliArgumentError(`init destination is not a directory: ${current}`);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
+          throw error;
+        }
       }
     }
-  }
+  };
+  await checkTree(storeGuard.root, ["shared/skills", `machines/${ctx.machineId}/skills`]);
+  await checkTree(stateGuard.root, []);
   let machineMissing = false;
   try { decodeMachineLocalConfig(JSON.parse(await fs.readFile(machinePath, "utf8")) as unknown); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; machineMissing = true; }
