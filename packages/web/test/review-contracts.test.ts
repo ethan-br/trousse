@@ -4,7 +4,7 @@ import { api, setCsrfToken } from "../src/api";
 import { isSafeOAuthNavigationUrl } from "../src/lib/oauth-url";
 import { planConfirmationMatches } from "../src/lib/plan-confirmation";
 import { scopeBadge } from "../src/lib/scope-resolution";
-import { defaultAdoptionKeys } from "../src/lib/onboarding-selection";
+import { groupAdoptionItems, selectedAdoptionItems } from "../src/lib/onboarding-selection";
 import { formatPairs, parsePairs } from "../src/lib/mcp-draft";
 import { mergeScopeEntry } from "../src/lib/scope-resolution";
 import { applyScopeSnapshot } from "../src/lib/scope-snapshot";
@@ -29,8 +29,56 @@ describe("PR review contracts",()=>{
  test("reset override is a conditional removal request",async()=>{let captured:{url:string;method:string;body:unknown}|undefined;globalThis.fetch=(async(input:string|URL,init?:RequestInit)=>{captured={url:String(input),method:String(init?.method),body:JSON.parse(String(init?.body))};return Response.json({revision:"r2"});}) as unknown as typeof fetch;await api.resetOverride("machine:abc","mcp","server","r1");expect(captured).toEqual({url:"/api/scopes/machine%3Aabc/mcps/server/reset",method:"PUT",body:{expectedRevision:"r1"}});});
  test("a delayed refresh after write one cannot make write two send a stale manifest with the new revision",async()=>{const initial={revision:"r1",scopes:{shared:{skills:{a:{enabled:true}}},machines:{}}} as unknown as Inventory;let seq=1;const delayedSeq=seq;let current=applyScopeSnapshot(initial,"shared",{skills:{a:{enabled:false}}},"r2");seq++;const second={...current.scopes.shared,skills:{...current.scopes.shared.skills,b:{enabled:true}}};let captured:unknown;globalThis.fetch=(async(_input:string|URL,init?:RequestInit)=>{captured=JSON.parse(String(init?.body));return Response.json({revision:"r3"});}) as unknown as typeof fetch;await api.saveScope("shared",second,current.revision);current=applyScopeSnapshot(current,"shared",second,"r3");const delayed={...initial,revision:"old-refresh"};if(delayedSeq===seq)current=delayed;expect(captured).toEqual({manifest:second,expectedRevision:"r2"});expect(current.revision).toBe("r3");expect(current.scopes.shared.skills).toEqual({a:{enabled:false},b:{enabled:true}});});
  test("confirmation is tied to both plan digest and machine",()=>{const confirmed={digest:"digest-a",machineId:"machine-a"};expect(planConfirmationMatches(confirmed,"digest-a","machine-a")).toBe(true);expect(planConfirmationMatches(confirmed,"digest-b","machine-a")).toBe(false);expect(planConfirmationMatches(confirmed,"digest-a","machine-b")).toBe(false);});
- test("discovery excludes already-adopted assets from default selection",()=>{const keys=defaultAdoptionKeys({harnesses:[],skills:[{id:"old",name:"Old",harness:"codex",path:"/old",adopted:true},{id:"new",name:"New",harness:"codex",path:"/new"}],mcps:[{id:"mcp",name:"MCP",harness:"cursor",path:"/mcp",adopted:true}]});expect([...keys]).toEqual(["skill:codex:new"]);});
- test("onboarding selection keeps duplicate adapter items independent by concrete target",()=>{const keys=defaultAdoptionKeys({harnesses:[],skills:[{id:"guide",name:"Guide A",harness:"codex",targetId:"codex-home",path:"/a"},{id:"guide",name:"Guide B",harness:"codex",targetId:"codex-project",path:"/b"}],mcps:[]});expect([...keys]).toEqual(["skill:codex-home:guide","skill:codex-project:guide"]);});
+ test("an already-adopted copy prevents the group from being selected", () => {
+   const items = groupAdoptionItems({
+     harnesses: [],
+     skills: [
+       { id: "old", name: "Old", harness: "codex", path: "/old" },
+       { id: "old", name: "Old", harness: "opencode", path: "/opencode/old", adopted: true },
+       { id: "new", name: "New", harness: "codex", path: "/new" },
+     ],
+     mcps: [{ id: "server", name: "Server", harness: "cursor", path: "/mcp", adopted: true }],
+   });
+   expect(items.map(({ key, adopted, selected }) => ({ key, adopted, selected }))).toEqual([
+     { key: "skill:old", adopted: true, selected: false },
+     { key: "skill:new", adopted: false, selected: true },
+     { key: "mcp:server", adopted: true, selected: false },
+   ]);
+   expect(selectedAdoptionItems(items, "shared").map(item => item.id)).toEqual(["new"]);
+ });
+ test("discovery groups by kind and id and adopts once from each chosen target", () => {
+   const items = groupAdoptionItems({
+     harnesses: [],
+     skills: [
+       { id: "guide", name: "Guide", harness: "codex", path: "/codex/guide" },
+       { id: "guide", name: "Local Guide", harness: "opencode", path: "/opencode/guide" },
+       { id: "other-guide", name: "Guide", harness: "codex", path: "/codex/other-guide" },
+     ],
+     mcps: [
+       { id: "guide", name: "Guide", harness: "antigravity", targetId: "antigravity-a", path: "/config-a" },
+       { id: "guide", name: "Guide", harness: "antigravity", targetId: "antigravity-b", path: "/config-b" },
+     ],
+   });
+   expect(items.map(item => item.key)).toEqual(["skill:guide", "skill:other-guide", "mcp:guide"]);
+   expect(items[0]?.sources.map(source => source.path)).toEqual(["/codex/guide", "/opencode/guide"]);
+   expect(items[2]?.sources.map(source => source.targetId)).toEqual(["antigravity-a", "antigravity-b"]);
+   expect(selectedAdoptionItems(items, "shared")).toMatchObject([
+     { id: "guide", kind: "skill", harness: "codex", scope: "shared" },
+     { id: "other-guide", kind: "skill", harness: "codex", scope: "shared" },
+     { id: "guide", kind: "mcp", targetId: "antigravity-a", scope: "shared" },
+   ]);
+
+   const [skill, otherSkill, mcp] = items;
+   const selection = [
+     { ...skill!, source: skill!.sources[1]! },
+     { ...otherSkill!, selected: false },
+     { ...mcp!, source: mcp!.sources[1]! },
+   ];
+   expect(selectedAdoptionItems(selection, "machine:local")).toEqual([
+     { id: "guide", kind: "skill", harness: "opencode", targetId: undefined, scope: "machine:local" },
+     { id: "guide", kind: "mcp", harness: "antigravity", targetId: "antigravity-b", scope: "machine:local" },
+   ]);
+ });
  test("service worker bypasses every API URL before cache strategies and built SW precaches hashed assets",()=>{const sw=readFileSync(new URL("../public/sw.js",import.meta.url),"utf8");expect(sw.indexOf('url.pathname.startsWith("/api/")')).toBeLessThan(sw.indexOf("event.respondWith"));expect(sw).toContain("request.mode===\"navigate\"");expect(sw).toContain("request.method!==\"GET\"");expect(sw).toContain("cache.addAll(PRECACHE_URLS)");expect(sw).toContain("caches.delete(key)");const generated=generateServiceWorker(["app-hash.js","app-hash.css"],"trousse-web-test");expect(generated).toContain("./assets/app-hash.js");expect(generated).toContain("./assets/app-hash.css");expect(generated).toContain("PRECACHE_URLS");});
  test("diff previews and retryable history states are rendered in ApplyDrawer",()=>{const source=readFileSync(new URL("../src/components/ApplyDrawer.tsx",import.meta.url),"utf8");expect(source).toContain("beforePreview");expect(source).toContain("afterPreview");expect(source).toContain("changedFields");expect(source).toContain("Retry");expect(source).toContain("Loading history");});
  test("UI fixes keep plans, dialogs, onboarding, and feedback guarded",()=>{const app=readFileSync(new URL("../src/App.tsx",import.meta.url),"utf8"),apply=readFileSync(new URL("../src/components/ApplyDrawer.tsx",import.meta.url),"utf8"),modal=readFileSync(new URL("../src/lib/use-modal-focus-trap.tsx",import.meta.url),"utf8"),mcp=readFileSync(new URL("../src/components/McpEditorDrawer.tsx",import.meta.url),"utf8"),doctor=readFileSync(new URL("../src/components/DoctorView.tsx",import.meta.url),"utf8"),skill=readFileSync(new URL("../src/components/SkillEditorDrawer.tsx",import.meta.url),"utf8"),vault=readFileSync(new URL("../src/components/VaultView.tsx",import.meta.url),"utf8"),css=readFileSync(new URL("../src/styles.css",import.meta.url),"utf8");expect(app).toContain("trousse.onboarding.dismissed");expect(app).toContain("if(!authenticated)return");expect(app).toContain("Sign in failed.");expect(app).toContain("applyScopeSnapshot");expect(app).toContain("setInventory(c=>c?applyScopeSnapshot");expect(app).toContain("inheritedEnabled=");expect(app).toContain("inherited={editor.scope");expect(apply).toContain("plan?.machineId===(machineId??\"\")");expect(apply).toContain("disabled={!currentPlan||planLoading}");expect(modal).toContain('event.key === "Escape"');expect(modal).toContain('event.key !== "Tab"');expect(modal).toContain("previous.focus()");expect(mcp).toContain("const [rawText,setRawText]");expect(mcp).toContain("if(raw)return");expect(mcp).toContain("api.validateMcp(JSON.parse(rawText)");expect(mcp).toContain("[key]:e.target.value");expect(mcp).toContain("if(raw)return");expect(mcp).toContain("if(!raw)return");expect(mcp).toContain("parsePairsStrict(pairs[key],key)");expect(mcp).toContain("setRawText(e.target.value)");expect(app).toContain("trousse:auth-logout");expect(doctor).toContain("Running diagnostics…");expect(doctor).toContain("Retry");expect(doctor).toContain("!loading&&!error&&diagnostics.length === 0");expect(skill).toContain("function FileTree");expect(skill).toContain("node.dirs");expect(vault).toContain("Unable to delete secret.");expect(css).toContain("@media(max-width:375px)");expect(css).toContain(".asset-row>span:nth-child(4){display:block");});
