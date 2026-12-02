@@ -11,7 +11,7 @@ import {
 } from "@trousse/core";
 import { TrousseDaemon, createUiHandler, generateServiceManifest, protectWindowsState, startLocalUiServer } from "@trousse/daemon";
 import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService } from "@trousse/proxy";
-import { HubDatabase, joinHub, startHubServer } from "@trousse/sync";
+import { HubDatabase, joinHub, startHubServer, type HubFallbackContext } from "@trousse/sync";
 
 interface Args { readonly command: string; readonly positional: readonly string[]; readonly options: Readonly<Record<string, string | boolean>>; }
 
@@ -169,7 +169,6 @@ Commands:
   serve [--port N] [--host H] [--db PATH] [--passphrase-env ENV] [--trust-localhost]
         [--public-origin URL] [--public-url URL] [--trust-proxy]
   join HUB_URL --token-env ENV|--token-stdin [--machine ID] [--label NAME]
-        (legacy --token INVITE is supported; prefer env or stdin to keep secrets out of process listings)
   hub invite|peers|revoke [MACHINE] [--hub-url URL] [--db PATH]
 
 Global options: --store PATH --config-dir PATH --state-dir PATH --machine ID --json
@@ -178,9 +177,11 @@ Global options: --store PATH --config-dir PATH --state-dir PATH --machine ID --j
 const runIntegrated = async (args: Args): Promise<boolean> => {
   const initial = defaults(args); let storeRoot = initial.storeRoot; const { stateDir } = initial; let { machineId } = initial; let savedMachine: ReturnType<typeof decodeMachineLocalConfig> | undefined;
   if (args.command === "daemon") {
+    const legacyCredentials = await readJsonIfPresent(path.join(stateDir, "hub-credentials.json")) as { machineId?: string } | undefined;
     const raw = await readJsonIfPresent(path.join(stateDir, "machine.json"));
     if (raw !== undefined) savedMachine = decodeMachineLocalConfig(raw);
-    if (typeof args.options.machine !== "string" && savedMachine) machineId = savedMachine.machine;
+    if (typeof args.options.machine !== "string" && legacyCredentials?.machineId && ID_PATTERN.test(legacyCredentials.machineId)) machineId = legacyCredentials.machineId as typeof machineId;
+    else if (typeof args.options.machine !== "string" && savedMachine) machineId = savedMachine.machine;
     if (typeof args.options.store !== "string" && savedMachine?.sync.mode === "hub") storeRoot = savedMachine.sync.cachePath;
   }
   const port = Number(value(args, "port", args.command === "ui" ? "3141" : "0"));
@@ -222,10 +223,10 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     const { api } = await vaultAccess(storeRoot, stateDir); if (!item.config.url || !item.config.oauth) throw new Error("MCP does not use Trousse-managed OAuth"); const result = await authorizeOAuth(id, item.config.oauth.resource ?? item.config.url, api, { openAuthorizationUrl: browserOpen }); print(args, "status" in result ? result : { connected: true }); return true;
   }
   if (args.command === "join") {
-    const hubUrl = args.positional[0]; let inviteToken = value(args, "token", "");
+    const hubUrl = args.positional[0]; let inviteToken = "";
     if (args.options["token-stdin"] === true) inviteToken = (await Bun.stdin.text()).trim();
     else if (typeof args.options["token-env"] === "string") inviteToken = process.env[args.options["token-env"]] ?? "";
-    if (!hubUrl || !inviteToken) throw new CliArgumentError("join requires HUB_URL and --token-env ENV or --token-stdin (legacy --token is supported)");
+    if (!hubUrl || !inviteToken) throw new CliArgumentError("join requires HUB_URL and --token-env ENV or --token-stdin");
     const parsedHub = new URL(hubUrl); const isLoopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(parsedHub.hostname);
     if (parsedHub.protocol !== "https:" && !isLoopback && args.options["allow-insecure-remote"] !== true) throw new CliArgumentError("remote Hub URLs must use HTTPS (or pass --allow-insecure-remote explicitly)");
     const credentials = await joinHub({ hubUrl, inviteToken, machineId: machineId as never, label: typeof args.options.label === "string" ? args.options.label : undefined });
@@ -257,7 +258,20 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     const dbPath = path.resolve(value(args, "db", path.join(homeDir(), ".trousse", "hub.sqlite"))); const host = value(args, "host", "0.0.0.0"); const envName = value(args, "passphrase-env", ""); const passphrase = envName ? process.env[envName] : undefined;
     if (!passphrase && !args.options["trust-localhost"]) throw new CliArgumentError("serve requires --passphrase-env ENV or --trust-localhost");
     const publicOrigin = value(args, "public-origin", "") || undefined;
-    const hub = await startHubServer({ storeRoot, dbPath, hostname: host, port: port || 0, ownerPassphrase: passphrase, trustLocalhost: args.options["trust-localhost"] === true, publicOrigin, publicUrl: value(args, "public-url", "") || undefined, trustProxy: args.options["trust-proxy"] === true, fallbackHandler: (request, ctx) => createUiHandler({ storeRoot, stateDir, machineId, mode: "hub", hostname: host, publicOrigin, hub: ctx })(request) });
+    let hubContext: HubFallbackContext | undefined;
+    const hubProxy: HubFallbackContext = {
+      ownerAuthorized: (request, modifying) => hubContext?.ownerAuthorized(request, modifying) ?? false,
+      invokePeerRpc: (id, method, input) => hubContext ? hubContext.invokePeerRpc(id, method, input) : Promise.reject(new Error("Hub is not ready")),
+      broadcastStoreUpdated: () => hubContext?.broadcastStoreUpdated() ?? Promise.resolve(),
+      broadcastVaultUpdated: () => hubContext?.broadcastVaultUpdated() ?? Promise.resolve(),
+      subscribeEvents: listener => hubContext?.subscribeEvents(listener) ?? (() => {}),
+      listPeers: () => hubContext?.listPeers() ?? [],
+      runWriteLock: fn => hubContext ? hubContext.runWriteLock(fn) : fn(),
+      sessionToken: request => hubContext?.sessionToken(request),
+      sessionValid: token => hubContext?.sessionValid(token) ?? false,
+    };
+    const uiHandler = createUiHandler({ storeRoot, stateDir, machineId, mode: "hub", hostname: host, publicOrigin, hub: hubProxy });
+    const hub = await startHubServer({ storeRoot, dbPath, hostname: host, port: port || 0, ownerPassphrase: passphrase, trustLocalhost: args.options["trust-localhost"] === true, publicOrigin, publicUrl: value(args, "public-url", "") || undefined, trustProxy: args.options["trust-proxy"] === true, fallbackHandler: (request, ctx) => { hubContext = ctx; return uiHandler(request); } });
     print(args, { url: `http://${host}:${hub.server.port}`, dbPath }); await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); hub.close(); return true;
   }
   return false;
@@ -331,7 +345,7 @@ try {
     exec: ["store", "state-dir", "machine", "config-dir", "json", "help"],
     vault: ["store", "state-dir", "config-dir", "json", "help"],
     serve: ["store", "state-dir", "machine", "port", "host", "db", "passphrase-env", "trust-localhost", "public-origin", "public-url", "trust-proxy", "json", "help"],
-    join: ["store", "state-dir", "machine", "token", "token-env", "token-stdin", "allow-insecure-remote", "label", "json", "help"],
+    join: ["store", "state-dir", "machine", "token-env", "token-stdin", "allow-insecure-remote", "label", "json", "help"],
     hub: ["db", "hub-url", "allow-insecure-remote", "json", "help"],
   };
   const allowed = new Set(["store", "config-dir", "state-dir", "machine", ...(allowedOptions[args.command] ?? [])]);

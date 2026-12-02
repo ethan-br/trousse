@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { applyPlan, atomicWriteFile, containRoot, planMachine, rollbackApplication, runDoctor, StorageError, type EngineContext } from "@trousse/core";
-import { acquireFileLock, startHttpProxy, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
+import { acquireFileLock, startHttpProxy, withVaultLock, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
 import type { RefreshLease } from "@trousse/proxy";
 import { HubPeerClient, type HubPeerClientOptions } from "@trousse/sync";
 import { Effect } from "effect";
@@ -59,7 +59,15 @@ export class TrousseDaemon {
         const context = this.options.engineContext ?? { storeRoot: hub.cachePath, stateDir: this.options.stateDir, machineId: hub.machineId };
         this.peerClient = new HubPeerClient({ ...hub, onRpc: {
           plan: async () => planMachine(context),
-          apply: async (input) => applyPlan(context, input as { expectedPlanDigest?: string; force?: boolean }),
+          apply: async (input) => {
+            if (!input || typeof input !== "object" || Array.isArray(input)) throw Object.assign(new Error("apply input must be an object"), { code: "invalid_input" });
+            const body = input as { expectedPlanDigest?: unknown; force?: unknown };
+            if (body.force !== undefined && typeof body.force !== "boolean") throw Object.assign(new Error("force must be a boolean"), { code: "invalid_input" });
+            const digest = typeof body.expectedPlanDigest === "string" ? body.expectedPlanDigest.trim() : "";
+            if (body.force !== true && !digest) throw Object.assign(new Error("expectedPlanDigest is required unless force is true"), { code: "invalid_input" });
+            if (body.force !== true && !/^[a-f0-9]{64}$/i.test(digest)) throw Object.assign(new Error("expectedPlanDigest must be a SHA-256 digest"), { code: "invalid_input" });
+            return applyPlan(context, { expectedPlanDigest: body.force === true ? undefined : digest, force: body.force === true });
+          },
           rollback: async (input) => { const body = input as { applicationId: string }; await rollbackApplication(context, body.applicationId); return { rolledBack: true }; },
           doctor: async () => runDoctor(context),
           ...hub.onRpc,
@@ -103,7 +111,9 @@ export const createHubRefreshLease = (client: HubPeerClient, vault?: VaultApi): 
     beforeRefresh: async () => {},
     afterCommit: async () => {
       const vaultPath = path.join(client.options.cachePath, "vault", "vault.enc.json");
-      const contents = await fs.readFile(vaultPath, "utf8");
+      if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
+      const contents = await withVaultLock(vaultPath, async () => fs.readFile(vaultPath, "utf8"));
+      if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
       try { await lease.commitVault(contents); }
       catch (error) {
         if (!vault || !(error instanceof Error) || !error.message.includes("(409)")) throw error;

@@ -12,6 +12,12 @@ import { Effect } from "effect";
 import { promises as fs } from "node:fs";
 
 describe("Hub mounted UI integration", () => {
+  test("trust-localhost still requires a live session before opening SSE", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-sse-auth-")); const hub = await startHubServer({ storeRoot: path.join(dir, "store"), dbPath: path.join(dir, "hub.sqlite"), hostname: "127.0.0.1", port: 0, trustLocalhost: true, fallbackHandler: (request, ctx) => createUiHandler({ storeRoot: path.join(dir, "store"), stateDir: path.join(dir, "state"), mode: "hub", hub: ctx })(request) });
+    try { const response = await fetch(`http://127.0.0.1:${hub.server.port}/api/events`); expect(response.status).toBe(401); await response.body?.cancel(); }
+    finally { hub.close(); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
   test("restores the same session CSRF after Hub restart and mounts UI under Hub auth", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-ui-")); const dbPath = path.join(dir, "hub.sqlite"); const storeRoot = path.join(dir, "store");
     const handler = (ctx: Parameters<NonNullable<Parameters<typeof startHubServer>[0]["fallbackHandler"]>>[1]) => createUiHandler({ storeRoot, stateDir: path.join(dir, "state"), mode: "hub", hub: ctx });
@@ -55,7 +61,11 @@ describe("Hub mounted UI integration", () => {
         if (!body.includes("refresh_token=refresh-old")) return new Response("stale refresh token reused", { status: 400 });
         return Response.json({ access_token: "access-new", refresh_token: "refresh-new", token_type: "Bearer", expires_in: 3600 });
       };
-      const refreshed = await ensureFreshToken("sample", vaultA, { lease: createHubRefreshLease(clientA), fetcher });
+      let concurrentPull: Promise<unknown> | undefined;
+      const update = vaultA.updateOAuthTokenIf.bind(vaultA);
+      Object.defineProperty(vaultA, "updateOAuthTokenIf", { value: (...args: Parameters<typeof vaultA.updateOAuthTokenIf>) => Effect.map(update(...args), result => { if (result && !concurrentPull) concurrentPull = clientA.pullSnapshot(); return result; }) });
+      const refreshed = await ensureFreshToken("sample", vaultA, { lease: createHubRefreshLease(clientA, vaultA), fetcher });
+      await concurrentPull;
       expect(refreshed.refreshToken).toBe("refresh-new"); expect(refreshCalls).toBe(1);
       await clientB.pullSnapshot();
       const peerToken = await Effect.runPromise(vaultB.getOAuthToken("sample"));
@@ -75,6 +85,8 @@ describe("Hub mounted UI integration", () => {
       for (let attempt = 0; attempt < 50 && !hub.db.peer("remote-one")?.online; attempt += 1) await new Promise(resolve => setTimeout(resolve, 20));
       const result = await hub.invokePeerRpc("remote-one", "plan", {});
       expect(result).toHaveProperty("result.planDigest");
+      const invalidApply = await hub.invokePeerRpc("remote-one", "apply", { force: "true" });
+      expect(invalidApply).toMatchObject({ ok: false, error: expect.stringContaining("invalid_input:") });
     } finally { await daemon.stop(); hub.close(); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 });

@@ -342,7 +342,7 @@ const validateMcpSpec = (id: string, adapter: AdapterId, spec: EffectiveMcp): vo
 /* Skill files                                                                */
 /* -------------------------------------------------------------------------- */
 
-export type FrontmatterValue = string | readonly string[] | Readonly<Record<string, string>>;
+export type FrontmatterValue = string | boolean | readonly string[] | Readonly<Record<string, string>>;
 
 const setOwn = <T>(record: Record<string, T>, key: string, value: T): void => {
   Object.defineProperty(record, key, {
@@ -452,12 +452,12 @@ export const parseFrontmatter = (text: string): Record<string, FrontmatterValue>
       setOwn(fields, key, items);
       continue;
     }
-    if (!isScalar(valueNode) || typeof valueNode.value !== "string") {
+    if (!isScalar(valueNode) || (typeof valueNode.value !== "string" && !(typeof valueNode.value === "boolean" && !["name", "description", "license", "compatibility"].includes(key)))) {
       throw new ValidationError({
         message: `SKILL.md frontmatter field "${key}" must be a string`,
       });
     }
-    setOwn(fields, key, valueNode.value.trim());
+    setOwn(fields, key, typeof valueNode.value === "string" ? valueNode.value.trim() : valueNode.value);
   }
 
   return fields;

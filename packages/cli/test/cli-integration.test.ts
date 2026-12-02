@@ -5,8 +5,8 @@ import path from "node:path";
 import { generateVaultKey } from "@trousse/proxy";
 
 const cli = path.resolve(import.meta.dir, "../src/index.ts");
-const run = async (home: string, args: string[], input?: string, vaultKey?: string) => {
-  const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, HOME: home, USERPROFILE: home, ...(vaultKey ? { TROUSSE_VAULT_KEY: vaultKey } : {}) }, stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe" });
+const run = async (home: string, args: string[], input?: string, vaultKey?: string, extraEnv: Record<string, string> = {}) => {
+  const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, HOME: home, USERPROFILE: home, ...extraEnv, ...(vaultKey ? { TROUSSE_VAULT_KEY: vaultKey } : {}) }, stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 };
@@ -32,8 +32,9 @@ describe("integrated CLI commands", () => {
       return Response.json({ hubUrl: "http://127.0.0.1", machineId: "joined", token: "peer-secret-token" });
     } });
     try {
-      const result = await run(home, ["join", `http://127.0.0.1:${server.port}`, "--token", "invite-value", "--machine", "joined"]);
+      const result = await run(home, ["join", `http://127.0.0.1:${server.port}`, "--token-env", "TROUSSE_JOIN_TOKEN", "--machine", "joined"], undefined, undefined, { TROUSSE_JOIN_TOKEN: "invite-value" });
       expect(result.exitCode).toBe(0); expect(result.stdout).toContain("joined"); expect(result.stdout).not.toContain("peer-secret-token");
+      const legacy = await run(home, ["join", `http://127.0.0.1:${server.port}`, "--token", "invite-value", "--machine", "joined"]); expect(legacy.exitCode).toBe(2); expect(legacy.stderr).toContain("option --token is not valid");
       const stored = await Bun.file(path.join(home, ".trousse", "state", "hub-credentials.json")).text(); expect(stored).toContain("peer-secret-token");
     } finally { server.stop(true); await rm(home, { recursive: true, force: true }); }
   }, 30_000);

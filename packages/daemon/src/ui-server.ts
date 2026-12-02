@@ -27,19 +27,35 @@ export interface UiServerOptions {
   readonly port?: number; readonly hostname?: string; readonly hub?: UiHubContext; readonly vault?: VaultApi;
   readonly publicOrigin?: string; readonly localMachine?: string;
   readonly staticDir?: string; readonly webAssets?: Readonly<Record<string, { readonly contentType: string; readonly base64: string; readonly cacheControl: string }>>;
+  readonly writeSkillFile?: (file: string, data: string | Uint8Array, mode?: number) => Promise<void>;
 }
 type LocalSession = { token: string; csrf: string; expires: number };
 const json = (body: unknown, status = 200, headers?: Record<string, string>) => Response.json(body, { status, headers });
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const validScope = (scope: string): boolean => scope === "shared" || /^machine:[a-z0-9][a-z0-9_-]{0,63}$/.test(scope);
 const secretKey = /authorization|token|api[-_]?key|secret|cookie|password|credential|bearer/i;
-const looksSecret = (value: unknown): boolean => typeof value === "string" && (/^(?:Bearer\s+|token\s*=)/i.test(value) || /^(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.)/.test(value));
+const looksSecret = (value: unknown): boolean => typeof value === "string" && (/^(?:Bearer\s+|--?(?:token|api[-_]?key|secret|password|auth|pat|sig)(?:=|\s+))/i.test(value) || /(?:^|\s)Bearer\s+[A-Za-z0-9._~+/-]{12,}/i.test(value) || /^(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.)/.test(value) || (value.length >= 32 && /^[A-Za-z0-9_+/=-]+$/.test(value) && new Set(value).size >= 12));
+const secretUrl = (value: unknown): boolean => {
+  if (typeof value !== "string") return false;
+  try { const url = new URL(value); if (url.username || url.password) return true; for (const key of url.searchParams.keys()) if (/(?:token|key|secret|auth|password|pat|sig)/i.test(key)) return true; } catch {}
+  return false;
+};
+const secretArgs = (value: unknown): boolean => Array.isArray(value) && value.some((item, index) => looksSecret(item) || (typeof item === "string" && /^--?(?:token|api[-_]?key|secret|password|auth|pat|sig)$/i.test(item)) || (index > 0 && typeof value[index - 1] === "string" && /^--?(?:token|api[-_]?key|secret|password|auth|pat|sig)$/i.test(value[index - 1] as string)));
+const manifestHasInlineCredentials = (value: unknown): boolean => {
+  if (Array.isArray(value)) return value.some(manifestHasInlineCredentials);
+  if (!value || typeof value !== "object") return false;
+  return Object.entries(value as Record<string, unknown>).some(([key, child]) =>
+    ((key === "headers" || key === "env") && child && typeof child === "object" && !Array.isArray(child) && Object.entries(child as Record<string, unknown>).some(([name, entry]) => secretKey.test(name) || looksSecret(entry))) ||
+    (key === "args" && secretArgs(child)) || (key === "url" && secretUrl(child)) || manifestHasInlineCredentials(child));
+}
 const sanitizeManifestForClient = <T>(value: T): T => {
   if (Array.isArray(value)) return value.map(sanitizeManifestForClient) as T;
   if (!value || typeof value !== "object") return value;
   const out: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if ((key === "headers" || key === "env") && child && typeof child === "object" && !Array.isArray(child)) {
+    if (key === "url" && secretUrl(child)) out[key] = "<redacted>";
+    else if (key === "args" && secretArgs(child)) out[key] = (child as unknown[]).map((item, index, all) => looksSecret(item) || (typeof item === "string" && /^--?(?:token|api[-_]?key|secret|password|auth|pat|sig)$/i.test(item)) || (index > 0 && typeof all[index - 1] === "string" && /^--?(?:token|api[-_]?key|secret|password|auth|pat|sig)$/i.test(all[index - 1] as string)) ? "<redacted>" : item);
+    else if ((key === "headers" || key === "env") && child && typeof child === "object" && !Array.isArray(child)) {
       out[key] = Object.fromEntries(Object.entries(child as Record<string, unknown>).map(([name, entry]) => [name, secretKey.test(name) || looksSecret(entry) ? "<redacted>" : entry]));
     } else out[key] = sanitizeManifestForClient(child);
   }
@@ -51,7 +67,14 @@ const preserveRedacted = (next: unknown, previous: unknown): unknown => {
   const result: Record<string, unknown> = {};
   const prior = previous && typeof previous === "object" && !Array.isArray(previous) ? previous as Record<string, unknown> : {};
   for (const [field, raw] of Object.entries(next as Record<string, unknown>)) {
-    if ((field === "headers" || field === "env") && raw && typeof raw === "object" && !Array.isArray(raw)) {
+    if (field === "url" && raw !== "<redacted>" && secretUrl(raw)) throw new Error("Inline credentials are not accepted; use credential references");
+    if (field === "args" && Array.isArray(raw) && secretArgs(raw.filter(value => value !== "<redacted>"))) throw new Error("Inline credentials are not accepted; use credential references");
+    if ((field === "url" || field === "args") && (field === "url" ? raw === "<redacted>" : Array.isArray(raw) && raw.some(item => item === "<redacted>"))) {
+      const old = prior[field];
+      if (field === "url" && raw === "<redacted>" && old !== undefined) result[field] = old;
+      else if (field === "args" && Array.isArray(raw) && Array.isArray(old)) result[field] = raw.map((value, index) => value === "<redacted>" && old[index] !== undefined ? old[index] : value);
+      else result[field] = raw;
+    } else if ((field === "headers" || field === "env") && raw && typeof raw === "object" && !Array.isArray(raw)) {
       const old = prior[field] && typeof prior[field] === "object" ? prior[field] as Record<string, unknown> : {};
       const values: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
@@ -79,9 +102,12 @@ const uiPlan = (value: unknown, machineId: string, revision: string): unknown =>
     warnings: (plan.warnings ?? []).map(message => ({ message })), conflicts: (plan.conflicts ?? []).map(message => ({ itemId: "", message })) };
 };
 const peerFailure = (error: unknown): Response => {
-  const message = error instanceof Error ? error.message.toLowerCase() : "";
-  if (message.includes("timeout")) return json({ code: "peer_timeout", message: "Peer request timed out" }, 504);
-  if (message.includes("offline") || message.includes("disconnected") || message.includes("unavailable")) return json({ code: "peer_unavailable", message: "Peer is unavailable" }, 409);
+  const tagged = error as { code?: unknown; _tag?: unknown; message?: unknown };
+  const message = typeof tagged?.message === "string" ? tagged.message.toLowerCase() : "";
+  if (tagged?.code === "rpc_timeout" || message.includes("timeout")) return json({ code: "rpc_timeout", message: "Peer request timed out" }, 504);
+  if (tagged?.code === "peer_offline" || message.includes("offline") || message.includes("disconnected") || message.includes("unavailable")) return json({ code: "peer_offline", message: "Peer is unavailable" }, 409);
+  if (tagged?.code === "invalid_input") return json({ code: "invalid_input", message: "Peer request is invalid" }, 400);
+  if (tagged?.code === "stale_plan" || tagged?._tag === "ConflictError" || message.includes("plan changed")) return json({ code: "stale_plan", message: "Plan changed; review it before applying" }, 409);
   return json({ code: "peer_error", message: "Peer request failed" }, 502);
 };
 const peerResult = (rpc: unknown): { ok: true; result: Record<string, unknown> } | { ok: false; error: string } => {
@@ -90,10 +116,12 @@ const peerResult = (rpc: unknown): { ok: true; result: Record<string, unknown> }
   if (envelope.ok !== true || !envelope.result || typeof envelope.result !== "object" || Array.isArray(envelope.result)) return { ok: false, error: typeof envelope.error === "string" ? envelope.error : "invalid peer response" };
   return { ok: true, result: envelope.result as Record<string, unknown> };
 };
+const peerRejected = (error: string): Response => error.startsWith("stale_plan:") || /plan changed|conflict/i.test(error) ? json({ code: "stale_plan", message: "Plan changed; review it before applying" }, 409) : error.startsWith("invalid_input:") ? json({ code: "invalid_input", message: "Peer request is invalid" }, 400) : json({ code: "peer_error", message: "Peer request failed" }, 502);
 
 export const createUiHandler = (options: UiServerOptions): ((request: Request) => Promise<Response | undefined>) => {
   const machineId = options.machineId ?? "default";
   if (!ID_PATTERN.test(machineId)) throw new Error("invalid machine id");
+  const isPeerMachine = (id: string): boolean => options.mode === "hub" && (options.hub?.listPeers?.().some(peer => peer.machine_id === id) ?? false);
   const sessions = new Map<string, LocalSession>();
   const oauthFlows = new Map<string, { flow: Promise<unknown>; controller: AbortController }>();
   const eventListeners = new Set<(event: unknown) => void>();
@@ -161,6 +189,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       return { value: await operation() };
     });
     if (pathname === "/api/inventory" && request.method === "GET") {
+      return withWriteLock(async () => {
       const [scope, rev, targets, vault] = await Promise.all([resolveScope(options.storeRoot, machineId), revision(), context.targets ?? [], getVault()]);
       const sharedManifest = await readJson(path.join(options.storeRoot, "shared", "config.json")) as ScopeManifest;
       const peers = options.mode === "hub" ? options.hub?.listPeers?.() ?? [] : [];
@@ -180,18 +209,20 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const localMachine = options.mode === "hub" ? peerIds[0] ?? machineId : machineId;
       const machineOnboardingNeeded = Object.values(machineManifests).every(m => !Object.keys(m.skills ?? {}).length && !Object.keys(m.mcps ?? {}).length);
       return json({ mode: options.mode === "hub" ? "hub" : "folder", localMachine, revision: rev, vaultRevision: vault?.revision ?? "empty", vaultUnlocked: Boolean(vault), machines, scopes: { shared: sanitizeManifestForClient(sharedManifest), machines: sanitizeManifestForClient(options.mode === "hub" ? machineManifests : { [machineId]: await readJson(path.join(options.storeRoot, "machines", machineId, "config.json")) as ScopeManifest }) }, effective, targets: Object.fromEntries(targets.map(t => [t.id, t])), doctorSummary: { errors: diagnostics.filter(x => x.level === "error").length, warnings: diagnostics.filter(x => x.level === "warning").length }, onboardingNeeded: !(Object.keys(sharedManifest.skills ?? {}).length || Object.keys(sharedManifest.mcps ?? {}).length) && machineOnboardingNeeded });
+      });
     }
     if (pathname === "/api/events" && request.method === "GET") {
       const token = options.mode === "hub" ? options.hub?.sessionToken?.(request) : csrfByCookie(request)?.token;
       const valid = () => token !== undefined && (options.mode === "hub" ? options.hub?.sessionValid?.(token) === true : (sessions.get(token)?.expires ?? 0) > Date.now());
+      if (!valid()) return json({ code: "unauthorized", message: "A live session is required for events" }, 401);
       return thisEvents(request, (listener) => { eventListeners.add(listener); const unsubscribeHub = options.hub?.subscribeEvents(listener); return () => { eventListeners.delete(listener); unsubscribeHub?.(); }; }, valid);
     }
     if (pathname === "/api/scopes/shared" || /^\/api\/scopes\/machine:[a-z0-9][a-z0-9_-]{0,63}$/.test(pathname)) {
       const scope = decodeURIComponent(pathname.slice("/api/scopes/".length)); if (!validScope(scope)) return json({ code: "invalid_scope", message: "Invalid scope" }, 400);
       if (request.method === "PUT") {
         const body = await request.json() as { manifest?: unknown; expectedRevision?: string };
-        let manifest: ScopeManifest; try { manifest = decodeUiManifest(body.manifest); } catch { return json({ code: "invalid_manifest", message: "Invalid manifest" }, 400); }
-        const target = path.join(scopePath(options.storeRoot, scope), "config.json"); const write = await conditionalWrite(body.expectedRevision, async () => { await (await containRoot(options.storeRoot)).assertContained(target); const prior = decodeUiManifest(await readJson(target)); manifest = decodeUiManifest(preserveRedacted(manifest, prior)); await atomicWriteFile(target, canonicalJsonString(manifest)); return revision(); });
+        if (!body.manifest || typeof body.manifest !== "object") return json({ code: "invalid_manifest", message: "Invalid manifest" }, 400);
+        const target = path.join(scopePath(options.storeRoot, scope), "config.json"); const write = await conditionalWrite(body.expectedRevision, async () => { await (await containRoot(options.storeRoot)).assertContained(target); const prior = decodeUiManifest(await readJson(target)); const restored = preserveRedacted(body.manifest, prior); const manifest = decodeUiManifest(restored); await atomicWriteFile(target, canonicalJsonString(manifest)); return revision(); });
         if (write.conflict) return json({ code: "revision_conflict", revision: write.conflict }, 409);
         await broadcast(); return json({ revision: write.value });
       }
@@ -211,17 +242,34 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const body = await request.json() as { spec?: unknown; markdown?: unknown; expectedRevision?: string };
       if (!body.spec || typeof body.spec !== "object" || typeof body.markdown !== "string") return json({ message: "Invalid skill" }, 400);
       const markdown = body.markdown; const spec = body.spec;
+      const writeSkillFile = options.writeSkillFile ?? atomicWriteFile;
+      let suppliedSkill: ScopeManifest["skills"] extends Record<string, infer V> | undefined ? V : never;
+      try { suppliedSkill = decodeUiManifest({ skills: { [id]: spec } }).skills?.[id] as typeof suppliedSkill; } catch { return json({ message: "Invalid skill specification" }, 400); }
       try { validateSkillFrontmatter(markdown, "SKILL.md"); } catch { return json({ message: "Invalid skill frontmatter" }, 400); }
-      const manifestFile = path.join(scopePath(options.storeRoot, scope), "config.json"); const guard = await containRoot(options.storeRoot); const dir = path.join(scopePath(options.storeRoot, scope), "skills", id); const md = path.join(dir, "SKILL.md");
+      const manifestFile = path.join(scopePath(options.storeRoot, scope), "config.json"); const guard = await containRoot(options.storeRoot);
       const write = await conditionalWrite(body.expectedRevision, async () => {
-        const manifest = decodeUiManifest(await readJson(manifestFile)); const next = decodeUiManifest({ ...manifest, skills: { ...(manifest.skills ?? {}), [id]: spec } });
-        await guard.assertContained(manifestFile); await guard.assertContained(dir); await guard.assertContained(md);
+        const requestedDir = suppliedSkill.path ? path.resolve(options.storeRoot, ...suppliedSkill.path.split("/")) : path.join(scopePath(options.storeRoot, scope), "skills", id);
+        await guard.assertContained(manifestFile); await guard.assertContained(requestedDir); await guard.assertContained(path.join(requestedDir, "SKILL.md"));
+        const manifest = decodeUiManifest(await readJson(manifestFile));
+        const priorSpec = manifest.skills?.[id];
+        const skillSpec = { ...suppliedSkill, ...((suppliedSkill.path === undefined && priorSpec?.path !== undefined) ? { path: priorSpec.path } : {}) };
+        const next = decodeUiManifest({ ...manifest, skills: { ...(manifest.skills ?? {}), [id]: skillSpec } });
+        const configured = next.skills?.[id]?.path;
+        const dir = configured ? path.resolve(options.storeRoot, ...configured.split("/")) : path.join(scopePath(options.storeRoot, scope), "skills", id);
+        const md = path.join(dir, "SKILL.md");
+        await guard.assertContained(dir); await guard.assertContained(md);
         let priorMarkdown: Buffer | undefined; let priorManifest: Buffer | undefined;
         try { priorMarkdown = await fs.readFile(md); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         try { priorManifest = await fs.readFile(manifestFile); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         await fs.mkdir(dir, { recursive: true });
-        try { await atomicWriteFile(md, markdown); await atomicWriteFile(manifestFile, canonicalJsonString(next)); }
-        catch (error) { if (priorMarkdown) await atomicWriteFile(md, priorMarkdown); else await fs.rm(md, { force: true }); if (priorManifest) await atomicWriteFile(manifestFile, priorManifest); else await fs.rm(manifestFile, { force: true }); throw error; }
+        try { await writeSkillFile(md, markdown); await writeSkillFile(manifestFile, canonicalJsonString(next)); }
+        catch (error) {
+          const rollbackErrors: unknown[] = [];
+          try { if (priorMarkdown) await writeSkillFile(md, priorMarkdown); else await fs.rm(md, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
+          try { if (priorManifest) await writeSkillFile(manifestFile, priorManifest); else await fs.rm(manifestFile, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
+          if (rollbackErrors.length) throw new AggregateError([error, ...rollbackErrors], "Skill save failed and rollback was incomplete");
+          throw error;
+        }
         return revision();
       });
       if (write.conflict) return json({ code: "revision_conflict", revision: write.conflict }, 409); await broadcast(); return json({ revision: write.value });
@@ -255,6 +303,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       let fields; try { fields = validateSkillFrontmatter(markdownFile.bytes.toString("utf8"), "SKILL.md"); } catch { return json({ message: "Invalid SKILL.md frontmatter" }, 400); }
       const id = body.id ?? (typeof fields.name === "string" ? fields.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-|-$/g, "").slice(0, 64) : ""); if (!ID_PATTERN.test(id)) return json({ message: "Skill frontmatter name does not produce a valid id" }, 400);
       const guard = await containRoot(options.storeRoot); const destination = path.join(scopePath(options.storeRoot, body.scope), "skills", id); const manifestFile = path.join(scopePath(options.storeRoot, body.scope), "config.json");
+      const writeSkillFile = options.writeSkillFile ?? atomicWriteFile;
       await guard.assertContained(destination); await guard.assertContained(manifestFile);
       const configuredPath = `${body.scope === "shared" ? "shared" : `machines/${body.scope.slice(8)}`}/skills/${id}`;
       const write = await withWriteLock(async () => {
@@ -264,11 +313,13 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         let priorManifest: Buffer | undefined; try { priorManifest = await fs.readFile(manifestFile); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         try {
           await fs.mkdir(destination, { recursive: true });
-          for (const file of staged) await atomicWriteFile(path.join(destination, ...file.relative.split("/")), file.bytes);
-          await atomicWriteFile(manifestFile, canonicalJsonString(next));
+          for (const file of staged) await writeSkillFile(path.join(destination, ...file.relative.split("/")), file.bytes);
+          await writeSkillFile(manifestFile, canonicalJsonString(next));
         } catch (error) {
-          for (const file of staged) { const output = path.join(destination, ...file.relative.split("/")); const prior = previous.get(file.relative); if (prior) await atomicWriteFile(output, prior).catch(() => undefined); else await fs.rm(output, { force: true }).catch(() => undefined); }
-          if (priorManifest) await atomicWriteFile(manifestFile, priorManifest).catch(() => undefined); else await fs.rm(manifestFile, { force: true }).catch(() => undefined);
+          const rollbackErrors: unknown[] = [];
+          for (const file of staged) { const output = path.join(destination, ...file.relative.split("/")); const prior = previous.get(file.relative); try { if (prior) await writeSkillFile(output, prior); else await fs.rm(output, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); } }
+          try { if (priorManifest) await writeSkillFile(manifestFile, priorManifest); else await fs.rm(manifestFile, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
+          if (rollbackErrors.length) throw new AggregateError([error, ...rollbackErrors], "Skill import failed and rollback was incomplete");
           throw error;
         }
         return revision();
@@ -281,18 +332,26 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         await exportBundle(options.storeRoot, temp); const document = JSON.parse(await fs.readFile(temp, "utf8")) as { files?: { path: string; data: string }[] };
         for (const file of document.files ?? []) if (/^(?:shared|machines\/[^/]+)\/config\.json$/.test(file.path)) {
           const manifest = JSON.parse(Buffer.from(file.data, "base64").toString("utf8"));
-          if (canonicalJsonString(sanitizeManifestForClient(manifest)) !== canonicalJsonString(manifest)) return json({ code: "inline_credentials", message: "Bundle export blocked: replace inline credentials with header_refs, env_refs, or bearer_env first" }, 400);
+          if (manifestHasInlineCredentials(manifest) || canonicalJsonString(sanitizeManifestForClient(manifest)) !== canonicalJsonString(manifest)) return json({ code: "inline_credentials", message: "Bundle export blocked: replace inline credentials with header_refs, env_refs, or bearer_env first" }, 400);
         }
         const bytes = await fs.readFile(temp); return new Response(bytes, { headers: { "content-type": "application/json", "content-disposition": "attachment; filename=trousse-bundle.json" } });
       } finally { await fs.rm(temp, { force: true }); }
     }
     if (pathname === "/api/bundle/import" && request.method === "POST") {
       const body = await request.json() as { bundle?: unknown; overwrite?: boolean }; const file = path.join(options.stateDir, `import-${randomBytes(8).toString("hex")}.json`); await (await containRoot(options.stateDir)).assertContained(file); await fs.mkdir(options.stateDir, { recursive: true }); await atomicWriteFile(file, JSON.stringify(body.bundle ?? body), 0o600);
-      try { const result = await importBundle(options.storeRoot, file, { overwrite: body.overwrite === true }); await broadcast(); return json(result); } finally { await fs.rm(file, { force: true }); }
+      try {
+        const bundle = body.bundle ?? body;
+        const files = bundle && typeof bundle === "object" && Array.isArray((bundle as { files?: unknown }).files) ? (bundle as { files: { path?: string; data?: string }[] }).files : [];
+        for (const entry of files) if (typeof entry.path === "string" && /^(?:shared|machines\/[^/]+)\/config\.json$/.test(entry.path) && typeof entry.data === "string") {
+          let manifest: unknown; try { manifest = JSON.parse(Buffer.from(entry.data, "base64").toString("utf8")); } catch { continue; }
+          if (manifestHasInlineCredentials(manifest)) return json({ code: "inline_credentials", message: "Bundle contains inline credentials; replace them with credential references" }, 400);
+        }
+        const result = await withWriteLock(() => importBundle(options.storeRoot, file, { overwrite: body.overwrite === true })); await broadcast(); return json(result);
+      } finally { await fs.rm(file, { force: true }); }
     }
     if (pathname === "/api/plan" && request.method === "POST") {
       const body = await request.json().catch(() => ({})) as { machineId?: string };
-      if (options.mode === "hub" && body.machineId && body.machineId !== machineId) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "plan", {}); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return json({ code: "peer_plan_rejected", message: "Peer rejected plan request" }, 409); const result = envelope.result; if (typeof result.planDigest !== "string" || !/^[a-f0-9]{64}$/i.test(result.planDigest) || !Array.isArray(result.actions)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid plan" }, 502); return json(uiPlan(result, body.machineId, await revision())); }
+      if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "plan", {}); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); const result = envelope.result; if (typeof result.planDigest !== "string" || !/^[a-f0-9]{64}$/i.test(result.planDigest) || !Array.isArray(result.actions)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid plan" }, 502); return json(uiPlan(result, body.machineId, await revision())); }
       const result = await planMachine(context);
       return json(uiPlan(result, machineId, await revision()));
     }
@@ -301,19 +360,19 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       if (body.force !== undefined && typeof body.force !== "boolean") return json({ code: "invalid_force", message: "force must be a boolean" }, 400);
       const force = body.force === true;
       if (!force && (typeof body.expectedPlanDigest !== "string" || !/^[a-f0-9]{64}$/i.test(body.expectedPlanDigest.trim()))) return json({ code: "plan_digest_required", message: "A valid expectedPlanDigest is required" }, 400);
-      if (options.mode === "hub" && body.machineId && body.machineId !== machineId) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "apply", { expectedPlanDigest: force ? undefined : body.expectedPlanDigest!.trim(), force }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return json({ code: "peer_apply_rejected", message: "Peer rejected apply request" }, 409); const result = envelope.result; if (typeof result.applicationId !== "string" || !result.applicationId.trim() || !result.plan || typeof result.plan !== "object") return json({ code: "invalid_peer_response", message: "Peer returned an invalid apply result" }, 502); const plan = result.plan as { planDigest?: string; actions?: readonly unknown[] }; return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: plan.planDigest ?? body.expectedPlanDigest ?? "", summary: `${plan.actions?.length ?? 0} changes` }); }
+      if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "apply", { expectedPlanDigest: force ? undefined : body.expectedPlanDigest!.trim(), force }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); const result = envelope.result; if (typeof result.applicationId !== "string" || !result.applicationId.trim() || !result.plan || typeof result.plan !== "object") return json({ code: "invalid_peer_response", message: "Peer returned an invalid apply result" }, 502); const plan = result.plan as { planDigest?: string; actions?: readonly unknown[] }; return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: plan.planDigest ?? body.expectedPlanDigest ?? "", summary: `${plan.actions?.length ?? 0} changes` }); }
       const plan = await planMachine(context); if (!force && body.expectedPlanDigest!.trim() !== plan.planDigest) return json({ code: "plan_digest_mismatch", message: "Plan changed; review it before applying" }, 409);
       const result = await applyPlan(context, { expectedPlanDigest: force ? undefined : body.expectedPlanDigest!.trim(), force }); await broadcast(); return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: result.plan.planDigest, summary: `${result.plan.actions.length} changes` });
     }
     if (pathname === "/api/history" && request.method === "GET") {
       const requestedMachine = url.searchParams.get("machineId");
-      if (options.mode === "hub" && requestedMachine && requestedMachine !== machineId) return json({ code: "not_supported_for_remote_peer", message: "History is not available for remote peers" }, 501);
+      if (options.mode === "hub" && requestedMachine && isPeerMachine(requestedMachine)) return json({ code: "not_supported_for_remote_peer", message: "History is not available for remote peers" }, 501);
       const dir = path.join(options.stateDir, "backups"); const applications: unknown[] = [];
       try { const guard = await containRoot(options.stateDir); for (const file of await fs.readdir(dir)) { if (!file.endsWith(".json")) continue; try { const journalPath = path.join(dir, file); await guard.assertContained(journalPath); const journal = await readJson(journalPath); if (journal && typeof journal === "object") { const raw = journal as { applicationId?: string; status?: string; createdAt?: string }; if (raw.status === "applied" || raw.status === "rolled-back") applications.push({ id: raw.applicationId ?? file.slice(0, -5), machineId, appliedAt: raw.createdAt ?? "", planDigest: "", summary: raw.status === "applied" ? "Application" : "Rolled back" }); } } catch {} } } catch {}
       return json({ applications });
     }
     if (pathname === "/api/rollback" && request.method === "POST") {
-      const body = await request.json() as { applicationId?: string; machineId?: string }; if (options.mode === "hub" && body.machineId && body.machineId !== machineId) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "rollback", { applicationId: body.applicationId }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok || envelope.result.rolledBack !== true) return json({ code: "peer_rollback_rejected", message: "Peer rejected rollback request" }, 409); return json(envelope.result); }
+      const body = await request.json() as { applicationId?: string; machineId?: string }; if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "rollback", { applicationId: body.applicationId }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (envelope.result.rolledBack !== true) return json({ code: "invalid_peer_response", message: "Peer returned an invalid rollback result" }, 502); return json(envelope.result); }
       if (typeof body.applicationId !== "string") return json({ message: "applicationId is required" }, 400); await rollbackApplication(context, body.applicationId); await broadcast(); return json({ applicationId: body.applicationId, rolledBack: true });
     }
     if (pathname === "/api/discover" && request.method === "POST") {
@@ -336,22 +395,38 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const groups = new Map<string, { scope: "shared" | "machine"; targetId: string; kind: "skill" | "mcp"; ids: string[] }>();
       for (const item of body.items ?? []) { const scope = item.scope === "shared" ? "shared" : "machine"; const targetId = item.targetId ?? item.harness; const key = `${scope}\0${targetId}\0${item.kind}`; const group = groups.get(key) ?? { scope, targetId, kind: item.kind, ids: [] }; group.ids.push(item.id); groups.set(key, group); }
       const adopted: string[] = []; const skipped: string[] = [];
-      for (const group of groups.values()) { const result = await adoptItems(context, { ids: group.ids, scope: group.scope, targets: [group.targetId], kind: group.kind }); adopted.push(...result.adopted); skipped.push(...result.skipped); }
+      try {
+        await withWriteLock(async () => {
+          const scopeIds = [...new Set((body.items ?? []).map(item => item.scope))]; const oldFiles = new Map<string, Buffer | undefined>();
+          const storeGuard = await containRoot(options.storeRoot);
+          for (const scopeId of scopeIds) { const file = path.join(scopePath(options.storeRoot, scopeId), "config.json"); await storeGuard.assertContained(file); try { oldFiles.set(file, await fs.readFile(file)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; oldFiles.set(file, undefined); } }
+          try {
+            for (const group of groups.values()) { const result = await adoptItems(context, { ids: group.ids, scope: group.scope, targets: [group.targetId], kind: group.kind }); adopted.push(...result.adopted); skipped.push(...result.skipped); }
+            for (const scopeId of scopeIds) { const manifest = await readJson(path.join(scopePath(options.storeRoot, scopeId), "config.json")); if (manifestHasInlineCredentials(manifest)) throw new Error("Adoption contains inline credentials; use credential references"); }
+          } catch (error) {
+            const rollbackErrors: unknown[] = [];
+            for (const [file, bytes] of oldFiles) try { if (bytes) await atomicWriteFile(file, bytes); else await fs.rm(file, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
+            if (rollbackErrors.length) throw new AggregateError([error, ...rollbackErrors], "Adoption failed and rollback was incomplete");
+            throw error;
+          }
+        });
+      } catch { return json({ code: "inline_credentials", message: "Adoption contains inline credentials; use credential references" }, 400); }
       await broadcast(); return json({ adopted, skipped });
     }
     if (pathname === "/api/doctor" && request.method === "GET") {
       const requestedMachine = url.searchParams.get("machineId");
-      if (options.mode === "hub" && requestedMachine && requestedMachine !== machineId) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(requestedMachine, "doctor"); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok || !Array.isArray(envelope.result.findings)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid doctor result" }, 502); const result = envelope.result as { findings: readonly { level: string; message: string }[] }; return json({ diagnostics: result.findings.map(item => ({ severity: item.level, message: item.message })) }); }
+      if (options.mode === "hub" && requestedMachine && isPeerMachine(requestedMachine)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(requestedMachine, "doctor"); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (!Array.isArray(envelope.result.findings)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid doctor result" }, 502); const result = envelope.result as { findings: readonly { level: string; message: string }[] }; return json({ diagnostics: result.findings.map(item => ({ severity: item.level, message: item.message })) }); }
       const result = await runDoctor(context); return json({ diagnostics: result.findings.map(x => ({ severity: x.level, message: x.message })) });
     }
     if (pathname === "/api/verify" && request.method === "POST") {
       const body = await request.json().catch(() => ({})) as { machineId?: string };
-      if (options.mode === "hub" && body.machineId && body.machineId !== machineId) return json({ code: "not_supported_for_remote_peer", message: "Verification is not available for remote peers" }, 501);
+      if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) return json({ code: "not_supported_for_remote_peer", message: "Verification is not available for remote peers" }, 501);
       const results = await runVerify(context); const diagnostics = results.map(x => ({ severity: x.status === "failed" ? "error" : "notice", message: `${x.targetId}: ${x.message}` })); return json({ ok: results.every(x => x.status !== "failed"), diagnostics });
     }
     if (pathname === "/api/vault/status" && request.method === "GET") {
       const [vault, scope] = await Promise.all([getVault(), resolveScope(options.storeRoot, machineId)]);
-      const configured = Object.entries(scope.mcps).filter(([, item]) => item.config.url && item.config.oauth).map(([mcpId, item]) => ({ mcpId, mode: "oauth", config: item.config }));
+      const allScopes = options.mode === "hub" ? await Promise.all((options.hub?.listPeers?.() ?? []).map(peer => resolveScope(options.storeRoot, peer.machine_id))) : [scope];
+      const configured = [...new Map(allScopes.flatMap(machineScope => Object.entries(machineScope.mcps).filter(([, item]) => item.config.url && item.config.oauth).map(([mcpId, item]) => [mcpId, { mcpId, mode: "oauth", config: item.config }] as const))).values()];
       if (!vault) return json({ unlocked: false, revision: "empty", secrets: [], oauth: configured.map(({ mcpId, mode }) => ({ mcpId, connected: false, mode })) });
       const secrets = vault.revision === "empty" ? [] : await Effect.runPromise(vault.api.listSecretNames());
       const oauth = await Promise.all(configured.map(async ({ mcpId, mode }) => {
@@ -362,22 +437,23 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     if (pathname === "/api/vault/secrets" && request.method === "POST") {
       const body = await request.json() as { name?: string; value?: string }; if (!body.name || !/^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(body.name) || typeof body.value !== "string") return json({ message: "Invalid secret" }, 400);
-      await (await containRoot(options.storeRoot)).assertContained(vaultPath); const key = await ensureVaultKey(keychain); const vault = options.vault ?? makeVaultService(vaultPath, key); await Effect.runPromise(vault.setSecret(body.name, body.value)); await broadcast(); return json({ name: body.name });
+      await (await containRoot(options.storeRoot)).assertContained(vaultPath); const key = await ensureVaultKey(keychain); const vault = options.vault ?? makeVaultService(vaultPath, key); await withWriteLock(() => Effect.runPromise(vault.setSecret(body.name!, body.value!))); await broadcast(); return json({ name: body.name });
     }
     const deleteSecret = /^\/api\/vault\/secrets\/([^/]+)$/.exec(pathname);
     if (deleteSecret && request.method === "DELETE") {
-      const name = decodeURIComponent(deleteSecret[1]!); if (!/^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(name)) return json({ message: "Invalid secret name" }, 400); const vault = await getVault(); if (!vault) return json({ code: "vault_locked", message: "Vault is locked" }, 409); await Effect.runPromise(vault.api.deleteSecret(name)); await broadcast(); return json({ ok: true });
+      const name = decodeURIComponent(deleteSecret[1]!); if (!/^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(name)) return json({ message: "Invalid secret name" }, 400); const vault = await getVault(); if (!vault) return json({ code: "vault_locked", message: "Vault is locked" }, 409); await withWriteLock(() => Effect.runPromise(vault.api.deleteSecret(name))); await broadcast(); return json({ ok: true });
     }
     const authMcp = /^\/api\/auth\/mcp\/([^/]+)$/.exec(pathname);
     if (authMcp && request.method === "POST") {
       const id = decodeURIComponent(authMcp[1]!); if (!ID_PATTERN.test(id)) return json({ message: "Invalid MCP id" }, 400); const scope = await resolveScope(options.storeRoot, machineId); const mcp = scope.mcps[id]?.config; if (!mcp?.url || !mcp.oauth) return json({ mode: "native-fallback", instructions: "Configure native MCP authentication." });
       if (options.mode === "hub" && !["localhost", "127.0.0.1", "[::1]"].includes(new URL(options.publicOrigin ?? request.url).hostname)) return json({ mode: "native-fallback", instructions: "Run `trousse auth " + id + "` on a local machine (or connect via localhost) so the OAuth redirect can reach the local loopback callback." });
       await (await containRoot(options.storeRoot)).assertContained(vaultPath); const key = await ensureVaultKey(keychain); const vault = options.vault ?? makeVaultService(vaultPath, key);
+      const resourceUrl = mcp.oauth.resource ?? mcp.url;
       oauthFlows.get(id)?.controller.abort();
       if (oauthFlows.size >= 8) { const oldest = oauthFlows.keys().next().value; if (oldest) oauthFlows.get(oldest)?.controller.abort(); }
       let resolveUrl!: (value: string) => void; const urlReady = new Promise<string>((resolve) => { resolveUrl = resolve; });
       const controller = new AbortController();
-      const flow = authorizeOAuth(id, mcp.oauth.resource ?? mcp.url, vault, { signal: controller.signal, openAuthorizationUrl: async url => { resolveUrl(url); } });
+      const flow = withWriteLock(() => authorizeOAuth(id, resourceUrl, vault, { signal: controller.signal, openAuthorizationUrl: async url => { resolveUrl(url); } }));
       const record = { flow, controller }; oauthFlows.set(id, record);
       void flow.then(async () => { if (oauthFlows.get(id) === record) oauthFlows.delete(id); if (options.hub?.broadcastVaultUpdated) await options.hub.broadcastVaultUpdated(); else await broadcast(); }, () => { if (oauthFlows.get(id) === record) oauthFlows.delete(id); });
       const outcome = await Promise.race([urlReady.then(url => ({ kind: "url" as const, url })), flow.then(result => ({ kind: "done" as const, result }))]);
@@ -388,7 +464,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
   };
   return async (request) => {
     const url = new URL(request.url);
-    if (url.pathname.startsWith("/api/")) { try { return await apiGate(request); } catch { return json({ code: "request_failed", message: "Request failed" }, 400); } }
+    if (url.pathname.startsWith("/api/")) { try { return await apiGate(request); } catch (error) { if (error instanceof AggregateError && error.message.includes("rollback was incomplete")) return json({ code: "rollback_failed", message: "The write failed and rollback was incomplete" }, 500); return json({ code: "request_failed", message: "Request failed" }, 400); } }
     if (request.method === "GET") {
       const asset = await serveEmbeddedAsset(url.pathname, options); if (asset) return asset;
       if (!url.pathname.includes(".")) return await serveEmbeddedAsset("/index.html", options) ?? new Response("Not found", { status: 404 });

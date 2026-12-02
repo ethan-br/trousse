@@ -747,6 +747,14 @@ describe("skills", () => {
     ).toThrow(ValidationError);
   });
 
+  test("accepts optional boolean frontmatter scalars while keeping standard fields strict", () => {
+    const parsed = parseFrontmatter("---\nname: browser\ndescription: Browser automation.\nhidden: true\n---\n");
+    expect(parsed?.hidden).toBe(true);
+    expect(() => parseFrontmatter("---\nname: true\ndescription: Browser automation.\n---\n")).toThrow(ValidationError);
+    expect(() => parseFrontmatter("---\nname: browser\ndescription: true\n---\n")).toThrow(ValidationError);
+    expect(() => parseFrontmatter("---\nname: browser\ndescription: Browser automation.\nlicense: false\n---\n")).toThrow(ValidationError);
+  });
+
   test("rejects duplicate keys and malformed YAML", () => {
     expect(() => parseFrontmatter("---\nname: one\nname: two\ndescription: prose\n---\n")).toThrow(ValidationError);
     expect(() => parseFrontmatter("---\nname: &k name\n*k : second\ndescription: prose\n---\n")).toThrow(

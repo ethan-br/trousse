@@ -53,11 +53,15 @@ const listenForCallback = async (expected: string, timeoutMs: number, signal?: A
 export interface OAuthFlowOptions { readonly fetcher?: OAuthFetcher; readonly callbackTimeoutMs?: number; readonly openAuthorizationUrl?: (url: string) => Promise<void>; readonly clientMetadataUrl?: string; readonly signal?: AbortSignal }
 const validToken = (v: any): v is Record<string, unknown> => !!v && typeof v.access_token === "string" && v.access_token.length > 0 && typeof v.token_type === "string" && v.token_type.toLowerCase() === "bearer" && (v.refresh_token === undefined || (typeof v.refresh_token === "string" && v.refresh_token.length > 0)) && (v.expires_in === undefined || (typeof v.expires_in === "number" && Number.isFinite(v.expires_in) && v.expires_in > 0));
 export const authorizeOAuth = async (mcpId: string, resourceUrl: string, vault: VaultApi, options: OAuthFlowOptions = {}): Promise<OAuthTokenRecord | OAuthFallbackResult> => {
- const fetcher=options.fetcher??fetch; const discovery=await discoverOAuth(resourceUrl,fetcher); const metadata=discovery.authorizationServer;
+ const baseFetcher=options.fetcher??fetch; const deadline=new AbortController(); const timer=setTimeout(()=>deadline.abort(new Error("OAuth flow deadline exceeded")),options.callbackTimeoutMs??180_000); timer.unref();
+ const signal=options.signal?AbortSignal.any([options.signal,deadline.signal]):deadline.signal;
+ const fetcher:OAuthFetcher=(input,init={})=>baseFetcher(input,{...init,signal});
+ try {
+ const discovery=await discoverOAuth(resourceUrl,fetcher); if(signal.aborted)throw signal.reason??new Error("OAuth flow cancelled"); const metadata=discovery.authorizationServer;
  const authorizationEndpoint=metadata.authorization_endpoint, tokenEndpoint=metadata.token_endpoint;
  if (!safeUrl(authorizationEndpoint) || !safeUrl(tokenEndpoint) || !Array.isArray(metadata.code_challenge_methods_supported) || !metadata.code_challenge_methods_supported.includes("S256")) throw new Error("OAuth endpoints or PKCE support are unsafe");
  const state=randomBytes(24).toString("base64url"), verifier=randomBytes(32).toString("base64url"), challenge=createHash("sha256").update(verifier).digest("base64url");
- const callback=await listenForCallback(state,options.callbackTimeoutMs??180_000,options.signal);
+ const callback=await listenForCallback(state,options.callbackTimeoutMs??180_000,signal);
  const callbackRejection=callback.wait.then(() => new Promise<never>(() => {}));
  const raceCallbackFailure=<T>(work:Promise<T>)=>Promise.race([work,callbackRejection]);
  try {
@@ -69,8 +73,10 @@ export const authorizeOAuth = async (mcpId: string, resourceUrl: string, vault: 
    const auth=new URL(authorizationEndpoint);auth.searchParams.set("response_type","code");auth.searchParams.set("client_id",clientId);auth.searchParams.set("redirect_uri",redirectUri);auth.searchParams.set("state",state);auth.searchParams.set("code_challenge",challenge);auth.searchParams.set("code_challenge_method","S256");auth.searchParams.set("resource",resourceUrl);
    if(options.openAuthorizationUrl)await raceCallbackFailure(options.openAuthorizationUrl(auth.toString()));const result=await callback.wait;
    const tokenResponse=await fetcher(tokenEndpoint,{method:"POST",redirect:"error",headers:{"content-type":"application/x-www-form-urlencoded",accept:"application/json"},body:new URLSearchParams({grant_type:"authorization_code",code:result.code,redirect_uri:redirectUri,client_id:clientId,code_verifier:verifier,resource:resourceUrl})});if(!tokenResponse.ok)throw new Error("OAuth token exchange failed");const token=await tokenResponse.json();if(!validToken(token))throw new Error("OAuth token response is invalid");
+   if(signal.aborted)throw signal.reason??new Error("OAuth flow cancelled");
    const record:OAuthTokenRecord={accessToken:token.access_token as string,...(typeof token.refresh_token==="string"?{refreshToken:token.refresh_token}:{}),tokenType:token.token_type as string,...(typeof token.expires_in==="number"?{expiresAt:new Date(Date.now()+token.expires_in*1000).toISOString()}:{}),...(typeof token.scope==="string"?{scope:token.scope}:{}),clientId,tokenEndpoint,resource:new URL(resourceUrl).toString(),authorizationEndpoint,registrationMode:useCimd?"cimd":typeof metadata.registration_endpoint==="string"?"dcr":"manual",updatedAt:new Date().toISOString()};await Effect.runPromise(vault.setOAuthToken(mcpId,record));return record;
  } finally {await callback.cleanup();}
+ } finally { clearTimeout(timer); }
 };
 export interface RefreshOptions { readonly fetcher?: OAuthFetcher; readonly lease?: RefreshLease; readonly force?: boolean; readonly rejectedAccessToken?: string; readonly expectedResource?: string; readonly signal?: AbortSignal }
 const refreshLocks = new Map<string, Promise<void>>();
