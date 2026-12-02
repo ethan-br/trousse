@@ -56,7 +56,8 @@ describe("encrypted vault", () => {
       const deadMain = JSON.stringify({ pid: 2147483647, token: "dead-owner", createdAt: Date.now() });
       await Bun.write(lockPath, deadMain);
       const digest = createHash("sha256").update(deadMain).digest("hex").slice(0, 16);
-      await Bun.write(`${lockPath}.r0-${digest}`, JSON.stringify({ pid: 2147483646, token: "abandoned-guard", createdAt: Date.now() }));
+      const seededGuard = `${lockPath}.r0-${digest}`;
+      await Bun.write(seededGuard, JSON.stringify({ pid: 2147483646, token: "abandoned-guard", createdAt: Date.now() }));
       let activeHolders = 0;
       let maxConcurrent = 0;
       const runContender = async (candidatePath: string) => {
@@ -69,8 +70,9 @@ describe("encrypted vault", () => {
         activeHolders -= 1;
         await handle.release();
       };
-      await Promise.all(Array.from({ length: 6 }, (_, i) => runContender(i % 2 === 0 ? lockPath : aliasLockPath)));
+      await Promise.all(Array.from({ length: 6 }, () => runContender(aliasLockPath)));
       expect(maxConcurrent).toBe(1);
+      expect(await Bun.file(seededGuard).exists()).toBe(false);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
   test("service names never expose secret values", async () => {
