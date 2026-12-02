@@ -331,6 +331,9 @@ export const importFromFleet = async (
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
 
+  const foldedPlannedFiles = new Map<string, { rel: string; file: { bytes: Buffer; mode: number; private: boolean } }>(
+    [...plannedFiles.entries()].map(([rel, file]) => [fold(rel), { rel, file }]),
+  );
   const existingDirectory = async (candidate: string): Promise<boolean> => {
     await storeRoot.assertContained(candidate);
     try { const info = await fs.lstat(candidate); return info.isDirectory() && !info.isSymbolicLink(); } catch { return false; }
@@ -346,10 +349,17 @@ export const importFromFleet = async (
     const skillFileRel = `${dirRelPosix}/SKILL.md`;
     const fullSkillFile = path.join(storeRoot.root, ...skillFileRel.split("/"));
     await storeRoot.assertContained(fullSkillFile);
-    const planned = plannedFiles.get(skillFileRel);
-    if (planned) {
-      validateSkillFrontmatter(planned.bytes.toString("utf8"), fullSkillFile);
+    const foldedPlanned = foldedPlannedFiles.get(fold(skillFileRel));
+    if (foldedPlanned) {
+      if (foldedPlanned.rel !== skillFileRel) {
+        throw new ValidationError({ message: "staged Fleet skill file collides case-insensitively with SKILL.md", path: foldedPlanned.rel });
+      }
+      validateSkillFrontmatter(foldedPlanned.file.bytes.toString("utf8"), fullSkillFile);
       return;
+    }
+    const existingSkillNames = (await loadExistingChildren(dirRelPosix)).get(fold("SKILL.md"));
+    if (!existingSkillNames?.has("SKILL.md")) {
+      throw new ValidationError({ message: "enabled Fleet skill is missing SKILL.md", path: fullSkillFile });
     }
     let stat;
     try { stat = await fs.lstat(fullSkillFile); }

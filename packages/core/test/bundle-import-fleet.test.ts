@@ -283,18 +283,20 @@ describe("portable bundles and Fleet migration", () => {
         await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
       }
     });
-    // 14. Staged lowercase skill.md is rejected regardless of platform flag.
+    // 14. Staged lowercase skill.md is rejected regardless of platform flag or an existing lowercase skill.md alias.
     await withTempDir(async (dir) => {
       const fleet = path.join(dir, "fleet");
       const target = path.join(dir, "trousse-lower-skill");
       await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { demo: { path: "custom/demo" } } }));
-      await writeTextFile(path.join(fleet, "shared", "custom", "demo", "skill.md"), "---\nname: demo\ndescription: Lower\n---\n");
+      await writeTextFile(path.join(fleet, "shared", "custom", "demo", "skill.md"), "not valid frontmatter\n");
       await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({}));
+      await writeTextFile(path.join(target, "shared", "custom", "demo", "skill.md"), "---\nname: demo\ndescription: ExistingLower\n---\n");
       const originalDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
       Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
       try {
         await expect(importFromFleet(fleet, target, { machineId: "m1" })).rejects.toThrow("SKILL.md");
         await expect(fs.access(path.join(target, "shared", "config.json"))).rejects.toThrow();
+        expect(await fs.readFile(path.join(target, "shared", "custom", "demo", "skill.md"), "utf8")).toContain("ExistingLower");
       } finally {
         if (originalDescriptor) Object.defineProperty(process, "platform", originalDescriptor);
       }
