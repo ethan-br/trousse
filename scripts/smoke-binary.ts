@@ -3,7 +3,29 @@ import os from "node:os";
 import path from "node:path";
 
 const root = path.resolve(import.meta.dir, "..");
-const binary = Bun.argv[2] ?? process.env.TROUSSE_SMOKE_BINARY ?? path.join(root, "dist", process.platform === "win32" ? "trousse.exe" : "trousse");
+const binary = path.resolve(Bun.argv[2] ?? process.env.TROUSSE_SMOKE_BINARY ?? path.join(root, "dist", process.platform === "win32" ? "trousse.exe" : "trousse"));
+type Child = { exitCode: number | null; kill: (signal?: NodeJS.Signals) => void; exited: Promise<number> };
+const stopChild = async (child: Child): Promise<void> => {
+  const signal = (name: NodeJS.Signals) => {
+    if (child.exitCode !== null) return;
+    try { child.kill(name); } catch { /* already exited */ }
+  };
+  const wait = async (timeoutMs: number): Promise<boolean> => {
+    if (child.exitCode !== null) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stopped = await Promise.race([
+      child.exited.then(() => true),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+    if (timer) clearTimeout(timer);
+    return stopped || child.exitCode !== null;
+  };
+  if (child.exitCode === null) {
+    signal("SIGTERM");
+    if (!(await wait(5_000))) signal("SIGKILL");
+  }
+  await child.exited;
+};
 const run = async (args: string[], cwd: string) => {
   const child = Bun.spawn([binary, ...args], { cwd, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
@@ -63,20 +85,6 @@ const readListenUrl = async (stdout: ReadableStream<Uint8Array>, exited: Promise
     }
   } finally { await reader.cancel().catch(() => undefined); }
 };
-const stopUi = async (child: { exitCode: number | null; kill: (signal?: NodeJS.Signals) => void; exited: Promise<number> }): Promise<void> => {
-  if (child.exitCode !== null) return;
-  try { child.kill("SIGTERM"); } catch { return; }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const exited = await Promise.race([
-    child.exited.then(() => true),
-    new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 5_000); }),
-  ]);
-  if (timer) clearTimeout(timer);
-  if (!exited && child.exitCode === null) {
-    try { child.kill("SIGKILL"); } catch { /* already gone */ }
-    throw new Error("ui process did not exit after SIGTERM");
-  }
-};
 const assertEmbeddedUi = async (url: string): Promise<void> => {
   const home = await fetch(`${url}/`, { signal: AbortSignal.timeout(20_000) });
   const html = await home.text();
@@ -91,6 +99,8 @@ const assertEmbeddedUi = async (url: string): Promise<void> => {
   if (inventoryResponse.status !== 200 || inventory.mode !== "folder") throw new Error(`GET /api/inventory did not return folder mode (${inventoryResponse.status}, mode=${String(inventory.mode)})`);
 };
 const temp = await mkdtemp(path.join(os.tmpdir(), "trousse-binary-smoke-"));
+let daemonProcess: Child | undefined;
+let uiProcess: Child | undefined;
 try {
   const help = await run(["--help"], temp); if (!help.includes("Commands:")) throw new Error("compiled binary help is missing");
   const result = await run(["init", "--json", "--store", path.join(temp, "store"), "--state-dir", path.join(temp, "state"), "--config-dir", temp], temp);
@@ -99,7 +109,7 @@ try {
   if (service.includes("/$bunfs/")) throw new Error("compiled binary service command contains an embedded filesystem path");
   const parsed = JSON.parse(service) as { command?: unknown };
   if (!Array.isArray(parsed.command) || parsed.command.some(part => typeof part !== "string")) throw new Error("daemon install did not return a service command");
-  const child = Bun.spawn(parsed.command as string[], { cwd: temp, stdout: "ignore", stderr: "ignore" });
+  daemonProcess = Bun.spawn(parsed.command as string[], { cwd: temp, stdout: "ignore", stderr: "ignore" });
   try {
     let running = false;
     for (let attempt = 0; attempt < 50; attempt += 1) {
@@ -112,23 +122,37 @@ try {
     if (!running) throw new Error("emitted daemon service command did not start");
     const stopped = await run(["daemon", "stop", "--json", "--store", path.join(temp, "store"), "--state-dir", path.join(temp, "state")], temp);
     if (!(JSON.parse(stopped) as { stopped?: boolean }).stopped) throw new Error("daemon stop did not stop the emitted service command");
-    await Promise.race([child.exited, new Promise((_, reject) => setTimeout(() => reject(new Error("daemon process did not exit after stop")), 5000))]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const exited = await Promise.race([
+      daemonProcess.exited.then(() => true),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 5_000); }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (!exited && daemonProcess.exitCode === null) throw new Error("daemon process did not exit after stop");
   } finally {
-    if (child.exitCode === null) child.kill("SIGTERM");
+    await stopChild(daemonProcess);
   }
   const ui = Bun.spawn([binary, "ui", "--port", "0", "--store", path.join(temp, "store"), "--state-dir", path.join(temp, "state"), "--config-dir", temp], { cwd: temp, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  uiProcess = ui;
   if (!ui.stdout || !ui.stderr) throw new Error("ui pipes were not created");
   const stderrText = readAll(ui.stderr);
   try {
     const url = await readListenUrl(ui.stdout, ui.exited);
     await assertEmbeddedUi(url);
   } catch (error) {
-    if (ui.exitCode === null) { try { ui.kill("SIGTERM"); } catch { /* already exiting */ } }
-    const stderr = await Promise.race([stderrText, new Promise<string>((resolve) => setTimeout(() => resolve(""), 1_000))]);
+    await stopChild(ui);
+    const stderr = await stderrText.catch(() => "");
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(stderr ? `${message}\n${stderr}` : message);
   } finally {
-    await stopUi(ui);
+    await stopChild(ui);
     await stderrText.catch(() => undefined);
   }
-} finally { await rm(temp, { recursive: true, force: true }); }
+} finally {
+  try {
+    if (daemonProcess) await stopChild(daemonProcess);
+    if (uiProcess) await stopChild(uiProcess);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}

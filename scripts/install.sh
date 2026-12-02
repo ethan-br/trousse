@@ -21,40 +21,88 @@ checksum_of() {
   die "sha256sum or shasum is required to verify the download"
 }
 
-release_tag() {
-  sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1
-}
-
-release_message() {
-  sed -n 's/.*"message"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1
-}
-
-asset_url() {
-  filename=$1
-  json_path=$2
-  awk -v filename="$filename" '
-    {
-      data = data $0 "\n"
+parse_release() {
+  awk '
+    BEGIN {
+      tag = ""; message = ""; in_string = 0; escape = 0; string = ""
+      depth = 0; expect_colon = 0; expect_value = 0; pending_key = ""
+      in_assets = 0; assets_depth = -1; in_asset = 0; asset_depth = -1
+      asset_name = ""; asset_url = ""
     }
+    { data = data $0 "\n" }
     END {
-      needle = "\"name\": \"" filename "\""
-      pos = index(data, needle)
-      if (pos == 0) {
-        needle = "\"name\":\"" filename "\""
-        pos = index(data, needle)
+      n = length(data)
+      for (i = 1; i <= n; i++) {
+        c = substr(data, i, 1)
+        if (in_string) {
+          if (escape) {
+            if (c == "n") string = string "\n"
+            else if (c == "r") string = string "\r"
+            else if (c == "t") string = string "\t"
+            else string = string c
+            escape = 0
+          } else if (c == "\\") escape = 1
+          else if (c == "\"") {
+            in_string = 0
+            if (expect_value) {
+              if (depth == 1 && pending_key == "tag_name") tag = string
+              else if (depth == 1 && pending_key == "message") message = string
+              else if (in_asset && depth == asset_depth && pending_key == "name") asset_name = string
+              else if (in_asset && depth == asset_depth && pending_key == "url") asset_url = string
+              expect_value = 0
+              pending_key = ""
+            } else {
+              pending_key = string
+              expect_colon = 1
+            }
+          } else string = string c
+          continue
+        }
+        if (c == "\"") { in_string = 1; string = ""; continue }
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") continue
+        if (expect_colon) {
+          if (c == ":") { expect_colon = 0; expect_value = 1; continue }
+          expect_colon = 0
+        }
+        if (c == "{" || c == "[") {
+          depth++
+          if (c == "[" && pending_key == "assets" && in_assets == 0) { in_assets = 1; assets_depth = depth }
+          if (c == "{" && in_assets && depth == assets_depth + 1) { in_asset = 1; asset_depth = depth; asset_name = ""; asset_url = "" }
+          pending_key = ""
+          expect_value = 0
+          continue
+        }
+        if (c == "}" || c == "]") {
+          if (in_asset && c == "}" && depth == asset_depth) {
+            if (asset_name != "" && asset_url != "") printf "%s %s %s\n", "asset", asset_name, asset_url
+            in_asset = 0
+            asset_depth = -1
+          }
+          if (in_assets && c == "]" && depth == assets_depth) in_assets = 0
+          depth--
+          pending_key = ""
+          expect_value = 0
+          continue
+        }
+        if (c == ",") { pending_key = ""; expect_value = 0 }
       }
-      if (pos == 0) exit 2
-      head = substr(data, 1, pos)
-      asset = ""
-      rest = head
-      while (match(rest, /https:\/\/api\.github\.com\/repos\/[^"]*\/releases\/assets\/[0-9]+/)) {
-        asset = substr(rest, RSTART, RLENGTH)
-        rest = substr(rest, RSTART + RLENGTH)
-      }
-      if (asset == "") exit 3
-      printf "%s\n", asset
+      gsub(/\r|\n/, " ", message)
+      if (tag != "") printf "tag=%s\n", tag
+      if (message != "") printf "message=%s\n", message
     }
-  ' "$json_path"
+  ' "$1"
+}
+
+release_value() {
+  key=$1
+  text=$2
+  printf '%s\n' "$text" | sed -n "s/^${key}=//p" | head -n 1
+}
+
+asset_from_release() {
+  name=$1
+  text=$2
+  printf '%s\n' "$text" | awk -v name="$name" '$1 == "asset" && $2 == name { print $3; exit }'
 }
 
 fetch_to() {
@@ -81,6 +129,7 @@ fetch_to() {
 
 command -v curl >/dev/null 2>&1 || die "curl is required to download Trousse"
 command -v tar >/dev/null 2>&1 || die "tar is required to extract Trousse"
+command -v awk >/dev/null 2>&1 || die "awk is required to read the GitHub release"
 
 uname_s=$(uname -s)
 case "$uname_s" in
@@ -107,7 +156,12 @@ esac
 
 version=${TROUSSE_VERSION:-latest}
 case "$version" in
-  *[!A-Za-z0-9._-]*) die "invalid TROUSSE_VERSION: $version" ;;
+  *[!A-Za-z0-9._+-]*) die "invalid TROUSSE_VERSION: $version" ;;
+esac
+case "$version" in
+  latest) ;;
+  v*) ;;
+  [0-9]*.[0-9]*.[0-9]*) version="v${version}" ;;
 esac
 
 if [ -n "${TROUSSE_INSTALL_DIR:-}" ]; then
@@ -125,9 +179,13 @@ esac
 
 token=${GITHUB_TOKEN:-${GH_TOKEN:-}}
 archive_name="trousse-${os}-${arch}.tar.gz"
-partial="$install_dir/.trousse-install-$$"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/trousse-install.XXXXXX")
-trap 'rm -rf "$tmp"; rm -f "$partial"' EXIT INT TERM
+partial=""
+cleanup() {
+  if [ -n "${tmp:-}" ]; then rm -rf "$tmp"; fi
+  if [ -n "${partial:-}" ]; then rm -f "$partial"; fi
+}
+trap cleanup EXIT INT TERM
 
 if [ "$version" = "latest" ]; then
   api="https://api.github.com/repos/${repo}/releases/latest"
@@ -136,17 +194,18 @@ else
 fi
 
 fetch_to "$api" "$tmp/release.json" "application/vnd.github+json"
-tag=$(release_tag "$tmp/release.json" || true)
+parsed=$(parse_release "$tmp/release.json") || die "could not parse the GitHub release response"
+tag=$(release_value tag "$parsed")
+message=$(release_value message "$parsed")
 if [ -z "$tag" ]; then
-  message=$(release_message "$tmp/release.json" || true)
   if [ -n "$message" ]; then
     die "could not resolve a Trousse release: $message"
   fi
   die "could not resolve a Trousse release from $repo"
 fi
 
-archive_url=$(asset_url "$archive_name" "$tmp/release.json" || true)
-sums_url=$(asset_url "SHA256SUMS.txt" "$tmp/release.json" || true)
+archive_url=$(asset_from_release "$archive_name" "$parsed")
+sums_url=$(asset_from_release "SHA256SUMS.txt" "$parsed")
 if [ -z "$archive_url" ] || [ -z "$sums_url" ]; then
   die "release $tag does not contain $archive_name and SHA256SUMS.txt"
 fi
@@ -172,9 +231,11 @@ if [ ! -f "$tmp/root/trousse" ]; then
 fi
 
 mkdir -p "$install_dir"
+partial=$(mktemp "$install_dir/.trousse.XXXXXX")
 cp "$tmp/root/trousse" "$partial"
 chmod 0755 "$partial"
 mv -f "$partial" "$install_dir/trousse"
+partial=""
 
 printf 'Installed Trousse %s to %s\n' "$tag" "$install_dir/trousse"
 case ":${PATH:-}:" in

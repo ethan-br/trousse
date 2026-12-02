@@ -11,6 +11,62 @@ try {
   # PowerShell 7 uses the OS TLS stack and may not expose ServicePointManager.
 }
 
+function ConvertTo-TrousseVersion {
+  param([string]$Value)
+  if ([string]::IsNullOrWhiteSpace($Value) -or $Value -eq 'latest') { return 'latest' }
+  if ($Value -match '^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$') { return "v$Value" }
+  return $Value
+}
+
+function Get-UserPathRaw {
+  $result = @{
+    Value = ''
+    Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+  }
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+  if (-not $key) { return $result }
+  try {
+    $hasPath = $false
+    foreach ($name in @($key.GetValueNames())) {
+      if ($name -eq 'Path') { $hasPath = $true; break }
+    }
+    if (-not $hasPath) { return $result }
+    $result.Kind = $key.GetValueKind('Path')
+    $raw = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($null -ne $raw) { $result.Value = [string]$raw }
+    return $result
+  } finally { $key.Close() }
+}
+
+function Set-UserPathRaw {
+  param(
+    [Parameter(Mandatory = $true)][string]$Value,
+    [Parameter(Mandatory = $true)][Microsoft.Win32.RegistryValueKind]$Kind
+  )
+  if ($Kind -ne [Microsoft.Win32.RegistryValueKind]::String -and $Kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+    $Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+  }
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+  if (-not $key) { throw 'Could not open HKCU\Environment for writing.' }
+  try { $key.SetValue('Path', $Value, $Kind) }
+  finally { $key.Close() }
+}
+
+function Test-PathEntryPresent {
+  param([AllowNull()][string]$Raw, [Parameter(Mandatory = $true)][string]$InstallDir)
+  $target = $InstallDir.Trim().TrimEnd('\', '/')
+  if ([string]::IsNullOrEmpty($Raw)) { return $false }
+  foreach ($part in ($Raw -split ';')) {
+    if ([string]::IsNullOrWhiteSpace($part)) { continue }
+    $trimmed = $part.Trim().TrimEnd('\', '/')
+    if ($trimmed -ieq $target) { return $true }
+    $expanded = [Environment]::ExpandEnvironmentVariables($part)
+    if ([string]::IsNullOrWhiteSpace($expanded)) { continue }
+    if ($expanded.Trim().TrimEnd('\', '/') -ieq $target) { return $true }
+  }
+  return $false
+}
+
 function Get-TrousseArchitecture {
   $arch = [string]$env:PROCESSOR_ARCHITECTURE
   if ($env:PROCESSOR_ARCHITEW6432) { $arch = [string]$env:PROCESSOR_ARCHITEW6432 }
@@ -85,7 +141,7 @@ function Save-TrousseUrl {
 $archName = Get-TrousseArchitecture
 $repo = if ($env:TROUSSE_REPO) { $env:TROUSSE_REPO } else { 'ethan-br/trousse' }
 if ($repo -notmatch '^[\w.-]+/[\w.-]+$') { throw "Invalid TROUSSE_REPO '$repo'. Expected owner/name." }
-$version = if ($env:TROUSSE_VERSION) { $env:TROUSSE_VERSION } else { 'latest' }
+$version = ConvertTo-TrousseVersion $(if ($env:TROUSSE_VERSION) { $env:TROUSSE_VERSION } else { 'latest' })
 if ($version -notmatch '^[\w.-]+$') { throw "Invalid TROUSSE_VERSION '$version'." }
 $installDir = if ($env:TROUSSE_INSTALL_DIR) { $env:TROUSSE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Trousse\bin' }
 if (-not $installDir) { throw 'Set TROUSSE_INSTALL_DIR. LOCALAPPDATA is not available.' }
@@ -141,21 +197,15 @@ try {
   $destination = Join-Path $installDir 'trousse.exe'
   Copy-Item -LiteralPath $exe -Destination $destination -Force
 
-  $existing = [Environment]::GetEnvironmentVariable('Path', 'User')
-  if (-not $existing) { $existing = '' }
-  $normalized = $installDir.TrimEnd('\')
-  $present = $false
-  foreach ($part in ($existing -split ';')) {
-    if ($part.TrimEnd('\') -ieq $normalized) { $present = $true; break }
-  }
-  if (-not $present) {
-    $updated = if ([string]::IsNullOrWhiteSpace($existing.Trim(';'))) { $installDir } else { $existing.TrimEnd(';') + ';' + $installDir }
-    [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
-    $sessionPresent = $false
-    foreach ($part in ($env:Path -split ';')) {
-      if ($part.TrimEnd('\') -ieq $normalized) { $sessionPresent = $true; break }
+  $pathInfo = Get-UserPathRaw
+  $rawPath = if ($null -eq $pathInfo.Value) { '' } else { [string]$pathInfo.Value }
+  if (-not (Test-PathEntryPresent -Raw $rawPath -InstallDir $installDir)) {
+    $updated = if ([string]::IsNullOrWhiteSpace($rawPath)) { $installDir } else { $rawPath.TrimEnd(';') + ';' + $installDir }
+    Set-UserPathRaw -Value $updated -Kind $pathInfo.Kind
+    $session = if ($null -eq $env:Path) { '' } else { [string]$env:Path }
+    if (-not (Test-PathEntryPresent -Raw $session -InstallDir $installDir)) {
+      $env:Path = if ([string]::IsNullOrEmpty($session)) { $installDir } else { $session.TrimEnd(';') + ';' + $installDir }
     }
-    if (-not $sessionPresent) { $env:Path = $env:Path.TrimEnd(';') + ';' + $installDir }
     Write-Host "Added $installDir to your user Path. Open a new terminal if this one was started before the change."
   }
   Write-Host "Installed Trousse $tag to $destination"
