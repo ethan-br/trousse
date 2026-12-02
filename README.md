@@ -1,87 +1,298 @@
 # Trousse
 
-Trousse keeps AI harness skills and MCP server configuration in one versionable store. It can write changes into Claude Code, Codex, Cursor, OpenCode, and Antigravity configuration, run stdio MCPs through a local proxy, encrypt shared credentials, and synchronize machines through a Hub.
+Trousse keeps skills and MCP server configuration in one store and applies it to Claude Code, Codex, Cursor, OpenCode, and Antigravity (including T3 Code Antigravity providers). A local Web UI edits that store. An encrypted vault and local proxy supply credentials to MCP servers, and an optional Hub syncs the store across machines.
+
+## Install
+
+macOS and Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/install.sh | sh
+```
+
+Windows x64 (PowerShell 5.1 or later):
+
+```powershell
+irm https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/install.ps1 | iex
+```
+
+`TROUSSE_VERSION` selects a release (`latest` by default). `TROUSSE_INSTALL_DIR` selects the install directory. `TROUSSE_REPO` selects the GitHub repository as `owner/name` (default `ethan-br/trousse`). Set `GITHUB_TOKEN` or `GH_TOKEN` when installing from a private repository or to avoid GitHub API rate limits (for a private repository, fetch the installer with that token or run `scripts/install.sh` / `scripts/install.ps1` from a local clone).
+
+The installer writes the binary to `~/.local/bin` on macOS and Linux, or to `%LOCALAPPDATA%\Trousse\bin` on Windows. On Windows it adds that directory to your user `Path` and updates the current PowerShell session's `$env:Path`; open a new terminal in any other window that was already running. On macOS and Linux it does not edit your shell profile. If the install directory is not on `PATH`, it prints the `export PATH=...` command for that directory (for the default location, `export PATH="$HOME/.local/bin:$PATH"`).
+
+Release assets on [GitHub Releases](https://github.com/ethan-br/trousse/releases):
+
+- `trousse-darwin-arm64.tar.gz`
+- `trousse-darwin-x64.tar.gz`
+- `trousse-linux-x64.tar.gz`
+- `trousse-linux-arm64.tar.gz`
+- `trousse-windows-x64.zip`
+- `SHA256SUMS.txt`
+
+After the install directory is on `PATH`, confirm the binary:
+
+```sh
+trousse --version
+```
+
+`trousse -v` and `trousse -V` print the same version. Building from source is covered at the bottom.
 
 ## Quickstart
 
-Build from source with [Bun](https://bun.sh):
+Paths below use `~`. On Windows that is `%USERPROFILE%`. The default store is `~/.trousse/store`. Machine state and the vault key live in `~/.trousse/state`.
+
+### Option A: Web UI (recommended)
 
 ```sh
-bun install
-bun run build:binary
-./dist/trousse init
-./dist/trousse ui --open
+trousse ui --open
 ```
 
-The default store is `~/.trousse/store`; machine state and vault key material live under `~/.trousse/state`. Pass `--store PATH`, `--state-dir PATH`, `--config-dir PATH`, or `--machine ID` to select other locations. The UI binds to `127.0.0.1`.
+The first run creates `~/.trousse/store` and `~/.trousse/state` if they are missing, then opens the UI at `http://127.0.0.1:3141`. The UI lists the harnesses installed on this machine. Adopt the skills and MCPs you want, review the plan, and apply it.
 
-## Folder workflow
+The UI listens on `127.0.0.1` only. `--port` changes the port (default `3141`). `--host` accepts only `127.0.0.1`.
 
-A folder store is a directory that can be backed up or versioned with Git. `init` creates shared and machine manifests. Add skills and MCP entries through the UI or edit `shared/config.json` and `machines/<machine-id>/config.json`, then review and apply the plan:
+### Option B: CLI
 
 ```sh
+trousse init
 trousse discover
 trousse adopt example-mcp
+```
+
+`init` creates the store and records discovered harnesses in `machine.json`. Running it again is safe: the existing store stays, and harnesses that were not recorded yet are merged in. `discover` scans this machine and prints each harness's config and skills paths. It does not print skill or MCP ids. MCP ids come from the harness config files, and skill ids are the directory names under each printed skills path (or pick items with **Discover & adopt** in the Web UI).
+
+`adopt` copies the ids you name into the store. `trousse adopt` with no ids adopts nothing. Pass every id you want, for example `trousse adopt example-mcp other-skill`. `--shared` writes the shared layer instead of this machine only.
+
+Review the plan before changing harness files:
+
+```sh
 trousse plan
-trousse apply --digest PLAN_DIGEST
+```
+
+`plan` prints the pending changes and leaves harness files untouched (it may initialize `~/.trousse/state/proxy.json` if a remote MCP requires the local proxy). When that plan is the one you want, write it:
+
+```sh
+trousse apply
+```
+
+With no conflicts, `apply` does not need `--digest`.
+
+Check the result:
+
+```sh
 trousse doctor
 trousse verify
 ```
 
-Use `trousse export backup.trousse` and `trousse import backup.trousse` to move store contents.
+`doctor` reports store and harness problems. `verify` checks the supported native harness CLIs, skips Antigravity and any CLI that is missing, and exits non-zero when a check fails.
 
-## Hub workflow
+Scripts that must apply one exact plan can read `planDigest` from `trousse plan --json` and run `trousse apply --digest PLAN_DIGEST`. That apply refuses if the plan changed. `--force` applies when the plan lists conflicts.
 
-Start a Hub on a trusted host. Set its owner passphrase through an environment variable:
+`init` and `adopt` take `--store`, `--state-dir`, `--machine` (default `default`), and `--config-dir`. `discover` takes `--config-dir`. `plan` and `apply` take `--store`, `--state-dir`, and `--machine`.
+
+## Folder store and Git backup
+
+A folder store is a directory you can commit or copy. `init` creates:
+
+| Path | Role |
+| --- | --- |
+| `~/.trousse/store/trousse.json` | Store id and creation time |
+| `~/.trousse/store/shared/config.json` | Skills and MCPs shared by every machine |
+| `~/.trousse/store/shared/skills/` | Shared skill directories |
+| `~/.trousse/store/machines/<machine-id>/config.json` | This machine's skills and MCPs |
+| `~/.trousse/store/machines/<machine-id>/skills/` | Machine-local skill directories |
+| `~/.trousse/state/machine.json` | Harness paths and sync mode for this machine |
+
+The encrypted vault is `~/.trousse/store/vault/vault.enc.json`. It is created on the first vault write (`vault set`, `trousse auth`, or a save in the Web UI), not by `init`. The key is not stored next to it.
+
+Edit those manifests in the UI, or edit the JSON, then `plan` and `apply`.
+
+To version the store with Git, commit `~/.trousse/store`. Leave `~/.trousse/state` out of that repo: it holds `machine.json`, the vault key fallback, daemon state, and Hub credentials. The encrypted vault file is inside the store; the key is not.
+
+Do not commit or export the store until inline credentials are gone. Adopting an existing harness config copies native MCP `env` and `headers` values into the store manifests. Replace those with `env_refs`, `header_refs`, or `bearer_env`, and put the secret values in the vault first. A commit or `.trousse` bundle that still contains the inline values publishes them.
+
+Move the shared and machine layers with a bundle. The bundle does not include `trousse.json` or the vault. Export on the source machine:
+
+```sh
+trousse export backup.trousse
+```
+
+Import on the destination machine, into a different store directory:
+
+```sh
+trousse import backup.trousse --store ~/trousse-restored
+```
+
+Importing that bundle straight back into the store you exported fails, because those files already exist. `--overwrite` replaces existing files in the destination. `export` includes `machines/` unless you pass `--include-machines=false`.
+
+If a sync tool drops a conflicted copy in the store, `plan` and `adopt` stop until you remove it. `doctor` lists those files.
+
+## Secrets, vault, and MCP proxy
+
+Refer to credentials by name. The UI never returns secret values. `vault set` reads the value from stdin and strips one trailing newline. Do not put the secret in the command itself, or it lands in shell history. Prompt without echo, then clear the variable:
+
+```bash
+read -rs SECRET && printf '%s' "$SECRET" | trousse vault set API_KEY
+unset SECRET
+trousse vault list
+```
+
+A password manager or a secret file can feed stdin instead: `trousse vault set API_KEY < /path/to/secret-file`.
+
+`vault status` reports whether the vault is unlocked. `vault delete NAME` removes one secret.
+
+A stdio MCP names those secrets in `env_refs` on its manifest entry:
+
+```json
+{
+  "mcps": {
+    "example": {
+      "command": "npx",
+      "args": ["-y", "some-mcp"],
+      "env_refs": ["API_KEY"]
+    }
+  }
+}
+```
+
+`apply` rewrites that server so the harness starts `trousse exec <id> --adapter <harness> --trousse-managed`. `exec` loads `env_refs` from the vault—falling back to the shell environment when the vault is missing, locked, or lacks a secret—and starts the command. `trousse exec <id>` (with optional `--adapter <harness>`) runs the server the same way yourself.
+
+A streamable-HTTP remote MCP (`transport: "streamable-http"`, or omit `transport`) that Trousse should authenticate sets `oauth.mode` to `"proxy"`, or uses `header_refs` or `bearer_env` (legacy `transport: "sse"` servers cannot be proxy-wired and are refused during `plan`):
+
+```json
+{
+  "mcps": {
+    "remote": {
+      "url": "https://mcp.example/mcp",
+      "header_refs": { "X-Api-Key": "API_KEY" },
+      "oauth": { "mode": "proxy" }
+    }
+  }
+}
+```
+
+`apply` points those entries at the local HTTP proxy. The proxy listens on `127.0.0.1:3142` by default, and its bearer token is stored in the state directory. Start it in the foreground. This process keeps running until you interrupt it:
+
+```sh
+trousse daemon start
+```
+
+Or install it as a login service (macOS LaunchAgent, systemd user service, or a Windows logon task). On macOS and Linux this registers and starts the service right away; on Windows it registers a logon task that runs at your next logon (use `trousse daemon start` if you need it running immediately):
+
+```sh
+trousse daemon install
+```
+
+`--port` selects another port. `daemon status` and `daemon stop` inspect or stop the running proxy. `daemon install --dry-run` prints the service file without installing it.
+
+`trousse auth MCP_ID` (with optional `--adapter ID` for adapter-specific overrides) runs Trousse-managed PKCE login for an OAuth MCP. The proxy refreshes expiring credentials. Hub peers coordinate those refresh leases. Native OAuth still works when a harness logs in itself. Antigravity has no native OAuth; use proxy-managed auth for it.
+
+The vault key is stored in the macOS Keychain, Linux Secret Service, or Windows DPAPI. During initial provisioning, if Linux Secret Service is unavailable or the macOS `security` executable is missing, Trousse writes a mode `0600` key file under `~/.trousse/state/keychain`. Once a native backend is selected, a later outage returns an error instead of switching to the file backend. `TROUSSE_VAULT_KEY`, when set, is used instead of the stored key. `trousse vault key` prints the key. Store that output safely; it decrypts `vault/vault.enc.json`.
+
+## Multi-machine Hub sync
+
+Run a Hub on a trusted host. The owner passphrase comes from an environment variable:
 
 ```sh
 TROUSSE_HUB_PASSPHRASE='choose-a-passphrase' trousse serve \
   --passphrase-env TROUSSE_HUB_PASSPHRASE --port 3141 --db ~/.trousse/hub.sqlite
 ```
 
-For a loopback-only trusted setup, use `--trust-localhost --host 127.0.0.1`. For remote access, put the Hub behind HTTPS and configure `--public-origin https://hub.example` and `--public-url https://hub.example`; add `--trust-proxy` only when the reverse proxy connects from loopback and sets `X-Forwarded-Proto: https`.
+`serve` hosts the same Web UI and API. It requires `--passphrase-env` unless you pass `--trust-localhost`. The default listen address is `0.0.0.0`. For a loopback-only setup, pass `--trust-localhost --host 127.0.0.1`. `--trust-localhost` requires a loopback bind, and it cannot be combined with `--public-origin` or `--trust-proxy`.
 
-Create an invite on the Hub host and join a machine with the returned token:
+For remote access, terminate HTTPS in front of the Hub. Set `--public-origin https://hub.example` (the origin the Hub expects on requests) and `--public-url https://hub.example` (the URL returned to peers). Add `--trust-proxy` only when the reverse proxy connects from loopback and sets `X-Forwarded-Proto: https`.
+
+Create an invite on the Hub host and join from the other machine:
 
 ```sh
 trousse hub invite workstation-1 --db ~/.trousse/hub.sqlite
 export TROUSSE_JOIN_TOKEN='INVITE_TOKEN'
 trousse join https://hub.example --token-env TROUSSE_JOIN_TOKEN --machine workstation-1 --label "Workstation 1"
+```
+
+Keep the peer connected with a foreground daemon, which runs until you interrupt it:
+
+```sh
 trousse daemon start
 ```
 
-For scripts, `printf '%s' "$TROUSSE_JOIN_TOKEN" | trousse join https://hub.example --token-stdin ...` also reads the invite without putting it in process arguments. Remote Hub URLs require HTTPS; `--allow-insecure-remote` explicitly opts out for trusted networks.
-
-`trousse hub peers` lists registered peers and `trousse hub revoke MACHINE` revokes one. Hub mode mounts the same Web UI and API behind Hub owner-session and CSRF checks. Peer machines keep a local cache and reconnect to synchronize it.
-
-## MCP authentication and proxy
-
-Configure an MCP with either stdio (`command`, `args`, `env_refs`) or a remote `url`. Put credential values in the encrypted vault, then refer to their names from configuration. The UI never returns secret values. To set one without placing it in shell history or process arguments:
+Or register the login service instead (starts immediately on macOS and Linux; on Windows the logon task starts at your next logon, so use `trousse daemon start` for an immediate connection):
 
 ```sh
-printf '%s' 'secret-value' | trousse vault set API_KEY
-trousse vault list
+trousse daemon install
 ```
 
-For stdio servers, `trousse exec MCP_ID` resolves declared environment references from the vault and starts the command. OAuth-enabled remote MCPs can use Trousse-managed PKCE authentication with `trousse auth MCP_ID`; the local HTTP proxy refreshes expiring credentials and Hub peers can coordinate refresh leases. Native OAuth remains available when a harness manages its own login.
+`printf '%s' "$TROUSSE_JOIN_TOKEN" | trousse join https://hub.example --token-stdin --machine workstation-1` reads the invite from stdin instead of the environment. Remote Hub URLs must be HTTPS. `--allow-insecure-remote` opts out of that check on a trusted network. Loopback URLs (`localhost`, `127.0.0.1`, `::1`) may use HTTP.
 
-The vault encryption key is stored by the platform keychain when available, with a permission-restricted local fallback. `trousse vault key` displays the key for recovery; store it securely.
+`trousse hub peers` lists peers. `trousse hub revoke MACHINE` revokes one. Pass `--hub-url https://hub.example` to run those commands against a remote Hub; that path reads the owner passphrase from `TROUSSE_HUB_PASSPHRASE`. Without `--hub-url`, they use `--db` (default `~/.trousse/hub.sqlite`).
+
+A joined machine keeps a local cache of the store and reconnects through `trousse daemon start`. `trousse daemon install` keeps that daemon running at login.
 
 ## CLI reference
 
 | Command | Purpose |
 | --- | --- |
-| `init`, `discover`, `adopt`, `remap` | Set up the store and integrate discovered harness content |
-| `effective`, `plan`, `apply`, `status`, `rollback` | Inspect, apply, and undo configuration changes |
-| `doctor`, `verify` | Diagnose store and harness configuration |
-| `export FILE`, `import FILE` | Back up or restore a store |
-| `ui [--port N] [--host 127.0.0.1] [--open]` | Run the local Web UI |
-| `daemon start\|stop\|status\|install\|uninstall` | Manage the local MCP proxy daemon |
-| `auth MCP`, `exec MCP` | Authenticate or run one configured MCP |
-| `vault status\|key\|set NAME\|delete NAME\|list` | Manage encrypted credentials |
-| `serve`, `join`, `hub invite\|peers\|revoke` | Run a Hub, pair peers, and manage the Hub database |
+| `version`, `--version`, `-v`, `-V` | Print the version and exit |
+| `--help`, `-h`, `help` | Print usage (`--help` / `-h` also work on any subcommand) |
+| `init` | Create the store and merge newly discovered harnesses into `machine.json` |
+| `discover` | Scan harnesses on this machine |
+| `adopt ID [ID...]` | Copy those skills and MCPs into the store. No ids adopts nothing. `--shared` writes the shared layer |
+| `remap TARGET` | Point a harness at another config or skills directory (`--config`, `--skills`) |
+| `effective` | Print the merged shared and machine configuration |
+| `plan`, `status` | Show pending changes. `plan --json` includes `planDigest` |
+| `apply` | Write the plan. `--digest PLAN_DIGEST` requires that digest. `--force` applies conflicts |
+| `rollback APPLICATION_ID` | Undo one apply. The id is in the `apply` output |
+| `doctor` | Report store and harness problems |
+| `verify` | Check supported native harness CLIs. Skips Antigravity and any missing or unsupported CLI. Exit status is 1 when a check fails |
+| `export FILE` | Write a `.trousse` bundle. `--include-machines=false` keeps only `shared/` |
+| `import FILE` | Restore a bundle. `--overwrite` replaces existing files |
+| `ui` | Local Web UI on `127.0.0.1:3141` (`--port`, `--open`). `--host` must be `127.0.0.1` |
+| `daemon start` | Start the MCP proxy. Default port is `3142` (`--port`) |
+| `daemon stop`, `daemon status` | Stop the proxy, or print whether it is running |
+| `daemon install`, `daemon uninstall` | Install or remove the login service. `install --dry-run` prints the unit |
+| `exec MCP [--adapter ID]` | Run a stdio MCP with vault `env_refs` filled in |
+| `auth MCP [--adapter ID]` | Start Trousse-managed OAuth for one remote MCP |
+| `vault set NAME` | Store a secret read from stdin |
+| `vault delete NAME` | Delete a secret |
+| `vault list`, `vault status`, `vault key` | List secret names, show unlock state, or print the recovery key |
+| `serve` | Run a Hub and its Web UI |
+| `join HUB_URL` | Pair this machine. Requires `--token-env ENV` or `--token-stdin` |
+| `hub invite [MACHINE]` | Create an invite |
+| `hub peers` | List peers |
+| `hub revoke MACHINE` | Revoke one peer |
 
-Most store commands accept `--store`, `--state-dir`, `--config-dir`, `--machine`, and `--json`. `serve` also accepts `--port`, `--host`, `--db`, `--passphrase-env`, `--trust-localhost`, `--public-origin`, `--public-url`, and `--trust-proxy`.
+`trousse --help`, `trousse -h`, `trousse help`, and `trousse <command> --help` / `-h` print usage immediately without requiring positional arguments (for example, `trousse exec --help` prints usage and does not start the server).
+
+`--json` prints command results as JSON on stdout and errors as JSON on stderr. Two commands are exceptions: `trousse ui` prints the bound URL as plain text (`http://127.0.0.1:3141`), and `trousse exec` passes through the child process's stdout and stderr (CLI argument or setup errors before spawning still print JSON on stderr). `--version --json` prints `{"version":"..."}`.
+
+Shared flags, on the commands that read a store:
+
+| Flag | Default | Used by |
+| --- | --- | --- |
+| `--store PATH` | `~/.trousse/store` | `init`, `adopt`, `effective`, `plan`, `apply`, `status`, `doctor`, `export`, `import`, `ui`, `daemon`, `auth`, `exec`, `vault`, `serve`, `join` |
+| `--state-dir PATH` | `~/.trousse/state` | `init`, `adopt`, `remap`, `plan`, `apply`, `status`, `rollback`, `doctor`, `verify`, `ui`, `daemon`, `auth`, `exec`, `vault`, `serve`, `join` |
+| `--machine ID` | `default` | `init`, `adopt`, `remap`, `effective`, `plan`, `apply`, `status`, `rollback`, `doctor`, `verify`, `ui`, `daemon`, `auth`, `exec`, `serve`, `join` |
+| `--config-dir PATH` | `$HOME` or `%USERPROFILE%` | `init`, `discover`, `adopt`, `ui` |
+
+`ui` reads `--config-dir` while auto-initializing a missing store. `auth`, `exec`, and `vault` accept `--config-dir` and ignore it. `discover` scans with `--config-dir`; `--store` and `--state-dir` do not change that scan. `remap` also accepts `--config` and `--skills`. `hub` accepts `--store`, `--state-dir`, `--machine`, and `--config-dir`, but it does not use them. It reads `--db`, `--hub-url`, and `--allow-insecure-remote`.
+
+`serve` also accepts `--port`, `--host` (default `0.0.0.0`), `--db` (default `~/.trousse/hub.sqlite`), `--passphrase-env`, `--trust-localhost`, `--public-origin`, `--public-url`, and `--trust-proxy`.
+
+`join` also accepts `--label` and `--allow-insecure-remote`.
+
+## Build from source
+
+Install [Bun](https://bun.sh), then:
+
+```sh
+git clone https://github.com/ethan-br/trousse.git
+cd trousse
+bun install --frozen-lockfile
+bun run build:binary
+./dist/trousse --version
+```
+
+`build:binary` builds the Web UI, embeds it, and compiles `dist/trousse`.
 
 ## Development
 
@@ -94,7 +305,7 @@ bun test
 bun run build:binary
 ```
 
-`bun run embed:web` embeds the built SPA in the daemon package. `bun run scripts/embed-web.ts --reset` restores the small source stub after local binary builds.
+`bun run build:binary` embeds the built UI, compiles `dist/trousse`, and automatically restores the source stub when it finishes. `bun run scripts/embed-web.ts --reset` restores the stub manually if you ran `bun run embed:web` directly.
 
 ## License
 
