@@ -412,6 +412,43 @@ describe("transport switching", () => {
     });
   });
 
+  test("preserves inherited sse on a url-only adapter override even when machine base switches to stdio", async () => {
+    await withTempDir(async (directory) => {
+      await createStore(directory, {
+        shared: {
+          mcps: {
+            stream: {
+              transport: "sse",
+              url: "https://shared.example.com/sse",
+              overrides: {
+                codex: { url: "https://codex-shared.example.com/sse" },
+              },
+            },
+          },
+        },
+        machine: {
+          mcps: {
+            stream: {
+              command: "local-stdio",
+              overrides: {
+                codex: { url: "https://codex-machine.example.com/sse" },
+              },
+            },
+          },
+        },
+      });
+
+      const resolved = await resolveScope(directory, "m1");
+      const codex = resolved.mcps["stream"]!.specs["codex"]!;
+      const cursor = resolved.mcps["stream"]!.specs["cursor"]!;
+      expect(cursor.transport).toBe("stdio");
+      expect(cursor.command).toBe("local-stdio");
+      expect(codex.transport).toBe("sse");
+      expect(codex.url).toBe("https://codex-machine.example.com/sse");
+      expect(codex.command).toBeUndefined();
+    });
+  });
+
   test("clears incompatible fields inherited through partial shared adapter overrides", async () => {
     await withTempDir(async (directory) => {
       await createStore(directory, {
@@ -667,16 +704,19 @@ describe("skills", () => {
     expect(() => parseFrontmatter("---\njust a scalar\n---\n")).toThrow(ValidationError);
   });
 
-  test("accepts Agent Skills metadata mappings in SKILL.md frontmatter", async () => {
+  test("accepts Agent Skills metadata mappings preserving arbitrary keys and exact string values", async () => {
     const parsed = parseFrontmatter(
-      '---\nname: pdf-processing\ndescription: Extract text and tables from PDF files.\nlicense: Apache-2.0\nmetadata:\n  author: example-org\n  version: "1.0"\n---\n# PDF\n',
+      '---\nname: pdf-processing\ndescription: Extract text and tables from PDF files.\nlicense: Apache-2.0\nmetadata:\n  author: example-org\n  version: "1.0"\n  spaced: " value "\n  "__proto__": keep\n---\n# PDF\n',
     );
-    expect(parsed).toEqual({
-      name: "pdf-processing",
-      description: "Extract text and tables from PDF files.",
-      license: "Apache-2.0",
-      metadata: { author: "example-org", version: "1.0" },
-    });
+    expect(parsed?.["name"]).toBe("pdf-processing");
+    expect(parsed?.["description"]).toBe("Extract text and tables from PDF files.");
+    expect(parsed?.["license"]).toBe("Apache-2.0");
+    const metadata = parsed?.["metadata"] as Record<string, string>;
+    expect(metadata["author"]).toBe("example-org");
+    expect(metadata["version"]).toBe("1.0");
+    expect(metadata["spaced"]).toBe(" value ");
+    expect(Object.prototype.hasOwnProperty.call(metadata, "__proto__")).toBe(true);
+    expect(metadata["__proto__"]).toBe("keep");
 
     await withTempDir(async (directory) => {
       await createStore(directory, {
@@ -691,6 +731,12 @@ describe("skills", () => {
 
     expect(() =>
       parseFrontmatter("---\nname: pdf\ndescription: ok\nmetadata:\n  version: 1\n---\n"),
+    ).toThrow(ValidationError);
+    expect(() =>
+      parseFrontmatter("---\nname: pdf\ndescription: ok\nmetadata:\n  123: numeric-key\n---\n"),
+    ).toThrow(ValidationError);
+    expect(() =>
+      parseFrontmatter("---\n123: numeric-root-key\nname: pdf\ndescription: ok\n---\n"),
     ).toThrow(ValidationError);
   });
 

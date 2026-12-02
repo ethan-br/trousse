@@ -218,6 +218,8 @@ describe("snapshots", () => {
         { kind: "dir", files: { a: file, "a/b.txt": file }, dirs: [] },
         { kind: "dir", files: {}, dirs: ["bad?name"] },
         { kind: "dir", files: { "NUL.txt": file }, dirs: [] },
+        { kind: "dir", files: { "COM\u00b9.txt": file }, dirs: [] },
+        { kind: "dir", files: {}, dirs: ["nested/LPT\u00b2"] },
         { kind: "dir", files: { "trailing.": file }, dirs: [] },
         { kind: "dir", files: { "trailing ": file }, dirs: [] },
       ];
@@ -271,6 +273,9 @@ describe("snapshots", () => {
       "NUL",
       "NUL.txt",
       "COM1.md",
+      "COM\u00b9.txt",
+      "nested/LPT\u00b2",
+      "LPT\u00b3",
       "dir/LPT9",
       "trailing.",
       "trailing ",
@@ -530,10 +535,12 @@ describe("sync conflicts", () => {
       const storeRoot = path.join(directory, "store");
       await writeTextFile(path.join(storeRoot, "shared", "notes.md"), "base\n");
       await writeTextFile(path.join(storeRoot, "shared", "notes-draft.md"), "draft\n");
+      await writeTextFile(path.join(storeRoot, "shared", "skills", "writing", "SKILL.md"), "# writing\n");
+      await writeTextFile(path.join(storeRoot, "shared", "skills", "writing", "SKILL-FAQ.md"), "# faq v1\n");
       await writeTextFile(path.join(storeRoot, "machines", "m1", "config.json"), '{"mcps":{}}\n');
       const before = await computeStoreRevision(storeRoot, "m1");
 
-      await writeTextFile(path.join(storeRoot, "shared", "notes-OFFICE-LAPTOP.md"), "foreign onedrive\n");
+      await writeTextFile(path.join(storeRoot, "shared", "notes-DESKTOP-1A2B3C.md"), "foreign onedrive\n");
       await writeTextFile(path.join(storeRoot, "shared", "notes-m1.md"), "configured machine onedrive\n");
       await writeTextFile(path.join(storeRoot, "shared", "notes.sync-conflict-20260101-120000-ABCDEF.md"), "x");
       await writeTextFile(path.join(storeRoot, "shared", "report (conflicted copy).md"), "x");
@@ -543,18 +550,20 @@ describe("sync conflicts", () => {
 
       expect(await detectSyncConflicts(storeRoot)).toEqual([
         "machines/m1/Copy of plan.md",
-        "shared/notes-OFFICE-LAPTOP.md",
+        "shared/notes-DESKTOP-1A2B3C.md",
         "shared/notes-m1.md",
         "shared/notes.sync-conflict-20260101-120000-ABCDEF.md",
         "shared/report (conflicted copy).md",
       ]);
 
       // Adding foreign OneDrive copies must not alter the revision, while
-      // ordinary assets (`chapter 2.md`, `notes-draft.md`) DO affect it.
+      // ordinary assets (`chapter 2.md`, `SKILL-FAQ.md`) DO affect it.
       const withChapter = await computeStoreRevision(storeRoot, "m1");
       expect(withChapter).not.toBe(before);
-      await writeTextFile(path.join(storeRoot, "shared", "notes-OFFICE-LAPTOP.md"), "changed conflict\n");
+      await writeTextFile(path.join(storeRoot, "shared", "notes-DESKTOP-1A2B3C.md"), "changed conflict\n");
       expect(await computeStoreRevision(storeRoot, "m1")).toBe(withChapter);
+      await writeTextFile(path.join(storeRoot, "shared", "skills", "writing", "SKILL-FAQ.md"), "# faq v2\n");
+      expect(await computeStoreRevision(storeRoot, "m1")).not.toBe(withChapter);
     });
   });
 });

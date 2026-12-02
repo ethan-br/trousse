@@ -1,6 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { parse as parseYaml } from "yaml";
+import { isMap, isScalar, parseDocument } from "yaml";
 import { ValidationError } from "./errors";
 import {
   ADAPTER_IDS,
@@ -157,6 +157,21 @@ const mergeOverrides = (
       // Even an empty override object comes from this layer; attribution must
       // not fall back to the shared layer.
       lastSource = source;
+    }
+  }
+
+  for (const adapter of ADAPTER_IDS) {
+    const target = overrides[adapter] as Record<string, unknown> | undefined;
+    const adapterTransport = adapterTransports[adapter];
+    if (
+      target !== undefined &&
+      adapterTransport !== undefined &&
+      target["transport"] === undefined &&
+      adapterTransport !== baseTransport
+    ) {
+      target["transport"] = adapterTransport;
+      sources[`overrides.${adapter}.transport`] =
+        sources[`overrides.${adapter}.url`] ?? sources[`overrides.${adapter}`] ?? "shared";
     }
   }
 
@@ -329,11 +344,21 @@ const validateMcpSpec = (id: string, adapter: AdapterId, spec: EffectiveMcp): vo
 
 export type FrontmatterValue = string | Readonly<Record<string, string>>;
 
+const setOwn = <T>(record: Record<string, T>, key: string, value: T): void => {
+  Object.defineProperty(record, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+};
+
 /**
  * Parses the YAML frontmatter block used by `SKILL.md` per the Agent Skills
- * specification. Duplicate keys are rejected; `metadata` may be a mapping of
- * string keys to string values, while standard fields (including `name` and
- * `description`) must be strings. Returns `null` when no frontmatter block
+ * specification. Duplicate keys and non-string keys are rejected; `metadata`
+ * may be a mapping of string keys to exact string values (preserving whitespace
+ * and arbitrary keys like `__proto__`), while standard fields (including `name`
+ * and `description`) must be strings. Returns `null` when no frontmatter block
  * exists.
  */
 export const parseFrontmatter = (text: string): Record<string, FrontmatterValue> | null => {
@@ -344,47 +369,58 @@ export const parseFrontmatter = (text: string): Record<string, FrontmatterValue>
   if (closing === -1) return null;
 
   const block = lines.slice(1, closing).join("\n");
-  let parsed: unknown;
-  try {
-    parsed = parseYaml(block, { uniqueKeys: true });
-  } catch (error) {
+  const document = parseDocument(block, { uniqueKeys: true });
+  if (document.errors.length > 0) {
     throw new ValidationError({
-      message: `invalid YAML frontmatter: ${error instanceof Error ? error.message : String(error)}`,
+      message: `invalid YAML frontmatter: ${document.errors[0]!.message}`,
     });
   }
 
-  if (parsed === null || parsed === undefined) return {};
-  if (typeof parsed !== "object" || Array.isArray(parsed)) {
+  const root = document.contents;
+  if (root === null || root === undefined) {
+    return Object.create(null) as Record<string, FrontmatterValue>;
+  }
+  if (!isMap(root)) {
     throw new ValidationError({ message: "SKILL.md frontmatter must be a YAML mapping" });
   }
 
-  const fields: Record<string, FrontmatterValue> = {};
-  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+  const fields = Object.create(null) as Record<string, FrontmatterValue>;
+  for (const pair of root.items) {
+    if (!isScalar(pair.key) || typeof pair.key.value !== "string") {
+      throw new ValidationError({ message: "SKILL.md frontmatter keys must be strings" });
+    }
+    const key = pair.key.value;
+
     if (key === "metadata") {
-      if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      if (!isMap(pair.value)) {
         throw new ValidationError({
           message: 'SKILL.md frontmatter field "metadata" must be a mapping of strings',
         });
       }
-      const metadata: Record<string, string> = {};
-      for (const [metaKey, metaVal] of Object.entries(value as Record<string, unknown>)) {
-        if (typeof metaVal !== "string") {
+      const metadata = Object.create(null) as Record<string, string>;
+      for (const metaPair of pair.value.items) {
+        if (!isScalar(metaPair.key) || typeof metaPair.key.value !== "string") {
           throw new ValidationError({
-            message: `SKILL.md frontmatter metadata.${metaKey} must be a string`,
+            message: "SKILL.md frontmatter metadata keys must be strings",
           });
         }
-        metadata[metaKey] = metaVal.trim();
+        if (!isScalar(metaPair.value) || typeof metaPair.value.value !== "string") {
+          throw new ValidationError({
+            message: `SKILL.md frontmatter metadata.${metaPair.key.value} must be a string`,
+          });
+        }
+        setOwn(metadata, metaPair.key.value, metaPair.value.value);
       }
-      fields[key] = metadata;
+      setOwn(fields, key, metadata);
       continue;
     }
 
-    if (typeof value !== "string") {
+    if (!isScalar(pair.value) || typeof pair.value.value !== "string") {
       throw new ValidationError({
         message: `SKILL.md frontmatter field "${key}" must be a string`,
       });
     }
-    fields[key] = value.trim();
+    setOwn(fields, key, pair.value.value.trim());
   }
 
   return fields;

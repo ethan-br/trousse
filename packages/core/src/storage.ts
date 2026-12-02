@@ -323,7 +323,7 @@ export const snapshotPath = async (targetPath: string): Promise<PathSnapshot | n
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const WINDOWS_RESERVED_CHARS = /[<>:"/\\|?*]/;
-const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])(?:\.|$)/i;
 
 /**
  * Snapshot keys must be portable relative paths: forward slashes only, no empty
@@ -538,7 +538,7 @@ const SYNC_CONFLICT_PATTERNS: readonly RegExp[] = [
   /-conflict-/i, // OneDrive conflict marker
 ];
 
-const ONEDRIVE_UPPERCASE_DEVICE = /^[A-Z0-9][A-Z0-9_-]*$/;
+const ONEDRIVE_DEFAULT_HOST_SUFFIX = /^(?:DESKTOP|LAPTOP|WIN)-[A-Z0-9]{4,}$/i;
 
 export const isSyncConflictName = (name: string): boolean =>
   SYNC_CONFLICT_PATTERNS.some((pattern) => pattern.test(name));
@@ -556,7 +556,7 @@ const isOneDriveSiblingConflict = (
     const baseStem = stem.slice(0, dash);
     const suffix = stem.slice(dash + 1);
     if (baseStem === "" || suffix === "") continue;
-    if (!siblingNamesLower.has(`${baseStem}${ext}`.toLowerCase()) && !siblingNamesLower.has(`${baseStem.toLowerCase()}${extLower}`)) {
+    if (!siblingNamesLower.has(`${baseStem.toLowerCase()}${extLower}`)) {
       continue;
     }
 
@@ -564,11 +564,10 @@ const isOneDriveSiblingConflict = (
       return true;
     }
 
-    // OneDrive appends `-COMPUTERNAME` (e.g. `notes-OFFICE-LAPTOP.md` or
-    // `notes-DESKTOP-1A2B3C.md`). Require an uppercase device-name token with
-    // at least one ASCII uppercase letter so ordinary lowercase assets such as
-    // `notes-draft.md` or `guide-v2.md` are never misclassified.
-    if (ONEDRIVE_UPPERCASE_DEVICE.test(suffix) && /[A-Z]/.test(suffix)) {
+    // Standard Windows default hostnames appended by OneDrive (`DESKTOP-XXXX`,
+    // `LAPTOP-XXXX`, `WIN-XXXX`). Narrow enough that ordinary uppercase assets
+    // like `SKILL-FAQ.md` beside `SKILL.md` are never excluded from revisions.
+    if (ONEDRIVE_DEFAULT_HOST_SUFFIX.test(suffix)) {
       return true;
     }
   }
