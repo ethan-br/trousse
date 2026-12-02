@@ -24,9 +24,16 @@ describe("encrypted vault", () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-vault-")); const file = path.join(dir, "vault.enc.json"); const key = generateVaultKey();
     try {
       const first = await saveVault(file, key, { secrets: { token: "value" }, oauth: {} });
-      expect((await stat(file)).mode & 0o777).toBe(0o600); expect((await loadVault(file, key)).payload.secrets.token).toBe("value");
+      if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600); expect((await loadVault(file, key)).payload.secrets.token).toBe("value");
       await expect(saveVault(file, key, first.payload, { expectedRevision: 0 })).rejects.toThrow("revision conflict");
+      const contenders = await Promise.allSettled([saveVault(file, key, { secrets: { a: "1" }, oauth: {} }, { expectedRevision: 1 }), saveVault(file, key, { secrets: { b: "2" }, oauth: {} }, { expectedRevision: 1 })]);
+      expect(contenders.filter((v) => v.status === "fulfilled")).toHaveLength(1); expect(contenders.filter((v) => v.status === "rejected")).toHaveLength(1); expect((await loadVault(file, key)).revision).toBe(2);
     } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+  test("requires exactly 32 byte AES keys and preserves concurrent mutations", async () => {
+    await expect(encryptVaultPayload(new Uint8Array(16), { secrets: {}, oauth: {} }, { vaultId: "v", revision: 1 })).rejects.toThrow();
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-vault-race-")); const file = path.join(dir, "vault"); const svc = makeVaultService(file, generateVaultKey());
+    try { await Promise.all(Array.from({ length: 8 }, (_, i) => Effect.runPromise(svc.setSecret(`key${i}`, `${i}`)))); expect(await Effect.runPromise(svc.listSecretNames())).toHaveLength(8); } finally { await rm(dir, { recursive: true, force: true }); }
   });
   test("service names never expose secret values", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-service-")); const key = generateVaultKey(); const svc = makeVaultService(path.join(dir, "vault"), key);
@@ -41,14 +48,14 @@ describe("keychain and stdio", () => {
       const env = makeLiveKeychain({ configDir: dir, platform: "linux", env: { TROUSSE_VAULT_KEY: key } }); expect(await env.getVaultKey()).toBe(key);
       const fallback = makeLiveKeychain({ configDir: dir, platform: "linux", env: {}, commandRunner: async () => { throw new Error("no keyring"); } });
       await fallback.setVaultKey(key); expect(await fallback.getVaultKey()).toBe(key);
-      const fs = await import("node:fs/promises"); await fs.chmod(path.join(dir, "vault.key"), 0o644); await expect(fallback.getVaultKey()).rejects.toThrow("permissions");
+      const fs = await import("node:fs/promises"); if (process.platform !== "win32") { await fs.chmod(path.join(dir, "vault.key"), 0o644); await expect(fallback.getVaultKey()).rejects.toThrow("permissions"); }
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
   test("routes platform operations through the injectable runner", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-os-keychain-")); const key = generateVaultKey(); const seen: string[] = [];
     try {
-      const mac = makeLiveKeychain({ configDir: dir, platform: "darwin", env: {}, commandRunner: async (cmd, args) => { seen.push(`${cmd} ${args[0]}`); return { code: 0, stdout: args[0] === "find-generic-password" ? `${key}\n` : "", stderr: "" }; } });
-      expect(await mac.getVaultKey()).toBe(key); await mac.setVaultKey(key); expect(seen).toEqual(["security find-generic-password", "security add-generic-password"]);
+      const mac = makeLiveKeychain({ configDir: dir, platform: "darwin", env: {}, commandRunner: async (cmd, args) => { seen.push(`${cmd} ${args[0]}`); return { code: 0, stdout: cmd === "security" || cmd === "powershell" ? `${key}\n` : `${key}\n`, stderr: "" }; } });
+      expect(await mac.getVaultKey()).toBe(key); await mac.setVaultKey(key); expect(seen).toEqual(["security -i", "security -i"]);
       const linux = makeLiveKeychain({ configDir: dir, platform: "linux", env: {}, commandRunner: async (cmd, args) => { seen.push(`${cmd} ${args[0]}`); return { code: 0, stdout: `${key}\n`, stderr: "" }; } });
       expect(await linux.getVaultKey()).toBe(key); expect(seen.at(-1)).toBe("secret-tool lookup");
       await Bun.write(path.join(dir, "vault.dpapi"), "protected");
@@ -61,8 +68,8 @@ describe("keychain and stdio", () => {
     expect(() => resolveStdioEnv({ command: "x", env_refs: ["TOKEN"] }, { secrets: {} }, {})).toThrow();
   });
   test("executes a real Bun stdio command with vault-injected environment", async () => {
-    const code = await (await import("../src/exec")).execStdioMcp({ command: process.execPath, args: ["-e", "process.exit(process.env.MCP_SECRET === 'resolved' ? 0 : 9)"], env_refs: ["MCP_SECRET"] }, { secrets: { MCP_SECRET: "resolved" } }, { stdio: "pipe" });
-    expect(code).toBe(0);
+    const result = await (await import("../src/exec")).execStdioMcp({ command: process.execPath, args: ["-e", "process.stdout.write(process.env.TROUSSE_VAULT_KEY ? 'leaked' : 'safe'); process.exit(process.env.MCP_SECRET === 'resolved' ? 0 : 9)"], env_refs: ["MCP_SECRET"] }, { secrets: { MCP_SECRET: "resolved" } }, { stdio: "pipe", baseEnv: { TROUSSE_VAULT_KEY: "master" } });
+    expect(typeof result === "number" ? result : result.exitCode).toBe(0); if (typeof result !== "number") expect(result.stdout).toBe("safe");
   });
 });
 
@@ -86,6 +93,13 @@ describe("local HTTP proxy", () => {
       const response = await fetch(`http://127.0.0.1:${server.port}/mcp/demo`, { headers: { authorization: "Bearer auth" } }); expect(response.headers.get("content-type")).toBe("text/event-stream"); expect(await response.text()).toContain("data: hello");
     } finally { server.stop(true); await rm(file, { force: true }); }
   });
+  test("replays authenticated POST bodies after OAuth refresh", async () => {
+    const file=path.join(os.tmpdir(),`proxy-post-${crypto.randomUUID()}`), vault=makeVaultService(file,generateVaultKey()); const url="https://mcp.example/mcp"; let upstreamCalls=0;
+    await Effect.runPromise(vault.setOAuthToken("demo",{accessToken:"old",refreshToken:"r",tokenType:"Bearer",expiresAt:new Date(Date.now()+60000).toISOString(),tokenEndpoint:"https://auth.example/token",resource:url,registrationMode:"dcr",updatedAt:new Date().toISOString()}));
+    const server=startHttpProxy({mcps:{demo:{url,oauth:{mode:"proxy"}}},vault,loopbackToken:"local",fetcher:async (_u,init)=>{if(new URL(String(_u)).pathname==="/token")return Response.json({access_token:"new",expires_in:3600});upstreamCalls++;expect(await new Response(init?.body).text()).toBe('{"hello":"world"}');return upstreamCalls===1?new Response("expired",{status:401}):new Response("ok");}});
+    try { const r=await fetch(`http://127.0.0.1:${server.port}/mcp/demo`,{method:"POST",headers:{authorization:"Bearer local","content-type":"application/json"},body:'{"hello":"world"}'});expect(r.status).toBe(200);expect(upstreamCalls).toBe(2); } finally {server.stop(true);await rm(file,{force:true});}
+  });
+  test("blocks OAuth credentials when MCP resource changes", async()=>{const file=path.join(os.tmpdir(),`proxy-resource-${crypto.randomUUID()}`),vault=makeVaultService(file,generateVaultKey());await Effect.runPromise(vault.setOAuthToken("demo",{accessToken:"secret",tokenType:"Bearer",tokenEndpoint:"https://auth.example/token",resource:"https://old.example/mcp",registrationMode:"manual",updatedAt:new Date().toISOString()}));let calls=0;const server=startHttpProxy({mcps:{demo:{url:"https://new.example/mcp",oauth:{mode:"proxy"}}},vault,loopbackToken:"local",fetcher:async()=>{calls++;return new Response("bad");}});try{expect((await fetch(`http://127.0.0.1:${server.port}/mcp/demo`,{headers:{authorization:"Bearer local"}})).status).toBe(401);expect(calls).toBe(0);}finally{server.stop(true);await rm(file,{force:true});}});
   test("refreshes an OAuth token once after an upstream 401", async () => {
     let mcpCalls = 0; let refreshCalls = 0; let port = 0;
     const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
@@ -94,7 +108,7 @@ describe("local HTTP proxy", () => {
       mcpCalls += 1; return request.headers.get("authorization") === "Bearer fresh-token" ? new Response("ok") : new Response("unauthorized", { status: 401 });
     } }); port = upstream.port!;
     const directory = await mkdtemp(path.join(os.tmpdir(), "trousse-refresh-")); const vault = makeVaultService(path.join(directory, "vault"), generateVaultKey());
-    await Effect.runPromise(vault.setOAuthToken("demo", { accessToken: "old-token", refreshToken: "refresh", tokenType: "Bearer", expiresAt: new Date(Date.now() + 60_000).toISOString(), tokenEndpoint: `http://127.0.0.1:${port}/token`, registrationMode: "dcr", updatedAt: new Date().toISOString() }));
+    await Effect.runPromise(vault.setOAuthToken("demo", { accessToken: "old-token", refreshToken: "refresh", tokenType: "Bearer", expiresAt: new Date(Date.now() + 60_000).toISOString(), tokenEndpoint: `http://127.0.0.1:${port}/token`, resource: `http://127.0.0.1:${port}/mcp`, registrationMode: "dcr", updatedAt: new Date().toISOString() }));
     const proxy = startHttpProxy({ mcps: { demo: { url: `http://127.0.0.1:${port}/mcp`, oauth: { mode: "proxy" } }, }, vault, loopbackToken: "local-token" });
     try { const response = await fetch(`http://127.0.0.1:${proxy.port}/mcp/demo`, { headers: { authorization: "Bearer local-token" } }); expect(response.status).toBe(200); expect(mcpCalls).toBe(2); expect(refreshCalls).toBe(1); }
     finally { proxy.stop(true); upstream.stop(true); await rm(directory, { recursive: true, force: true }); }
@@ -106,8 +120,8 @@ describe("OAuth flow", () => {
     const urls: string[] = []; let port = 0; let authUrl = "";
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
       const url = new URL(request.url); urls.push(url.pathname);
-      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") return Response.json({ authorization_servers: [`http://127.0.0.1:${port}`] });
-      if (url.pathname === "/.well-known/oauth-authorization-server") return Response.json({ registration_endpoint: `http://127.0.0.1:${port}/register`, authorization_endpoint: `http://127.0.0.1:${port}/authorize`, token_endpoint: `http://127.0.0.1:${port}/token` });
+      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") return Response.json({ resource: `http://127.0.0.1:${port}/mcp`, authorization_servers: [`http://127.0.0.1:${port}`] });
+      if (url.pathname === "/.well-known/oauth-authorization-server") return Response.json({ issuer: `http://127.0.0.1:${port}`, registration_endpoint: `http://127.0.0.1:${port}/register`, authorization_endpoint: `http://127.0.0.1:${port}/authorize`, token_endpoint: `http://127.0.0.1:${port}/token` });
       if (url.pathname === "/register") return Response.json({ client_id: "client-1" }, { status: 201 });
       if (url.pathname === "/token") return Response.json({ access_token: "access", refresh_token: "refresh", token_type: "Bearer", expires_in: 3600 });
       return new Response("Not found", { status: 404 });
@@ -125,6 +139,7 @@ describe("OAuth flow", () => {
       const renewed = await ensureFreshToken("demo", vault, { lease, fetcher: async () => Response.json({ access_token: "fresh", refresh_token: "refresh-2", expires_in: 3600 }) }); expect(renewed.accessToken).toBe("fresh"); expect(calls).toEqual(["lease"]);
     } finally { server.stop(true); await rm(directory, { recursive: true, force: true }); }
   });
+  test("does not refresh without a lease and returns a peer token", async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-lease-")),vault=makeVaultService(path.join(dir,"vault"),generateVaultKey());const old={accessToken:"old",refreshToken:"r",tokenType:"Bearer",expiresAt:new Date(0).toISOString(),tokenEndpoint:"https://auth.example/token",registrationMode:"dcr" as const,updatedAt:new Date().toISOString()};await Effect.runPromise(vault.setOAuthToken("demo",old));let calls=0;const result=await ensureFreshToken("demo",vault,{lease:{acquire:async()=>{await Effect.runPromise(vault.setOAuthToken("demo",{...old,accessToken:"peer",expiresAt:new Date(Date.now()+3600000).toISOString()}));return undefined;},release:async()=>{}},fetcher:async()=>{calls++;return Response.json({access_token:"bad"});}});expect(result.accessToken).toBe("peer");expect(calls).toBe(0);await rm(dir,{recursive:true,force:true});});
   test("returns a typed native fallback when DCR is forbidden", async () => {
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ error: "invalid_client_metadata" }, { status: 403 }) });
     try { const result = await registerOAuthClient({ registration_endpoint: `http://127.0.0.1:${server.port}/register` }, "http://127.0.0.1:1234/callback"); expect("status" in result && result.status).toBe("native-fallback"); }
