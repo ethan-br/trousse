@@ -24,8 +24,10 @@ export interface HubPeer {
 
 export class HubDatabase {
   readonly db: Database;
+  private readonly now: () => number;
 
-  constructor(filePath: string) {
+  constructor(filePath: string, options: { readonly now?: () => number } = {}) {
+    this.now = options.now ?? Date.now;
     const absolute = path.resolve(filePath);
     this.db = new Database(absolute, { create: true, strict: true });
     if (process.platform !== "win32") chmodSync(absolute, 0o600);
@@ -57,7 +59,7 @@ export class HubDatabase {
   hasOwner(): boolean { return this.db.query("SELECT 1 AS value FROM owner_auth WHERE id=1").get() !== null; }
 
   createSession(ttlMs = 30 * 24 * 60 * 60 * 1000): { token: string; csrfToken: string; expiresAt: string } {
-    const sessionToken = token(); const csrfToken = token(24); const now = Date.now();
+    const sessionToken = token(); const csrfToken = token(24); const now = this.now();
     const expiresAt = new Date(now + ttlMs).toISOString();
     this.db.query("INSERT INTO web_sessions(token_hash,csrf_hash,created_at,expires_at) VALUES(?,?,?,?)").run(sha256(sessionToken), sha256(csrfToken), new Date(now).toISOString(), expiresAt);
     return { token: sessionToken, csrfToken, expiresAt };
@@ -65,24 +67,26 @@ export class HubDatabase {
 
   verifySession(sessionToken: string, csrfToken?: string): boolean {
     const row = this.db.query("SELECT token_hash, csrf_hash, expires_at FROM web_sessions WHERE token_hash=?").get(sha256(sessionToken)) as { token_hash: string; csrf_hash: string; expires_at: string } | null;
-    if (row === null || Date.parse(row.expires_at) <= Date.now() || !fixedEqual(sha256(sessionToken), row.token_hash)) return false;
+    if (row === null || Date.parse(row.expires_at) <= this.now() || !fixedEqual(sha256(sessionToken), row.token_hash)) return false;
     return csrfToken === undefined || fixedEqual(sha256(csrfToken), row.csrf_hash);
   }
 
   deleteSession(sessionToken: string): void { this.db.query("DELETE FROM web_sessions WHERE token_hash=?").run(sha256(sessionToken)); }
 
   createInvite(machineId: string | null = null, ttlMs = 10 * 60 * 1000): { token: string; expiresAt: string } {
-    const invite = token(24); const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    const invite = token(24); const expiresAt = new Date(this.now() + ttlMs).toISOString();
     this.db.query("INSERT INTO invite_tokens(token_hash,machine_id,expires_at) VALUES(?,?,?)").run(sha256(invite), machineId, expiresAt);
     return { token: invite, expiresAt };
   }
 
-  consumeInvite(invite: string, machineId: string): { machineId: string; bearerToken: string } | null {
-    const now = new Date().toISOString(); const bearerToken = token();
-    const row = this.db.query("UPDATE invite_tokens SET used_at=? WHERE token_hash=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>? AND (machine_id IS NULL OR machine_id=?) RETURNING machine_id").get(now, sha256(invite), now, machineId) as { machine_id: string | null } | null;
-    if (row === null) return null;
-    this.db.query("INSERT INTO peers(machine_id,label,token_hash,created_at) VALUES(?,?,?,?) ON CONFLICT(machine_id) DO UPDATE SET label=excluded.label,token_hash=excluded.token_hash,created_at=excluded.created_at,revoked_at=NULL,online=0").run(machineId, machineId, sha256(bearerToken), now);
-    return { machineId, bearerToken };
+  consumeInvite(invite: string, machineId: string, label = machineId): { machineId: string; bearerToken: string } | null {
+    const now = new Date(this.now()).toISOString(); const bearerToken = token();
+    return this.db.transaction(() => {
+      const row = this.db.query("UPDATE invite_tokens SET used_at=? WHERE token_hash=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>? AND (machine_id IS NULL OR machine_id=?) RETURNING machine_id").get(now, sha256(invite), now, machineId) as { machine_id: string | null } | null;
+      if (row === null) return null;
+      this.db.query("INSERT INTO peers(machine_id,label,token_hash,created_at) VALUES(?,?,?,?) ON CONFLICT(machine_id) DO UPDATE SET label=excluded.label,token_hash=excluded.token_hash,created_at=excluded.created_at,revoked_at=NULL,online=0").run(machineId, label.slice(0, 128), sha256(bearerToken), now);
+      return { machineId, bearerToken };
+    })();
   }
 
   peerForToken(machineId: string, bearer: string): boolean {
@@ -98,16 +102,24 @@ export class HubDatabase {
       state.appliedRevision ?? null, state.driftSummary === undefined ? null : JSON.stringify(state.driftSummary), machineId,
     );
   }
-  revokePeer(machineId: string): void { this.db.query("UPDATE peers SET revoked_at=?,online=0 WHERE machine_id=?").run(new Date().toISOString(), machineId); }
+  revokePeer(machineId: string): void { this.db.query("UPDATE peers SET revoked_at=?,online=0 WHERE machine_id=?").run(new Date(this.now()).toISOString(), machineId); }
 
   acquireOAuthLease(mcpId: string, machineId: string, ttlMs = 60_000): { leaseToken: string; expiresAt: string } | null {
-    const leaseToken = token(24); const expiresAt = new Date(Date.now() + ttlMs).toISOString(); const now = new Date().toISOString();
+    const leaseToken = token(24); const expiresAt = new Date(this.now() + ttlMs).toISOString(); const now = new Date(this.now()).toISOString();
     const row = this.db.query("INSERT INTO oauth_leases(mcp_id,lease_token,holder_machine_id,expires_at) VALUES(?,?,?,?) ON CONFLICT(mcp_id) DO UPDATE SET lease_token=excluded.lease_token,holder_machine_id=excluded.holder_machine_id,expires_at=excluded.expires_at WHERE oauth_leases.expires_at<=? RETURNING lease_token,expires_at").get(mcpId, leaseToken, machineId, expiresAt, now) as { lease_token: string; expires_at: string } | null;
     return row === null ? null : { leaseToken: row.lease_token, expiresAt: row.expires_at };
   }
-  releaseOAuthLease(mcpId: string, leaseToken: string): boolean {
-    const result = this.db.query("DELETE FROM oauth_leases WHERE mcp_id=? AND lease_token=? RETURNING mcp_id").get(mcpId, leaseToken);
+  releaseOAuthLease(mcpId: string, holderMachineId: string, leaseToken: string): boolean {
+    const result = this.db.query("DELETE FROM oauth_leases WHERE mcp_id=? AND holder_machine_id=? AND lease_token=? RETURNING mcp_id").get(mcpId, holderMachineId, leaseToken);
     return result !== null;
+  }
+  renewOAuthLease(mcpId: string, holderMachineId: string, leaseToken: string, ttlMs = 60_000): boolean {
+    const now = this.now();
+    const result = this.db.query("UPDATE oauth_leases SET expires_at=? WHERE mcp_id=? AND holder_machine_id=? AND lease_token=? AND expires_at>? RETURNING mcp_id").get(new Date(now + ttlMs).toISOString(), mcpId, holderMachineId, leaseToken, new Date(now).toISOString());
+    return result !== null;
+  }
+  isOAuthLeaseActive(mcpId: string, holderMachineId: string, leaseToken: string): boolean {
+    return this.db.query("SELECT 1 AS value FROM oauth_leases WHERE mcp_id=? AND holder_machine_id=? AND lease_token=? AND expires_at>?").get(mcpId, holderMachineId, leaseToken, new Date(this.now()).toISOString()) !== null;
   }
   recordRevision(revision: string, actor: string, summary: string): void { this.db.query("INSERT INTO revisions(revision,actor,summary,created_at) VALUES(?,?,?,?)").run(revision, actor, summary, new Date().toISOString()); }
 }

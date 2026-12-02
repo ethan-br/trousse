@@ -10,6 +10,7 @@ export type SnapshotFile = Schema.Schema.Type<typeof SnapshotFile>;
 
 export const StoreBundleSnapshot = Schema.Struct({
   revision: Schema.String,
+  vaultRevision: Schema.optional(Schema.String),
   files: Schema.Record({ key: Schema.String.pipe(Schema.filter(isPortableRelativePath)), value: SnapshotFile }),
   vault: Schema.optional(Schema.String),
 });

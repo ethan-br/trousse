@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import {
@@ -11,7 +11,17 @@ import { decodePeerMessage } from "./protocol";
 import type { ServerWebSocket } from "bun";
 
 interface PeerSocketData { machineId: string; }
-interface PendingRpc { resolve: (value: unknown) => void; timer: ReturnType<typeof setTimeout>; }
+interface PendingRpc { resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout>; ws: ServerWebSocket<PeerSocketData>; }
+class AsyncMutex {
+  private tail: Promise<void> = Promise.resolve();
+  async run<A>(fn: () => Promise<A>): Promise<A> {
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => { release = resolve; });
+    const previous = this.tail; this.tail = previous.then(() => next);
+    await previous;
+    try { return await fn(); } finally { release(); }
+  }
+}
 export interface HubServerOptions {
   readonly storeRoot: string;
   readonly dbPath: string;
@@ -20,6 +30,8 @@ export interface HubServerOptions {
   readonly ownerPassphrase?: string;
   readonly trustLocalhost?: boolean;
   readonly rpcTimeoutMs?: number;
+  readonly publicUrl?: string;
+  readonly allowInsecureRemoteLogin?: boolean;
 }
 export interface HubServer {
   readonly server: ReturnType<typeof Bun.serve<PeerSocketData>>;
@@ -28,34 +40,67 @@ export interface HubServer {
 }
 
 const json = (body: unknown, status = 200, headers?: Record<string, string>): Response => Response.json(body, { status, headers });
-const sessionCookie = (token: string): string => `trousse_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`;
+const sessionCookie = (token: string, secure: boolean): string => `trousse_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000${secure ? "; Secure" : ""}`;
 const bearer = (request: Request): string | null => {
   const header = request.headers.get("authorization");
   return header?.startsWith("Bearer ") ? header.slice(7) : null;
 };
 
 export const startHubServer = async (options: HubServerOptions): Promise<HubServer> => {
+  const normalizeHost = (host: string): string => host.toLowerCase().replace(/^\[|\]$/g, "");
+  const isLoopback = (host: string): boolean => ["127.0.0.1", "::1", "localhost"].includes(normalizeHost(host)) || normalizeHost(host).startsWith("::ffff:127.");
+  if (options.trustLocalhost === true && !isLoopback(options.hostname ?? "0.0.0.0")) throw new Error("trustLocalhost requires a loopback-bound listener");
   const guard = await containRoot(options.storeRoot);
   await fs.mkdir(path.dirname(path.resolve(options.dbPath)), { recursive: true });
   const db = new HubDatabase(options.dbPath);
   if (options.ownerPassphrase !== undefined && !db.hasOwner()) db.setOwnerPassphrase(options.ownerPassphrase);
   const peers = new Map<string, ServerWebSocket<PeerSocketData>>();
   const rpc = new Map<string, PendingRpc>();
+  const rejectSocketRpcs = (socket: ServerWebSocket<PeerSocketData>, reason: string): void => {
+    for (const [id, pending] of rpc) if (pending.ws === socket) { clearTimeout(pending.timer); rpc.delete(id); pending.reject(new Error(reason)); }
+  };
+  const writes = new AsyncMutex();
   const getRevision = () => computeStoreRevision(guard.root);
+  const snapshotRevision = (files: Record<string, { bytes: string; mode: number }>, machineId: string): string => {
+    const hash = createHash("sha256");
+    for (const scope of ["shared", `machines/${machineId}`]) {
+      const entries = Object.entries(files).filter(([key]) => key.startsWith(`${scope}/`)).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      for (const [key, file] of entries) {
+        const relative = key.slice(scope.length + 1);
+        hash.update(scope); hash.update("\0"); hash.update(relative); hash.update("\0");
+        hash.update(createHash("sha256").update(Buffer.from(file.bytes, "base64")).digest("hex")); hash.update("\n");
+      }
+      hash.update(`scope:${scope}\0`);
+    }
+    return hash.digest("hex");
+  };
+  const getVaultRevision = async (): Promise<string> => {
+    const target = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(target);
+    let bytes: Buffer; try { bytes = await fs.readFile(target); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return "empty"; throw error; }
+    return createHash("sha256").update(bytes).digest("hex");
+  };
   const broadcast = async () => {
     const revision = await getRevision();
-    const payload = JSON.stringify({ type: "store_updated", revision });
+    const payload = JSON.stringify({ type: "store_updated", revision, vaultRevision: await getVaultRevision() });
     for (const peer of peers.values()) { try { peer.send(payload); } catch { /* closed socket */ } }
   };
   const authenticatedPeer = (request: Request, machineId: string): boolean => {
     const supplied = bearer(request);
     return supplied !== null && db.peerForToken(machineId, supplied);
   };
-  const ownerAuthorized = (request: Request, modifying = false, remoteAddress?: string): boolean => {
-    const localHost = options.trustLocalhost === true && remoteAddress !== undefined &&
-      (remoteAddress === "127.0.0.1" || remoteAddress === "::1" || remoteAddress.startsWith("::ffff:127."));
-    if (localHost) return true;
+  const requestBoundary = (request: Request): boolean => {
+    const url = new URL(request.url); const host = request.headers.get("host");
+    if (host === null || host.toLowerCase() !== url.host.toLowerCase() || Number(url.port || (url.protocol === "https:" ? 443 : 80)) !== server.port) return false;
+    const origin = request.headers.get("origin");
+    return origin === null || origin === url.origin;
+  };
+  const ownerAuthorized = (request: Request, modifying = false): boolean => {
+    const url = new URL(request.url); const host = request.headers.get("host");
+    if (!requestBoundary(request) || host === null) return false;
+    const configuredHost = normalizeHost(options.hostname ?? "0.0.0.0");
+    const localHost = options.trustLocalhost === true && isLoopback(url.hostname) && normalizeHost(url.hostname) === configuredHost;
     const cookie = request.headers.get("cookie")?.match(/(?:^|;\s*)trousse_session=([^;]+)/)?.[1];
+    if (localHost && !modifying) return true;
     if (cookie === undefined || !db.verifySession(decodeURIComponent(cookie))) return false;
     if (!modifying) return true;
     const csrf = request.headers.get("x-csrf-token");
@@ -74,37 +119,48 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         return json({ error: "websocket upgrade failed" }, 400);
       }
       if (url.pathname === "/api/auth/login" && request.method === "POST") {
+        if (!requestBoundary(request)) return json({ error: "invalid host or origin" }, 403);
+        const secure = url.protocol === "https:" || request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() === "https";
+        if (!secure && !isLoopback(url.hostname) && options.allowInsecureRemoteLogin !== true) return json({ error: "HTTPS required" }, 400);
         let body: { passphrase?: unknown };
         try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
         if (typeof body.passphrase !== "string" || !db.verifyOwnerPassphrase(body.passphrase)) return json({ error: "unauthorized" }, 401);
         const session = db.createSession();
-        return json({ csrfToken: session.csrfToken, expiresAt: session.expiresAt }, 200, { "set-cookie": sessionCookie(session.token) });
+        return json({ csrfToken: session.csrfToken, expiresAt: session.expiresAt }, 200, { "set-cookie": sessionCookie(session.token, secure) });
       }
       if (url.pathname === "/api/auth/logout" && request.method === "POST") {
-        if (!ownerAuthorized(request, true, serverRef.requestIP(request)?.address)) return json({ error: "unauthorized" }, 401);
+        if (!ownerAuthorized(request, true)) return json({ error: "unauthorized" }, 401);
         const cookie = request.headers.get("cookie")?.match(/(?:^|;\s*)trousse_session=([^;]+)/)?.[1];
         if (cookie) db.deleteSession(decodeURIComponent(cookie));
-        return json({ ok: true }, 200, { "set-cookie": "trousse_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" });
+        const secure = url.protocol === "https:" || request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() === "https";
+        return json({ ok: true }, 200, { "set-cookie": `trousse_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure ? "; Secure" : ""}` });
       }
       if (url.pathname === "/api/auth/me" && request.method === "GET") {
-        return ownerAuthorized(request, false, serverRef.requestIP(request)?.address) ? json({ authenticated: true }) : json({ authenticated: false }, 401);
+        if (!ownerAuthorized(request, false)) return json({ authenticated: false }, 401);
+        const existingCookie = request.headers.get("cookie")?.match(/(?:^|;\s*)trousse_session=([^;]+)/)?.[1];
+        const validExisting = existingCookie !== undefined && db.verifySession(decodeURIComponent(existingCookie));
+        if (options.trustLocalhost === true && !validExisting) {
+          const session = db.createSession(); const secure = url.protocol === "https:";
+          return json({ authenticated: true, csrfToken: session.csrfToken }, 200, { "set-cookie": sessionCookie(session.token, secure) });
+        }
+        return json({ authenticated: true });
       }
 
       if (url.pathname === "/api/hub/join" && request.method === "POST") {
         let body: { inviteToken?: unknown; machineId?: unknown; label?: unknown };
         try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
         if (typeof body.inviteToken !== "string" || typeof body.machineId !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(body.machineId)) return json({ error: "invalid request" }, 400);
-        const joined = db.consumeInvite(body.inviteToken, body.machineId);
+        const joined = db.consumeInvite(body.inviteToken, body.machineId, typeof body.label === "string" ? body.label : body.machineId);
         if (!joined) return json({ error: "invalid or expired invite" }, 401);
-        const peer = db.db.query("UPDATE peers SET label=? WHERE machine_id=?").run(typeof body.label === "string" ? body.label.slice(0, 128) : body.machineId, body.machineId);
-        void peer;
-        return json({ hubUrl: `${url.protocol}//${url.host}`, machineId: joined.machineId, token: joined.bearerToken });
+        const oldSocket = peers.get(joined.machineId); if (oldSocket) { peers.delete(joined.machineId); oldSocket.close(4001, "peer re-paired"); rejectSocketRpcs(oldSocket, "peer re-paired"); }
+        return json({ ...(options.publicUrl === undefined ? {} : { hubUrl: options.publicUrl }), machineId: joined.machineId, token: joined.bearerToken });
       }
 
       const snapshotMatch = url.pathname === "/api/sync/snapshot" && request.method === "GET";
       if (snapshotMatch) {
         const machineId = url.searchParams.get("machine") ?? "";
         if (!authenticatedPeer(request, machineId)) return json({ error: "unauthorized" }, 401);
+        return writes.run(async () => {
         const conflicts = await detectSyncConflicts(guard.root);
         if (conflicts.length) return json({ error: "sync conflicts", files: conflicts }, 409);
         const files: Record<string, { bytes: string; mode: number }> = Object.create(null) as Record<string, { bytes: string; mode: number }>;
@@ -131,7 +187,8 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         await guard.assertContained(vaultPath);
         let vault: string | undefined;
         try { vault = await fs.readFile(vaultPath, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-        return json({ revision: await computeStoreRevision(guard.root, machineId), files, ...(vault === undefined ? {} : { vault }) });
+        return json({ revision: snapshotRevision(files, machineId), vaultRevision: await getVaultRevision(), files, ...(vault === undefined ? {} : { vault }) });
+        });
       }
 
       const manifestMatch = /^\/api\/sync\/manifest\/(shared|[a-z0-9][a-z0-9_-]{0,63})$/.exec(url.pathname);
@@ -139,6 +196,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         const scopeId = manifestMatch[1]!; const bodyMachine = url.searchParams.get("machine") ?? (scopeId === "shared" ? "" : scopeId);
         if (!authenticatedPeer(request, bodyMachine)) return json({ error: "unauthorized" }, 401);
         if (scopeId !== "shared" && scopeId !== bodyMachine) return json({ error: "forbidden" }, 403);
+        return writes.run(async () => {
         const conflicts = await detectSyncConflicts(guard.root);
         if (conflicts.length) return json({ error: "sync conflicts", files: conflicts }, 409);
         let body: { manifest?: unknown; expectedRevision?: unknown };
@@ -152,31 +210,44 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         await atomicWriteFile(target, canonicalJsonString(manifest));
         const nextRevision = await computeStoreRevision(guard.root, bodyMachine || undefined);
         db.recordRevision(nextRevision, bodyMachine, `manifest update ${scopeId}`); await broadcast();
-        return json({ revision: nextRevision });
+        return json({ revision: nextRevision, vaultRevision: await getVaultRevision() });
+        });
       }
 
       if (url.pathname === "/api/sync/vault" && request.method === "GET") {
         const machineId = url.searchParams.get("machine") ?? "";
         if (!authenticatedPeer(request, machineId)) return json({ error: "unauthorized" }, 401);
         const vaultPath = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(vaultPath);
-        try { return json({ envelope: await fs.readFile(vaultPath, "utf8") }); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return json({ envelope: null }); throw e; }
+        return writes.run(async () => {
+          let envelope: string | null = null;
+          try { envelope = await fs.readFile(vaultPath, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+          return json({ envelope, vaultRevision: await getVaultRevision() });
+        });
       }
       if (url.pathname === "/api/sync/vault" && request.method === "PUT") {
         const machineId = url.searchParams.get("machine") ?? "";
         if (!authenticatedPeer(request, machineId)) return json({ error: "unauthorized" }, 401);
-        let body: { envelope?: unknown; expectedRevision?: unknown };
+        let body: { envelope?: unknown; expectedRevision?: unknown; oauthLease?: { mcpId?: unknown; leaseToken?: unknown } };
         try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
         if (typeof body.envelope !== "string") return json({ error: "invalid envelope" }, 400);
         try { decodeVaultEnvelope(JSON.parse(body.envelope)); } catch { return json({ error: "invalid envelope" }, 400); }
-        const revision = await computeStoreRevision(guard.root, machineId);
-        if (typeof body.expectedRevision === "string" && body.expectedRevision !== revision) return json({ error: "revision conflict", revision }, 409);
-        const target = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(target);
-        await atomicWriteFile(target, `${body.envelope}\n`, 0o600);
-        const nextRevision = await computeStoreRevision(guard.root, machineId); db.recordRevision(nextRevision, machineId, "vault update"); await broadcast();
-        return json({ revision: nextRevision });
+        return writes.run(async () => {
+          const conflicts = await detectSyncConflicts(guard.root);
+          if (conflicts.length) return json({ error: "sync conflicts", files: conflicts }, 409);
+          if (body.oauthLease !== undefined) {
+            const { mcpId, leaseToken } = body.oauthLease;
+            if (typeof mcpId !== "string" || typeof leaseToken !== "string" || !db.isOAuthLeaseActive(mcpId, machineId, leaseToken)) return json({ error: "OAuth lease lost" }, 409);
+          }
+          const revision = await getVaultRevision();
+          if (typeof body.expectedRevision === "string" && body.expectedRevision !== revision) return json({ error: "revision conflict", vaultRevision: revision }, 409);
+          const target = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(target);
+          await atomicWriteFile(target, `${body.envelope}\n`, 0o600);
+          const nextRevision = await getVaultRevision(); db.recordRevision(await computeStoreRevision(guard.root, machineId), machineId, "vault update"); await broadcast();
+          return json({ vaultRevision: nextRevision });
+        });
       }
 
-      const leaseMatch = /^\/api\/sync\/oauth-lease\/([^/]+)\/(acquire|release)$/.exec(url.pathname);
+      const leaseMatch = /^\/api\/sync\/oauth-lease\/([^/]+)\/(acquire|renew|release)$/.exec(url.pathname);
       if (leaseMatch && request.method === "POST") {
         const machineId = url.searchParams.get("machine") ?? "";
         if (!authenticatedPeer(request, machineId)) return json({ error: "unauthorized" }, 401);
@@ -186,10 +257,12 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
           return lease ? json(lease) : json({ error: "lease held" }, 409);
         }
         let body: { leaseToken?: unknown }; try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
-        return json({ released: typeof body.leaseToken === "string" && db.releaseOAuthLease(mcpId, body.leaseToken) });
+        if (typeof body.leaseToken !== "string") return json({ error: "invalid request" }, 400);
+        if (leaseMatch[2] === "renew") return db.renewOAuthLease(mcpId, machineId, body.leaseToken) ? json({ renewed: true }) : json({ error: "lease lost" }, 409);
+        return json({ released: db.releaseOAuthLease(mcpId, machineId, body.leaseToken) });
       }
 
-      if (url.pathname.startsWith("/api/hub/") && !ownerAuthorized(request, request.method !== "GET", serverRef.requestIP(request)?.address)) return json({ error: "unauthorized" }, 401);
+      if (url.pathname.startsWith("/api/hub/") && !ownerAuthorized(request, request.method !== "GET")) return json({ error: "unauthorized" }, 401);
       if (url.pathname === "/api/hub/invites" && request.method === "POST") {
         let body: { machineId?: unknown }; try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
         const invite = db.createInvite(typeof body.machineId === "string" ? body.machineId : null); return json(invite);
@@ -198,7 +271,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
       const revokeMatch = /^\/api\/hub\/peers\/([^/]+)\/revoke$/.exec(url.pathname);
       if (revokeMatch && request.method === "POST") {
         const machineId = decodeURIComponent(revokeMatch[1]!); db.revokePeer(machineId);
-        const socket = peers.get(machineId); if (socket) { socket.close(4001, "revoked"); peers.delete(machineId); }
+        const socket = peers.get(machineId); if (socket) { peers.delete(machineId); socket.close(4001, "revoked"); rejectSocketRpcs(socket, "peer revoked"); }
         return json({ revoked: true });
       }
       const rpcMatch = /^\/api\/hub\/peers\/([^/]+)\/rpc$/.exec(url.pathname);
@@ -208,21 +281,28 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         let body: { method?: unknown; input?: unknown }; try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
         if (!["plan", "apply", "rollback", "doctor"].includes(String(body.method))) return json({ error: "invalid method" }, 400);
         const requestId = randomUUID();
-        const result = await new Promise<unknown>((resolve) => {
+        let result: unknown;
+        try { result = await new Promise<unknown>((resolve, reject) => {
           const timer = setTimeout(() => { rpc.delete(requestId); resolve({ error: "rpc timeout" }); }, options.rpcTimeoutMs ?? 30_000);
-          rpc.set(requestId, { resolve, timer });
-          socket.send(JSON.stringify({ type: "rpc_request", requestId, method: body.method, ...(body.input === undefined ? {} : { input: body.input }) }));
-        });
+          rpc.set(requestId, { resolve, reject, timer, ws: socket });
+          try { socket.send(JSON.stringify({ type: "rpc_request", requestId, method: body.method, ...(body.input === undefined ? {} : { input: body.input }) })); }
+          catch (error) { clearTimeout(timer); rpc.delete(requestId); reject(error instanceof Error ? error : new Error("RPC send failed")); }
+        }); } catch (error) { return json({ error: error instanceof Error ? error.message : "peer unavailable" }, 409); }
         return json(result);
       }
       return json({ error: "not found" }, 404);
     },
     websocket: {
       open(socket) {
+        const previous = peers.get(socket.data.machineId);
+        if (previous && previous !== socket) { peers.delete(socket.data.machineId); previous.close(4001, "superseded"); rejectSocketRpcs(previous, "peer connection superseded"); }
         peers.set(socket.data.machineId, socket); db.setPeerState(socket.data.machineId, { online: true });
-        void getRevision().then((revision) => socket.send(JSON.stringify({ type: "welcome", revision, machineId: socket.data.machineId })));
+        void Promise.all([getRevision(), getVaultRevision()]).then(([revision, vaultRevision]) => {
+          if (peers.get(socket.data.machineId) === socket) socket.send(JSON.stringify({ type: "welcome", revision, vaultRevision, machineId: socket.data.machineId }));
+        });
       },
       message(socket, message) {
+        if (peers.get(socket.data.machineId) !== socket) return;
         try {
           const data = JSON.parse(String(message)); const parsed = decodePeerMessage(data);
           if (parsed.type === "hello") {
@@ -231,11 +311,14 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
           }
           else if (parsed.type === "heartbeat") { db.setPeerState(socket.data.machineId, { online: true, appliedRevision: parsed.revision, driftSummary: parsed.driftSummary }); socket.send(JSON.stringify({ type: "pong", at: new Date().toISOString() })); }
           else {
-            const pending = rpc.get(parsed.requestId); if (pending) { clearTimeout(pending.timer); rpc.delete(parsed.requestId); pending.resolve(parsed.ok ? { ok: true, result: parsed.result } : { ok: false, error: parsed.error }); }
+            const pending = rpc.get(parsed.requestId); if (pending?.ws === socket) { clearTimeout(pending.timer); rpc.delete(parsed.requestId); pending.resolve(parsed.ok ? { ok: true, result: parsed.result } : { ok: false, error: parsed.error }); }
           }
         } catch { socket.close(1008, "invalid message"); }
       },
-      close(socket) { if (peers.get(socket.data.machineId) === socket) peers.delete(socket.data.machineId); db.setPeerState(socket.data.machineId, { online: false }); },
+      close(socket) {
+        if (peers.get(socket.data.machineId) === socket) { peers.delete(socket.data.machineId); db.setPeerState(socket.data.machineId, { online: false }); }
+        rejectSocketRpcs(socket, "peer disconnected");
+      },
     },
   });
   return { server, db, close: () => { for (const pending of rpc.values()) { clearTimeout(pending.timer); pending.resolve({ error: "server closed" }); } rpc.clear(); server.stop(true); db.close(); } };

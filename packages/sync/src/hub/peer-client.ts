@@ -1,19 +1,32 @@
 import path from "node:path";
+import { promises as fs } from "node:fs";
 import { Effect } from "effect";
-import { atomicWriteFile, containRoot, isPortableRelativePath, MachineId } from "@trousse/core";
+import { atomicWriteFile, computeStoreRevision, containRoot, isPortableRelativePath, MachineId } from "@trousse/core";
 import { type SyncBackendShape, decodeSnapshot } from "../backend";
 import { decodeHubMessage } from "./protocol";
 
 export interface JoinHubOptions { readonly hubUrl: string; readonly inviteToken: string; readonly machineId: MachineId; readonly label?: string; }
 export interface HubCredentials { readonly hubUrl: string; readonly machineId: MachineId; readonly token: string; }
+export const validateSnapshotPaths = (keys: readonly string[], machineId: string): void => {
+  const prefix = `machines/${machineId}/`;
+  for (const relative of keys) {
+    if (!isPortableRelativePath(relative) || !(relative.startsWith("shared/") || relative.startsWith(prefix))) throw new Error(`unsafe snapshot path: ${relative}`);
+  }
+  const folded = keys.map((key) => key.toLocaleLowerCase("en-US")).sort();
+  for (let i = 0; i < folded.length; i += 1) {
+    if (i > 0 && folded[i] === folded[i - 1]) throw new Error(`case-insensitive snapshot path collision`);
+    for (let j = i + 1; j < folded.length && folded[j]!.startsWith(`${folded[i]}/`); j += 1) throw new Error(`snapshot file/directory collision`);
+  }
+};
 export const joinHub = async (options: JoinHubOptions): Promise<HubCredentials> => {
-  const response = await fetch(new URL("/api/hub/join", options.hubUrl), {
+  const trustedHub = new URL(options.hubUrl);
+  const response = await fetch(new URL("/api/hub/join", trustedHub), {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ inviteToken: options.inviteToken, machineId: options.machineId, ...(options.label === undefined ? {} : { label: options.label }) }),
   });
   if (!response.ok) throw new Error(`hub join failed (${response.status})`);
-  const body = await response.json() as { hubUrl: string; machineId: MachineId; token: string };
-  return { hubUrl: body.hubUrl, machineId: body.machineId, token: body.token };
+  const body = await response.json() as { hubUrl?: string; machineId: MachineId; token: string };
+  return { hubUrl: trustedHub.origin, machineId: body.machineId, token: body.token };
 };
 
 export interface HubPeerClientOptions extends HubCredentials {
@@ -28,6 +41,8 @@ export class HubPeerClient {
   private stopped = true;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private revision = "";
+  private pullSequence = 0;
+  private installTail: Promise<void> = Promise.resolve();
   constructor(readonly options: HubPeerClientOptions) {}
 
   private async request(pathname: string, init: RequestInit = {}): Promise<Response> {
@@ -38,20 +53,39 @@ export class HubPeerClient {
   }
 
   async pullSnapshot(): Promise<{ revision: string; conflicts: readonly string[]; syncedAt: string }> {
+    const sequence = ++this.pullSequence;
     const response = await this.request(`/api/sync/snapshot?machine=${encodeURIComponent(this.options.machineId)}`);
     if (!response.ok) throw new Error(`hub snapshot failed (${response.status})`);
     const snapshot = decodeSnapshot(await response.json());
-    const guard = await containRoot(this.options.cachePath);
-    for (const [relative, file] of Object.entries(snapshot.files)) {
-      if (!isPortableRelativePath(relative)) throw new Error(`unsafe snapshot path: ${relative}`);
-      const target = path.join(guard.root, ...relative.split("/")); await guard.assertContained(target);
-      await atomicWriteFile(target, Buffer.from(file.bytes, "base64"), file.mode);
-    }
-    if (snapshot.vault !== undefined) {
+    const keys = Object.keys(snapshot.files);
+    validateSnapshotPaths(keys, this.options.machineId);
+    let release!: () => void; const next = new Promise<void>((resolve) => { release = resolve; }); const previous = this.installTail; this.installTail = previous.then(() => next);
+    await previous;
+    try {
+      if (sequence < this.pullSequence) return { revision: snapshot.revision, conflicts: [], syncedAt: new Date().toISOString() };
+      const guard = await containRoot(this.options.cachePath);
+      const expected = new Set(keys);
+      for (const managedRoot of ["shared", `machines/${this.options.machineId}`]) {
+        const root = path.join(guard.root, ...managedRoot.split("/")); await guard.assertContained(root);
+        const walk = async (directory: string, relative: string): Promise<void> => {
+          let entries; try { entries = await fs.readdir(directory, { withFileTypes: true }); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+          for (const entry of entries) {
+            const child = path.join(directory, entry.name); await guard.assertContained(child); const childRelative = `${relative}/${entry.name}`;
+            if (entry.isDirectory()) { await walk(child, childRelative); try { await fs.rmdir(child); } catch { /* non-empty */ } }
+            else if (entry.isFile() && !expected.has(childRelative)) await fs.rm(child);
+          }
+        };
+        await walk(root, managedRoot);
+      }
+      for (const [relative, file] of Object.entries(snapshot.files)) {
+        const target = path.join(guard.root, ...relative.split("/")); await guard.assertContained(target);
+        await atomicWriteFile(target, Buffer.from(file.bytes, "base64"), file.mode);
+      }
       const vault = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(vault);
-      await atomicWriteFile(vault, snapshot.vault, 0o600);
-    }
-    this.revision = snapshot.revision;
+      if (snapshot.vault !== undefined) await atomicWriteFile(vault, snapshot.vault, 0o600);
+      else await fs.rm(vault, { force: true });
+      this.revision = snapshot.revision;
+    } finally { release(); }
     return { revision: snapshot.revision, conflicts: [], syncedAt: new Date().toISOString() };
   }
 
@@ -64,10 +98,10 @@ export class HubPeerClient {
     const body = await response.json() as { revision: string }; this.revision = body.revision; return body.revision;
   }
 
-  async pushVault(envelope: string, expectedRevision?: string): Promise<string> {
-    const response = await this.request(`/api/sync/vault?machine=${encodeURIComponent(this.options.machineId)}`, { method: "PUT", body: JSON.stringify({ envelope, ...(expectedRevision === undefined ? {} : { expectedRevision }) }) });
+  async pushVault(envelope: string, expectedRevision?: string, oauthLease?: { mcpId: string; leaseToken: string }): Promise<string> {
+    const response = await this.request(`/api/sync/vault?machine=${encodeURIComponent(this.options.machineId)}`, { method: "PUT", body: JSON.stringify({ envelope, ...(expectedRevision === undefined ? {} : { expectedRevision }), ...(oauthLease === undefined ? {} : { oauthLease }) }) });
     if (!response.ok) throw new Error(`hub vault push failed (${response.status})`);
-    const body = await response.json() as { revision: string }; this.revision = body.revision; return body.revision;
+    const body = await response.json() as { vaultRevision: string }; return body.vaultRevision;
   }
   async pullVault(): Promise<string | null> {
     const response = await this.request(`/api/sync/vault?machine=${encodeURIComponent(this.options.machineId)}`);
@@ -75,7 +109,7 @@ export class HubPeerClient {
     return (await response.json() as { envelope: string | null }).envelope;
   }
 
-  async withOAuthRefreshLease<A>(mcpId: string, fn: () => Promise<A>): Promise<A> {
+  async withOAuthRefreshLease<A>(mcpId: string, fn: (lease: { leaseToken: string; signal: AbortSignal }) => Promise<A>): Promise<A> {
     const leaseUrl = `/api/sync/oauth-lease/${encodeURIComponent(mcpId)}`;
     let lease: { leaseToken: string } | null = null;
     for (let attempt = 0; attempt < 120; attempt += 1) {
@@ -85,8 +119,15 @@ export class HubPeerClient {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
     if (lease === null) throw new Error("timed out waiting for OAuth refresh lease");
-    try { return await fn(); }
+    const controller = new AbortController();
+    let renewal: ReturnType<typeof setInterval> | null = setInterval(() => {
+      void this.request(`${leaseUrl}/renew?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken: lease!.leaseToken }) }).then((response) => {
+        if (!response.ok) controller.abort(new Error("OAuth refresh lease lost"));
+      }).catch(() => controller.abort(new Error("OAuth refresh lease renewal failed")));
+    }, 15_000);
+    try { return await fn({ leaseToken: lease.leaseToken, signal: controller.signal }); }
     finally {
+      if (renewal) clearInterval(renewal); renewal = null;
       await this.request(`${leaseUrl}/release?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken: lease.leaseToken }) });
     }
   }
@@ -136,7 +177,7 @@ export const makeHubSyncBackend = (client: HubPeerClient): SyncBackendShape => (
   mode: "hub",
   getRevision: (machineId?: string) => Effect.tryPromise({ try: async () => {
     if (machineId !== undefined && machineId !== client.options.machineId) throw new Error("hub client only provides its paired machine revision");
-    return (await client.pullSnapshot()).revision;
+    return computeStoreRevision(client.options.cachePath, client.options.machineId);
   }, catch: (error) => error as Error }),
   pullStore: (machineId: MachineId) => Effect.tryPromise({ try: async () => {
     if (machineId !== client.options.machineId) throw new Error("hub client only provides its paired machine");
