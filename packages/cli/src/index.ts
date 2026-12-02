@@ -8,7 +8,7 @@ import cliPackage from "../package.json" with { type: "json" };
 import {
   adoptItems, applyPlan, atomicWriteFile, canonicalJsonString, discoverTargets, exportBundle,
   importBundle, importFromFleet, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
-  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, containRoot, type EngineContext,
+  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, containRoot, withStateLock, type EngineContext,
 } from "@trousse/core";
 import { TrousseDaemon, createUiHandler, generateServiceManifest, protectWindowsState, recoverPendingUiTransactions, startLocalUiServer } from "@trousse/daemon";
 import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService } from "@trousse/proxy";
@@ -64,6 +64,8 @@ const context = async (args: Args): Promise<EngineContext> => {
   if (!ID_PATTERN.test(machineId)) throw new CliArgumentError("invalid machine id");
   const configDir = path.resolve(value(args, "config-dir", home));
   const machineFile = path.join(stateDir, "machine.json");
+  const discovered = async () => (await discoverTargets({ homeDir: configDir })).map((target) => ({ ...target, config: target.config }));
+  if (args.command === "discover") return { storeRoot, stateDir, machineId, targets: await discovered(), machineConfigPath: machineFile };
   let machineExists = false;
   try {
     await fs.access(machineFile);
@@ -71,14 +73,11 @@ const context = async (args: Args): Promise<EngineContext> => {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  const discovered = async () => (await discoverTargets({ homeDir: configDir })).map((target) => ({ ...target, config: target.config }));
-  const targets = args.command === "discover"
-    ? await discovered()
-    : machineExists && args.command !== "init"
-      ? undefined
-      : machineExists
-        ? Object.entries(decodeMachineLocalConfig(JSON.parse(await fs.readFile(machineFile, "utf8")) as unknown).targets).map(([id, target]) => ({ id, ...target }))
-        : await discovered();
+  const targets = machineExists && args.command !== "init"
+    ? undefined
+    : machineExists
+      ? Object.entries(decodeMachineLocalConfig(JSON.parse(await fs.readFile(machineFile, "utf8")) as unknown).targets).map(([id, target]) => ({ id, ...target }))
+      : await discovered();
   return { storeRoot, stateDir, machineId, targets, machineConfigPath: machineFile };
 };
 
@@ -99,9 +98,8 @@ const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => 
     targets: Object.fromEntries(targets.map((target) => [target.id, { adapter: target.adapter ?? target.id, config: target.config, skills: target.skills }])),
   };
   const metadataPath = path.join(ctx.storeRoot, "trousse.json");
-  let metadataMissing = false;
   try { decodeStoreMeta(JSON.parse(await fs.readFile(metadataPath, "utf8")) as unknown); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; metadataMissing = true; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   const machinePath = path.join(ctx.stateDir, "machine.json");
   const checkTree = async (root: string, relatives: readonly string[]): Promise<void> => {
     try {
@@ -126,40 +124,45 @@ const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => 
   };
   await checkTree(storeGuard.root, ["shared/skills", `machines/${ctx.machineId}/skills`]);
   await checkTree(stateGuard.root, []);
-  let machineMissing = false;
-  let existingMachine: ReturnType<typeof decodeMachineLocalConfig> | undefined;
-  try { existingMachine = decodeMachineLocalConfig(JSON.parse(await fs.readFile(machinePath, "utf8")) as unknown); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; machineMissing = true; }
   decodeMachineLocalConfig(machine);
   for (const manifestPath of manifestPaths) await storeGuard.assertContained(manifestPath);
   await storeGuard.assertContained(metadataPath);
   await stateGuard.assertContained(machinePath);
-  await fs.mkdir(path.join(ctx.storeRoot, "shared", "skills"), { recursive: true });
-  await fs.mkdir(path.join(ctx.storeRoot, "machines", ctx.machineId, "skills"), { recursive: true });
-  await fs.mkdir(ctx.stateDir, { recursive: true });
-  for (const manifestPath of manifestPaths) {
-    try { await fs.access(manifestPath); } catch { await atomicWriteFile(manifestPath, "{}\n", 0o600); }
-  }
-  if (metadataMissing) await atomicWriteFile(metadataPath, canonicalJsonString({ version: 1, storeId: randomUUID(), createdAt: new Date().toISOString() }), 0o600);
-  let reportedTargets = targets.length;
-  if (machineMissing) await atomicWriteFile(machinePath, canonicalJsonString(machine), 0o600);
-  else if (existingMachine) {
-    const discovered = await discoverTargets({ homeDir: configDir });
-    const nextTargets = { ...existingMachine.targets };
-    let added = false;
-    for (const target of discovered) {
-      if (!target.adapter || Object.hasOwn(nextTargets, target.id)) continue;
-      nextTargets[target.id] = { adapter: target.adapter, config: target.config, skills: target.skills };
-      added = true;
+  return withStateLock(ctx.stateDir, async () => {
+    let machineMissing = false;
+    let existingMachine: ReturnType<typeof decodeMachineLocalConfig> | undefined;
+    try { existingMachine = decodeMachineLocalConfig(JSON.parse(await fs.readFile(machinePath, "utf8")) as unknown); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; machineMissing = true; }
+    let metadataStillMissing = false;
+    try { decodeStoreMeta(JSON.parse(await fs.readFile(metadataPath, "utf8")) as unknown); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; metadataStillMissing = true; }
+    await fs.mkdir(path.join(ctx.storeRoot, "shared", "skills"), { recursive: true });
+    await fs.mkdir(path.join(ctx.storeRoot, "machines", ctx.machineId, "skills"), { recursive: true });
+    await fs.mkdir(ctx.stateDir, { recursive: true });
+    for (const manifestPath of manifestPaths) {
+      try { await fs.access(manifestPath); } catch { await atomicWriteFile(manifestPath, "{}\n", 0o600); }
     }
-    if (added) {
-      const merged = { ...existingMachine, targets: nextTargets };
-      decodeMachineLocalConfig(merged);
-      await atomicWriteFile(machinePath, canonicalJsonString(merged), 0o600);
+    if (metadataStillMissing) await atomicWriteFile(metadataPath, canonicalJsonString({ version: 1, storeId: randomUUID(), createdAt: new Date().toISOString() }), 0o600);
+    let reportedTargets = targets.length;
+    if (machineMissing) await atomicWriteFile(machinePath, canonicalJsonString(machine), 0o600);
+    else if (existingMachine) {
+      const discovered = await discoverTargets({ homeDir: configDir });
+      const nextTargets = { ...existingMachine.targets };
+      let added = false;
+      for (const target of discovered) {
+        if (!target.adapter || Object.hasOwn(nextTargets, target.id)) continue;
+        nextTargets[target.id] = { adapter: target.adapter, config: target.config, skills: target.skills };
+        added = true;
+      }
+      if (added) {
+        const merged = { ...existingMachine, targets: nextTargets };
+        decodeMachineLocalConfig(merged);
+        await atomicWriteFile(machinePath, canonicalJsonString(merged), 0o600);
+      }
+      reportedTargets = Object.keys(nextTargets).length;
     }
-    reportedTargets = Object.keys(nextTargets).length;
-  }
-  return { storeRoot: ctx.storeRoot, stateDir: ctx.stateDir, machineId: ctx.machineId, targets: reportedTargets };
+    return { storeRoot: ctx.storeRoot, stateDir: ctx.stateDir, machineId: ctx.machineId, targets: reportedTargets };
+  });
 };
 
 const homeDir = (): string => process.env.HOME ?? process.env.USERPROFILE ?? process.cwd();
@@ -183,7 +186,7 @@ const runServiceCommand = async (command: readonly string[]): Promise<void> => {
 const helpText = `Trousse — manage skills and MCPs across harnesses
 
 Commands:
-  init | discover | adopt | remap | effective | plan | apply | status | rollback | doctor | verify
+  init | discover | adopt | remap | effective | plan | apply | status | rollback | doctor | verify | version
   export FILE | import FILE | import-fleet REPO [--private DIR]
   ui [--port N] [--host 127.0.0.1] [--open]  Start the local Web UI
   daemon start|stop|status|install|uninstall [--port N]
@@ -211,14 +214,19 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
   const port = Number(value(args, "port", args.command === "ui" ? "3141" : "0"));
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new CliArgumentError("--port must be an integer from 0 to 65535");
   if (args.command === "ui") {
+    const legacyCredentials = await readJsonIfPresent(path.join(stateDir, "hub-credentials.json")) as { machineId?: string } | undefined;
+    const savedRaw = await readJsonIfPresent(path.join(stateDir, "machine.json"));
+    const savedMachineConfig = savedRaw === undefined ? undefined : decodeMachineLocalConfig(savedRaw);
+    if (typeof args.options.machine !== "string") {
+      if (legacyCredentials?.machineId && ID_PATTERN.test(legacyCredentials.machineId)) machineId = legacyCredentials.machineId;
+      else if (savedMachineConfig) machineId = savedMachineConfig.machine;
+    }
+    if (typeof args.options.store !== "string" && savedMachineConfig) {
+      storeRoot = path.resolve(savedMachineConfig.sync.mode === "hub" ? savedMachineConfig.sync.cachePath : savedMachineConfig.sync.storePath);
+    }
     const configDir = path.resolve(value(args, "config-dir", homeDir()));
-    const metadataPath = path.join(storeRoot, "trousse.json");
-    const machinePath = path.join(stateDir, "machine.json");
-    const present = async (file: string): Promise<boolean> => {
-      try { await fs.access(file); return true; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
-    };
-    if (!(await present(metadataPath)) || !(await present(machinePath))) await init(await context(args), configDir);
+    const uiArgs: Args = { ...args, options: { ...args.options, store: storeRoot, machine: machineId, "state-dir": stateDir } };
+    await init(await context(uiArgs), configDir);
     const server = await startLocalUiServer({ storeRoot, stateDir, machineId, port });
     const url = `http://127.0.0.1:${server.port}`; process.stdout.write(`${url}\n`); if (args.options.open) await browserOpen(url);
     await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await server.stop(true); return true;
@@ -312,8 +320,16 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
 
 const readJsonIfPresent = async (file: string): Promise<unknown | undefined> => { try { return JSON.parse(await fs.readFile(file, "utf8")) as unknown; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw e; } };
 
+const cliVersion = cliPackage.version;
+const printVersion = (args: Args): void => {
+  if (jsonMode(args)) process.stdout.write(canonicalJsonString({ version: cliVersion }));
+  else process.stdout.write(`${cliVersion}\n`);
+};
+
 const run = async (args: Args): Promise<void> => {
   if (args.command === "help" || args.options["help"] === true) { print(args, helpText.trimEnd()); return; }
+  if (args.command === "version" || args.options["version"] === true) { printVersion(args); return; }
+  if (args.command === "discover") { print(args, await discoverTargets({ homeDir: path.resolve(value(args, "config-dir", homeDir())) })); return; }
   if (await runIntegrated(args)) return;
   const ctx = await context(args);
   switch (args.command) {
@@ -360,20 +376,14 @@ const run = async (args: Args): Promise<void> => {
   }
 };
 
-const cliVersion = cliPackage.version;
-
 try {
   const args = parseArgs(process.argv.slice(2));
-  if (args.options["version"] === true) {
-    if (jsonMode(args)) process.stdout.write(canonicalJsonString({ version: cliVersion }));
-    else process.stdout.write(`${cliVersion}\n`);
-  } else {
   const count = args.positional.length;
-  const minMax: Record<string, [number, number]> = { help: [0, 0], init: [0, 0], discover: [0, 0], adopt: [0, Number.MAX_SAFE_INTEGER], remap: [1, 1], effective: [0, 0], plan: [0, 0], apply: [0, 0], status: [0, 0], rollback: [1, 1], doctor: [0, 0], verify: [0, 0], export: [1, 1], import: [1, 1], "import-fleet": [1, 1], ui: [0, 0], daemon: [0, 1], auth: [1, 1], exec: [1, 1], vault: [0, 2], serve: [0, 0], join: [1, 1], hub: [1, 2] };
+  const minMax: Record<string, [number, number]> = { help: [0, 0], version: [0, 0], init: [0, 0], discover: [0, 0], adopt: [0, Number.MAX_SAFE_INTEGER], remap: [1, 1], effective: [0, 0], plan: [0, 0], apply: [0, 0], status: [0, 0], rollback: [1, 1], doctor: [0, 0], verify: [0, 0], export: [1, 1], import: [1, 1], "import-fleet": [1, 1], ui: [0, 0], daemon: [0, 1], auth: [1, 1], exec: [1, 1], vault: [0, 2], serve: [0, 0], join: [1, 1], hub: [1, 2] };
   const range = minMax[args.command];
   if (!range) throw new CliArgumentError(`unknown command: ${args.command}`);
   const allowedOptions: Record<string, readonly string[]> = {
-    help: ["json", "help"], init: ["store", "config-dir", "state-dir", "machine", "json", "help"], discover: ["config-dir", "json", "help"],
+    help: ["json", "help", "version"], version: ["json", "help", "version"], init: ["store", "config-dir", "state-dir", "machine", "json", "help"], discover: ["config-dir", "json", "help"],
     adopt: ["store", "config-dir", "state-dir", "machine", "shared", "json", "help"], remap: ["state-dir", "machine", "config", "skills", "json", "help"],
     effective: ["store", "machine", "json", "help"], plan: ["store", "state-dir", "machine", "json", "help"], apply: ["store", "state-dir", "machine", "digest", "force", "json", "help"],
     status: ["store", "state-dir", "machine", "json", "help"], rollback: ["state-dir", "machine", "json", "help"], doctor: ["store", "state-dir", "machine", "json", "help"], verify: ["state-dir", "machine", "json", "help"],
@@ -389,10 +399,12 @@ try {
   };
   const allowed = new Set(["store", "config-dir", "state-dir", "machine", ...(allowedOptions[args.command] ?? [])]);
   for (const key of Object.keys(args.options)) if (!allowed.has(key)) throw new CliArgumentError(`option --${key} is not valid for ${args.command}`);
-  if (count < range[0] || count > range[1]) throw new CliArgumentError(`unexpected positional argument for ${args.command}`);
+  const helpRequested = args.options["help"] === true;
+  if (!helpRequested && (count < range[0] || count > range[1])) throw new CliArgumentError(`unexpected positional argument for ${args.command}`);
   if (args.command === "ui" && typeof args.options.host === "string" && args.options.host !== "127.0.0.1") throw new CliArgumentError("ui only supports --host 127.0.0.1");
-  await run(args);
-  }
+  if (helpRequested || (args.command === "help" && args.options["version"] !== true)) print(args, helpText.trimEnd());
+  else if (args.options["version"] === true || args.command === "version") printVersion(args);
+  else await run(args);
 } catch (error) {
   const tagged = error as { _tag?: string; message?: string; conflicts?: readonly string[] };
   const code = (error as { exitCode?: number }).exitCode ?? (tagged._tag === "ValidationError" || tagged._tag === "ConflictError" || tagged._tag === "SyncConflictError" || tagged._tag === "AuthRequiredError" || tagged._tag === "AdapterParseError" || tagged._tag === "LockError" ? 2 : 1);

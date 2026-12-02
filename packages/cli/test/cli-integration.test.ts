@@ -99,4 +99,76 @@ describe("integrated CLI commands", () => {
       await rm(home, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("ui uses the saved machine and store unless flags override them", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-ui-saved-"));
+    const state = path.join(home, "state");
+    const cache = path.join(home, "hub-cache");
+    const folderStore = path.join(home, "folder-store");
+    const explicitStore = path.join(home, "explicit-store");
+    const machinePath = path.join(state, "machine.json");
+    const env = { HOME: home, USERPROFILE: home };
+    const startUi = async (args: readonly string[]) => {
+      const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const deadline = Date.now() + 15_000;
+      while (!buffer.includes("\n") && Date.now() < deadline) {
+        const remaining = Math.max(1, deadline - Date.now());
+        const next = await Promise.race([
+          reader.read(),
+          new Promise<{ done: true; value?: undefined }>((resolve) => { setTimeout(() => resolve({ done: true }), remaining); }),
+        ]);
+        if (next.done || next.value === undefined) break;
+        buffer += decoder.decode(next.value, { stream: true });
+      }
+      if (!buffer.includes("http://127.0.0.1:")) {
+        const stderr = await new Response(proc.stderr).text();
+        proc.kill("SIGTERM");
+        await proc.exited;
+        throw new Error(`ui did not start\n${buffer}\n${stderr}`);
+      }
+      return { proc, url: buffer.split("\n")[0] ?? "" };
+    };
+    const localMachine = async (url: string): Promise<string> => {
+      const me = await fetch(`${url}/api/auth/me`, { signal: AbortSignal.timeout(3000) });
+      const cookie = me.headers.get("set-cookie")?.split(";")[0] ?? "";
+      const inventory = await fetch(`${url}/api/inventory`, { headers: { cookie }, signal: AbortSignal.timeout(3000) });
+      expect(inventory.status).toBe(200);
+      return String((await inventory.json() as { localMachine?: string }).localMachine);
+    };
+    let proc: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await mkdir(state, { recursive: true });
+      await writeFile(machinePath, JSON.stringify({ machine: "peer-box", sync: { mode: "hub", hubUrl: "https://hub.example", cachePath: cache, machineToken: "keep-me" }, targets: {} }));
+      const hub = await startUi(["--state-dir", state, "--config-dir", home, "ui", "--port", "0"]);
+      proc = hub.proc;
+      expect(await Bun.file(path.join(cache, "trousse.json")).exists()).toBe(true);
+      expect(await Bun.file(path.join(home, ".trousse", "store", "trousse.json")).exists()).toBe(false);
+      expect(await localMachine(hub.url)).toBe("peer-box");
+      proc.kill("SIGTERM");
+      expect(await proc.exited).toBe(0);
+      proc = undefined;
+      await writeFile(machinePath, JSON.stringify({ machine: "laptop", sync: { mode: "folder", storePath: folderStore }, targets: {} }));
+      const folder = await startUi(["--state-dir", state, "--config-dir", home, "ui", "--port", "0"]);
+      proc = folder.proc;
+      expect(await Bun.file(path.join(folderStore, "trousse.json")).exists()).toBe(true);
+      expect(await Bun.file(path.join(home, ".trousse", "store", "trousse.json")).exists()).toBe(false);
+      expect(await localMachine(folder.url)).toBe("laptop");
+      proc.kill("SIGTERM");
+      expect(await proc.exited).toBe(0);
+      proc = undefined;
+      await writeFile(machinePath, JSON.stringify({ machine: "peer-box", sync: { mode: "hub", hubUrl: "https://hub.example", cachePath: cache, machineToken: "keep-me" }, targets: {} }));
+      const overridden = await startUi(["--state-dir", state, "--config-dir", home, "--store", explicitStore, "--machine", "box", "ui", "--port", "0"]);
+      proc = overridden.proc;
+      expect(await Bun.file(path.join(explicitStore, "trousse.json")).exists()).toBe(true);
+      expect(await localMachine(overridden.url)).toBe("box");
+      expect(JSON.parse(await readFile(machinePath, "utf8")).machine).toBe("peer-box");
+    } finally {
+      proc?.kill("SIGTERM");
+      await proc?.exited;
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

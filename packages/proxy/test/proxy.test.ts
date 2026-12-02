@@ -150,20 +150,81 @@ describe("keychain and stdio", () => {
     const deniedDir = await mkdtemp(path.join(os.tmpdir(), "trousse-key-denied-"));
     const key = generateVaultKey();
     const fs = await import("node:fs/promises");
-    const down = async () => ({ code: 1, stdout: "", stderr: "Cannot connect to D-Bus: Secret Service collection is unavailable" });
+    const down = async () => ({ code: 1, stdout: "", stderr: "Could not connect: No such file or directory" });
+    const deniedText = "org.freedesktop.DBus.Error.AccessDenied: An AppArmor policy prevents this sender from sending this message";
     try {
       const keychain = makeLiveKeychain({ configDir: dir, platform: "linux", env: {}, commandRunner: down });
       expect(await keychain.getVaultKey()).toBeUndefined();
-      expect((await fs.readFile(path.join(dir, "vault.key.backend"), "utf8")).trim()).toBe("file");
+      await expect(fs.access(path.join(dir, "vault.key.backend"))).rejects.toThrow();
       await keychain.setVaultKey(key);
       expect(await keychain.getVaultKey()).toBe(key);
+      expect((await fs.readFile(path.join(dir, "vault.key.backend"), "utf8")).trim()).toBe("file");
       if (process.platform !== "win32") expect((await fs.stat(path.join(dir, "vault.key"))).mode & 0o777).toBe(0o600);
-      const denied = makeLiveKeychain({ configDir: deniedDir, platform: "linux", env: {}, commandRunner: async () => ({ code: 1, stdout: "", stderr: "permission denied" }) });
+      const denied = makeLiveKeychain({ configDir: deniedDir, platform: "linux", env: {}, commandRunner: async () => ({ code: 1, stdout: "", stderr: deniedText }) });
+      await expect(denied.getVaultKey()).rejects.toBeInstanceOf(StorageError);
       await expect(denied.setVaultKey(key)).rejects.toBeInstanceOf(StorageError);
       await expect(fs.access(path.join(deniedDir, "vault.key"))).rejects.toThrow();
+      await expect(fs.access(path.join(deniedDir, "vault.key.backend"))).rejects.toThrow();
     } finally {
       await rm(dir, { recursive: true, force: true });
       await rm(deniedDir, { recursive: true, force: true });
+    }
+  });
+  test("wraps a native secret-tool ENOENT as StorageError and does not let a lookup claim the file backend", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-native-enoent-"));
+    const key = generateVaultKey();
+    const fs = await import("node:fs/promises");
+    let stored: string | undefined;
+    let failStore = false;
+    const runner = async (_command: string, args: readonly string[], input?: string) => {
+      if (failStore && args[0] === "store") { const error = Object.assign(new Error("spawn secret-tool ENOENT"), { code: "ENOENT" }); throw error; }
+      if (args[0] === "lookup") return { code: stored ? 0 : 1, stdout: stored ?? "", stderr: stored ? "" : "not found" };
+      stored = input;
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    let releaseLookup!: () => void;
+    const lookupHold = new Promise<void>((resolve) => { releaseLookup = resolve; });
+    let lookupSeen!: () => void;
+    const lookupSeenPromise = new Promise<void>((resolve) => { lookupSeen = resolve; });
+    let releaseStore!: () => void;
+    const storeHold = new Promise<void>((resolve) => { releaseStore = resolve; });
+    let storeSeen!: () => void;
+    const storeSeenPromise = new Promise<void>((resolve) => { storeSeen = resolve; });
+    let raceStored: string | undefined;
+    let holdLookup = true;
+    const raceRunner = async (_command: string, args: readonly string[], input?: string) => {
+      if (args[0] === "lookup") {
+        if (holdLookup) { lookupSeen(); await lookupHold; return { code: 1, stdout: "", stderr: "Could not connect: No such file or directory" }; }
+        return { code: raceStored ? 0 : 1, stdout: raceStored ?? "", stderr: raceStored ? "" : "not found" };
+      }
+      if (args[0] === "store") { storeSeen(); await storeHold; raceStored = input; return { code: 0, stdout: "", stderr: "" }; }
+      return { code: 1, stdout: "", stderr: "not found" };
+    };
+    const raceDir = await mkdtemp(path.join(os.tmpdir(), "trousse-key-race-lookup-"));
+    try {
+      const native = makeLiveKeychain({ configDir: dir, platform: "linux", env: {}, commandRunner: runner });
+      await native.setVaultKey(key);
+      failStore = true;
+      await expect(native.setVaultKey(key)).rejects.toBeInstanceOf(StorageError);
+      expect((await fs.readFile(path.join(dir, "vault.key.backend"), "utf8")).trim()).toBe("native");
+      await expect(fs.access(path.join(dir, "vault.key"))).rejects.toThrow();
+      const reader = makeLiveKeychain({ configDir: raceDir, platform: "linux", env: {}, commandRunner: raceRunner });
+      const writer = makeLiveKeychain({ configDir: raceDir, platform: "linux", env: {}, commandRunner: raceRunner });
+      const lookup = reader.getVaultKey();
+      await lookupSeenPromise;
+      const store = writer.setVaultKey(key);
+      await storeSeenPromise;
+      releaseLookup();
+      expect(await lookup).toBeUndefined();
+      await expect(fs.access(path.join(raceDir, "vault.key.backend"))).rejects.toThrow();
+      releaseStore();
+      await store;
+      holdLookup = false;
+      expect((await fs.readFile(path.join(raceDir, "vault.key.backend"), "utf8")).trim()).toBe("native");
+      expect(await writer.getVaultKey()).toBe(key);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await rm(raceDir, { recursive: true, force: true });
     }
   });
   test("keeps a committed native backend when secret-tool later exits because Secret Service is down", async () => {

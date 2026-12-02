@@ -129,12 +129,30 @@ test("CLI prints the package version and treats -h as help", async () => {
     expect(result.code).toBe(0);
     expect(result.stdout.trim()).toBe("0.0.1");
   }
-  const json = await runCli(["--json", "-V"]);
+  const json = await runCli(["--version", "--json"]);
   expect(json.code).toBe(0);
   expect(json.stdout.trim()).toBe('{"version":"0.0.1"}');
-  const withCommand = await runCli(["export", "--version"]);
-  expect(withCommand.code).toBe(0);
-  expect(withCommand.stdout.trim()).toBe("0.0.1");
+  const versionCommand = await runCli(["version"]);
+  expect(versionCommand.code).toBe(0);
+  expect(versionCommand.stdout.trim()).toBe("0.0.1");
+  const disabled = await runCli(["--version=false"]);
+  expect(disabled.code).toBe(0);
+  expect(disabled.stdout).toContain("Commands:");
+  expect(disabled.stdout).not.toMatch(/^0\.0\.1$/m);
+  const execHelp = await runCli(["exec", "--help"]);
+  expect(execHelp.code).toBe(0);
+  expect(execHelp.stdout).toContain("exec MCP");
+  const execShortHelp = await runCli(["exec", "-h"]);
+  expect(execShortHelp.code).toBe(0);
+  expect(execShortHelp.stdout).toContain("--help");
+  const invalidVersion = await runCli(["discover", "--open", "--version"]);
+  expect(invalidVersion.code).toBe(2);
+  expect(invalidVersion.stderr).toContain("--open");
+  expect(invalidVersion.stdout).toBe("");
+  const bogus = await runCli(["bogus", "--version"]);
+  expect(bogus.code).toBe(2);
+  expect(bogus.stderr).toContain("unknown command");
+  expect(bogus.stdout).toBe("");
   const help = await runCli(["-h"]);
   expect(help.code).toBe(0);
   expect(help.stdout).toContain("--version");
@@ -168,6 +186,96 @@ test("discover scans harnesses installed after init instead of the saved machine
     const live = await runCli(["--config-dir", home, "--json", "discover"], env);
     expect(live.code).toBe(0);
     expect((JSON.parse(live.stdout) as { id: string }[]).map((target) => target.id)).toEqual(["cursor"]);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("discover ignores a non-directory state dir and scans config-dir", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-discover-state-"));
+  const home = path.join(directory, "home");
+  const config = path.join(directory, "config");
+  const stateFile = path.join(directory, "state-file");
+  const env = { HOME: home, USERPROFILE: home };
+  try {
+    await fs.mkdir(home, { recursive: true });
+    await fs.writeFile(stateFile, "not-a-directory\n");
+    await fs.mkdir(path.join(config, ".codex", "skills"), { recursive: true });
+    await fs.writeFile(path.join(config, ".codex", "config.toml"), "\n");
+    const discover = await runCli(["--config-dir", config, "--state-dir", stateFile, "--json", "discover"], env);
+    expect(discover.code).toBe(0);
+    expect(discover.stderr).toBe("");
+    expect((JSON.parse(discover.stdout) as { id: string }[]).map((target) => target.id)).toEqual(["codex"]);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("concurrent init calls merge disjoint targets without losing either", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-init-race-"));
+  const state = path.join(directory, "state");
+  const store = path.join(directory, "store");
+  const homeA = path.join(directory, "a");
+  const homeB = path.join(directory, "b");
+  const env = { HOME: directory, USERPROFILE: directory };
+  try {
+    await fs.mkdir(state, { recursive: true });
+    await fs.mkdir(path.join(homeA, ".cursor"), { recursive: true });
+    await fs.writeFile(path.join(homeA, ".cursor", "mcp.json"), "{}\n");
+    await fs.mkdir(path.join(homeB, ".codex", "skills"), { recursive: true });
+    await fs.writeFile(path.join(homeB, ".codex", "config.toml"), "\n");
+    const spareConfig = path.join(directory, "spare.toml");
+    const spareSkills = path.join(directory, "spare-skills");
+    const machinePath = path.join(state, "machine.json");
+    await fs.writeFile(machinePath, JSON.stringify({
+      machine: "default",
+      sync: { mode: "folder", storePath: store },
+      targets: { spare: { adapter: "codex", config: spareConfig, skills: spareSkills, label: "Spare" } },
+    }));
+    const [first, second] = await Promise.all([
+      runCli(["--store", store, "--state-dir", state, "--config-dir", homeA, "--json", "init"], env),
+      runCli(["--store", store, "--state-dir", state, "--config-dir", homeB, "--json", "init"], env),
+    ]);
+    expect(first.code).toBe(0);
+    expect(second.code).toBe(0);
+    const merged = JSON.parse(await fs.readFile(machinePath, "utf8")) as {
+      sync: { mode: string; storePath: string };
+      targets: Record<string, { config?: string; skills?: string; label?: string }>;
+    };
+    expect(merged.sync).toEqual({ mode: "folder", storePath: store });
+    expect(merged.targets.spare).toMatchObject({ config: spareConfig, skills: spareSkills, label: "Spare" });
+    expect(merged.targets.cursor?.config).toBe(path.join(homeA, ".cursor", "mcp.json"));
+    expect(merged.targets.codex?.config).toBe(path.join(homeB, ".codex", "config.toml"));
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("ui rejects malformed and symlinked store metadata before listening", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-ui-metadata-"));
+  const home = path.join(directory, "home");
+  const store = path.join(directory, "store");
+  const state = path.join(directory, "state");
+  const env = { HOME: home, USERPROFILE: home };
+  try {
+    const init = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "init"], env);
+    expect(init.code).toBe(0);
+    const metadataPath = path.join(store, "trousse.json");
+    await fs.writeFile(metadataPath, "{\"version\":1,\"storeId\":3}");
+    const malformed = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "ui", "--port", "0"], env);
+    expect(malformed.code).toBe(2);
+    expect(malformed.stderr).toContain("store metadata");
+    expect(malformed.stdout).toBe("");
+    if (process.platform !== "win32") {
+      const real = path.join(directory, "real-meta.json");
+      await fs.writeFile(real, await fs.readFile(metadataPath));
+      await fs.rm(metadataPath);
+      await fs.symlink(real, metadataPath);
+      const linked = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "ui", "--port", "0"], env);
+      expect(linked.code).not.toBe(0);
+      expect(linked.stderr).toContain("symbolic link");
+      expect(linked.stdout).toBe("");
+    }
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
