@@ -323,6 +323,9 @@ describe("local UI server", () => {
       const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
       const listed = await fetch(`${origin}/api/vault/status`, { headers: { cookie } });
       expect((await listed.json() as { oauth: { mcpId: string }[] }).oauth.map(item => item.mcpId)).toEqual(expect.arrayContaining(["sample", "sample:codex"]));
+      const fromVaultView = await fetch(`${origin}/api/auth/mcp/${encodeURIComponent("sample:codex")}`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" });
+      expect(fromVaultView.status).toBe(200);
+      expect((await fromVaultView.json() as { url: string }).url).toContain(encodeURIComponent(`${issuer}/codex`));
       const flow = await fetch(`${origin}/api/auth/mcp/sample`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ adapter: "codex" }) });
       expect(flow.status).toBe(200);
       const authFlow = await flow.json() as { url: string };

@@ -36,15 +36,6 @@ export class TrousseDaemon {
       }
       const explicitPort = this.options.proxyPort;
       const explicitToken = this.options.proxyToken;
-      // Same state lock as plan/apply so a concurrent apply's proxy token is kept.
-      const selected = await withStateLock(this.options.stateDir, async () => {
-        const stored = await readProxyEndpoint(this.options.stateDir);
-        const proxyToken = explicitToken ?? stored?.proxyToken ?? randomBytes(32).toString("base64url");
-        const bindPort = explicitPort !== undefined ? explicitPort : stored?.port ?? 0;
-        return { proxyToken, bindPort, stored };
-      });
-      let proxyToken = selected.proxyToken;
-      let bindPort = selected.bindPort;
       if (this.options.hub) {
         const hub = this.options.hub;
         const context = this.options.engineContext ?? { storeRoot: hub.cachePath, stateDir: this.options.stateDir, machineId: hub.machineId };
@@ -67,27 +58,22 @@ export class TrousseDaemon {
       }
       const refreshLease = this.peerClient ? createHubRefreshLease(this.peerClient, this.options.vault) : this.options.refreshLease;
       const launch = (proxyPort: number, loopbackToken: string) => startHttpProxy({ ...this.options, refreshLease, proxyPort, loopbackToken });
-      server = launch(bindPort, proxyToken);
-      let port = server.port ?? bindPort;
-      // Persist only after the listener is up. A failed bind leaves the previous
-      // endpoint in place, and a token written while we were binding is kept.
-      if (!(explicitPort === 0 && selected.stored !== undefined)) {
-        const persisted = await withStateLock(this.options.stateDir, async () => {
-          const stored = await readProxyEndpoint(this.options.stateDir);
-          if (explicitPort === 0 && stored) return { port: stored.port, proxyToken: stored.proxyToken };
-          const token = explicitToken ?? stored?.proxyToken ?? proxyToken;
-          if (port > 0 && (!stored || stored.port !== port || stored.proxyToken !== token)) await writeProxyEndpoint(this.options.stateDir, { port, proxyToken: token });
-          return { port, proxyToken: token };
-        });
-        if (persisted.proxyToken !== proxyToken || (explicitPort === undefined && persisted.port !== port)) {
-          await server.stop(true);
-          server = undefined;
-          proxyToken = persisted.proxyToken;
-          const nextPort = explicitPort !== undefined && explicitPort > 0 ? port : persisted.port;
-          server = launch(nextPort, proxyToken);
-          port = server.port ?? nextPort;
+      let proxyToken = "";
+      let port = 0;
+      // Read, bind, and persist under one state lock. startHttpProxy either
+      // listens or throws, so a failed port never replaces the saved endpoint.
+      await withStateLock(this.options.stateDir, async () => {
+        const stored = await readProxyEndpoint(this.options.stateDir);
+        proxyToken = explicitToken ?? stored?.proxyToken ?? randomBytes(32).toString("base64url");
+        const bindPort = explicitPort !== undefined ? explicitPort : stored?.port ?? 0;
+        server = launch(bindPort, proxyToken);
+        port = server.port ?? bindPort;
+        if (explicitPort === 0 && stored) return;
+        if (port > 0 && (!stored || stored.port !== port || stored.proxyToken !== proxyToken)) {
+          try { await writeProxyEndpoint(this.options.stateDir, { port, proxyToken }); }
+          catch (error) { await server.stop(true).catch(() => undefined); server = undefined; throw error; }
         }
-      }
+      });
       const statePath = path.join(this.options.stateDir, "daemon.json");
       await atomicWriteFile(statePath, `${JSON.stringify({ pid: process.pid, port, proxyToken, startedAt: new Date().toISOString() }, null, 2)}\n`, 0o600);
       this.activeServer = server; const handle: DaemonHandle = { port, proxyToken, statePath, stop: () => this.stop() }; this.handle = handle; return handle;

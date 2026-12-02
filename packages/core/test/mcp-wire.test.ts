@@ -323,12 +323,15 @@ describe("plan apply rollback wiring", () => {
       const rendered = await fs.readFile(target.config, "utf8");
       expect(rendered).toContain('command = "/opt/bin/trousse-custom"');
       expect(rendered).toContain("--adapter");
+      await fs.appendFile(target.config, '\n[mcp_servers.foreign]\ncommand = "my-mcp-cli"\nargs = ["exec", "demo", "--adapter", "codex"]\n');
       const fresh = path.join(directory, "fresh");
       const machineId = await createStore(fresh, {});
       const adopted = await adoptItems({ storeRoot: fresh, stateDir: path.join(directory, "adopt-state"), machineId, targets: [target] });
-      expect(adopted.adopted).toEqual([]);
-      expect(adopted.skipped.some((item) => item.includes("already managed by Trousse proxy/exec"))).toBe(true);
+      expect(adopted.adopted).toContain("codex/foreign");
+      expect(adopted.skipped.some((item) => item.includes("wrapped") && item.includes("already managed by Trousse proxy/exec"))).toBe(true);
+      expect(adopted.skipped.some((item) => item.includes("foreign"))).toBe(false);
       const manifest = await fs.readFile(path.join(fresh, "machines", machineId, "config.json"), "utf8");
+      expect(manifest).toContain("my-mcp-cli");
       expect(manifest).not.toContain("trousse-custom");
     });
   });

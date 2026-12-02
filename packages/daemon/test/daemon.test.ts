@@ -111,16 +111,29 @@ describe("daemon lifecycle", () => {
     const daemon = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault"), generateVaultKey()), proxyPort: 0 });
     try {
       await expect(daemon.start()).rejects.toThrow(/invalid/);
-      await rm(file);
-      await symlinkFallback(file, path.join(dir, "outside"));
-      await expect(daemon.start()).rejects.toThrow(/symbolic link|junction|regular file/);
-      await rm(file);
       const token = "d".repeat(32);
       await writeFile(file, `${JSON.stringify({ port: 1, proxyToken: token })}\n`);
       const handle = await daemon.start();
       expect(handle.proxyToken).toBe(token);
       expect(handle.port).not.toBe(1);
       expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ port: 1, proxyToken: token });
+      await handle.stop();
+    } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+  test.skipIf(process.platform === "win32")("rejects a symlinked proxy.json without sticking the daemon lock", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-symlink-"));
+    const stateDir = path.join(dir, "state");
+    await mkdir(stateDir, { recursive: true });
+    const file = path.join(stateDir, "proxy.json");
+    await symlinkFallback(file, path.join(dir, "outside"));
+    const daemon = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault"), generateVaultKey()), proxyPort: 0 });
+    try {
+      await expect(daemon.start()).rejects.toThrow(/symbolic link|junction|regular file/);
+      await rm(file);
+      const token = "d".repeat(32);
+      await writeFile(file, `${JSON.stringify({ port: 1, proxyToken: token })}\n`);
+      const handle = await daemon.start();
+      expect(handle.proxyToken).toBe(token);
       await handle.stop();
     } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);

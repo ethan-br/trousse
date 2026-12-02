@@ -84,10 +84,9 @@ export const proxiedMcpConfig = (id: string, config: McpConfig, endpoint: ProxyE
   headers: { [PROXY_TOKEN_HEADER]: endpoint.proxyToken },
 });
 
-const trousseCommandName = (command: string): boolean => {
-  const base = path.basename(command).toLowerCase();
-  return base === "trousse" || base === "trousse.exe";
-};
+const TROUSSE_BINARY = /^trousse(?:[-._][a-z0-9._-]+)?(?:\.exe)?$/i;
+
+const trousseCommandName = (command: string): boolean => TROUSSE_BINARY.test(path.basename(command));
 
 const loopbackProxyUrl = (value: unknown): boolean => {
   if (typeof value !== "string") return false;
@@ -108,17 +107,17 @@ const sameExecutable = (command: string, executable?: string): boolean => {
   return command === executable || path.resolve(command) === path.resolve(executable);
 };
 
-const hasGeneratedAdapterFlag = (args: readonly unknown[]): boolean => {
-  for (let index = 0; index < args.length - 1; index += 1) {
+const generatedExecArgs = (args: readonly unknown[]): boolean => {
+  if (args[0] !== "exec" || typeof args[1] !== "string" || !ID_PATTERN.test(args[1])) return false;
+  const flags = new Set(["--adapter", "--store", "--state-dir", "--machine"]);
+  for (let index = 2; index < args.length; index += 2) {
     const flag = args[index];
     const value = args[index + 1];
-    if (flag === "--adapter" && typeof value === "string" && (ADAPTER_IDS as readonly string[]).includes(value)) return true;
+    if (typeof flag !== "string" || !flags.has(flag) || typeof value !== "string" || value.startsWith("--")) return false;
+    if (flag === "--adapter" && !(ADAPTER_IDS as readonly string[]).includes(value)) return false;
   }
-  return false;
+  return (args.length - 2) % 2 === 0;
 };
-
-const generatedExecArgs = (args: readonly unknown[]): boolean =>
-  args[0] === "exec" && typeof args[1] === "string" && ID_PATTERN.test(args[1]);
 
 /** Native entries Trousse wrote. Adopt must not copy them into the synced store. */
 export const isTrousseManagedNative = (value: Readonly<Record<string, unknown>>, executable?: string): boolean => {
@@ -133,7 +132,7 @@ export const isTrousseManagedNative = (value: Readonly<Record<string, unknown>>,
       ? { command: command[0] as string, args: command.slice(1) }
       : undefined;
   if (!wrapped || !generatedExecArgs(wrapped.args)) return false;
-  return trousseCommandName(wrapped.command) || sameExecutable(wrapped.command, executable) || hasGeneratedAdapterFlag(wrapped.args);
+  return trousseCommandName(wrapped.command) || sameExecutable(wrapped.command, executable);
 };
 
 export const wiredMcpConfig = async (

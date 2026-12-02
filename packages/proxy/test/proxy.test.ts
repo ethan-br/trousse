@@ -306,13 +306,15 @@ describe("local HTTP proxy", () => {
     const file = path.join(os.tmpdir(), `proxy-adapter-oauth-${crypto.randomUUID()}`);
     const vault = makeVaultService(file, generateVaultKey());
     const base = "https://base.example/mcp";
+    const baseResource = "https://base.example/resource";
     const codex = "https://codex.example/mcp";
+    const codexResource = "https://codex.example/resource";
     const record = (resource: string, accessToken: string) => ({ accessToken, tokenType: "Bearer", resource, tokenEndpoint: "https://auth.example/token", registrationMode: "manual" as const, updatedAt: new Date().toISOString() });
-    await Effect.runPromise(vault.setOAuthToken("demo", record(base, "base-token")));
-    await Effect.runPromise(vault.setOAuthToken("demo:codex", record(codex, "codex-token")));
+    await Effect.runPromise(vault.setOAuthToken("demo", record(baseResource, "base-token")));
+    await Effect.runPromise(vault.setOAuthToken("demo:codex", record(codexResource, "codex-token")));
     const server = startHttpProxy({
-      mcps: { demo: { url: base, oauth: { mode: "proxy" } } },
-      resolveMcp: (id, adapterId) => adapterId === "codex" && id === "demo" ? { url: codex, oauth: { mode: "proxy" } } : undefined,
+      mcps: { demo: { url: base, oauth: { mode: "proxy", resource: baseResource } } },
+      resolveMcp: (id, adapterId) => adapterId === "codex" && id === "demo" ? { url: codex, oauth: { mode: "proxy", resource: codexResource } } : undefined,
       vault, loopbackToken: "local",
       fetcher: async (_input, init) => new Response(new Headers(init?.headers).get("authorization") ?? "none"),
     });

@@ -607,10 +607,15 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     const authMcp = /^\/api\/auth\/mcp\/([^/]+)$/.exec(pathname);
     if (authMcp && request.method === "POST") {
-      const id = decodeURIComponent(authMcp[1]!); if (!ID_PATTERN.test(id)) return json({ message: "Invalid MCP id" }, 400);
+      const rawId = decodeURIComponent(authMcp[1]!);
+      const splitAt = rawId.indexOf(":");
+      const id = splitAt < 0 ? rawId : rawId.slice(0, splitAt);
+      const adapterFromPath = splitAt < 0 ? undefined : rawId.slice(splitAt + 1);
+      if (!ID_PATTERN.test(id) || (adapterFromPath !== undefined && !(ADAPTER_IDS as readonly string[]).includes(adapterFromPath))) return json({ message: "Invalid MCP id" }, 400);
       const authBody = await request.json().catch(() => ({})) as { machineId?: unknown; adapter?: unknown };
-      const adapterId = typeof authBody.adapter === "string" ? authBody.adapter : undefined;
-      if (adapterId && !(ADAPTER_IDS as readonly string[]).includes(adapterId)) return json({ message: "Invalid adapter id" }, 400);
+      const bodyAdapter = typeof authBody.adapter === "string" ? authBody.adapter : undefined;
+      if (bodyAdapter && !(ADAPTER_IDS as readonly string[]).includes(bodyAdapter)) return json({ message: "Invalid adapter id" }, 400);
+      const adapterId = adapterFromPath ?? bodyAdapter;
       const localMachine = options.localMachine ?? machineId;
       const peers = options.hub?.listPeers?.() ?? [];
       const selected = typeof authBody.machineId === "string" ? authBody.machineId : undefined;
