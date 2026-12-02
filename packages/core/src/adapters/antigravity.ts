@@ -4,6 +4,8 @@ import type { McpConfig } from "../schema";
 import { JsonConfigDoc } from "./json-doc";
 import { mcpFromNative, type AdapterTarget, type HarnessAdapter, type NativeEntry } from "./types";
 
+const ANTIGRAVITY_DEFAULT_MCPS = new Set(["t3-code"]);
+
 export const antigravityAdapter: HarnessAdapter = {
   id: "antigravity", displayName: "Antigravity",
   capabilities: {
@@ -17,6 +19,7 @@ export const antigravityAdapter: HarnessAdapter = {
     ? { httpUrl: config.url, headers: config.headers ?? {} }
     : { command: config.command, args: config.args ?? [], env: config.env ?? {}, cwd: config.cwd },
   decodeMcp: (_id, value) => mcpFromNative(_id, value["url"] === undefined && typeof value["httpUrl"] === "string" ? { ...value, url: value["httpUrl"] } : value),
+  isDefaultMcp: (id) => ANTIGRAVITY_DEFAULT_MCPS.has(id.toLowerCase()),
   doctorWarnings: (_target, entries: readonly NativeEntry[]) => entries.some((entry) => entry.value["oauth"] !== undefined)
     ? ["Antigravity uses headless ACP and does not support native OAuth; configure proxy-managed auth instead."]
     : [],

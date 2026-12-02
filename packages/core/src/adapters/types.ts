@@ -39,6 +39,7 @@ export interface HarnessAdapter {
   readDocument(configPath: string): Promise<NativeConfigDoc>;
   encodeMcp(id: string, config: McpConfig): Readonly<Record<string, unknown>>;
   decodeMcp(id: string, value: Readonly<Record<string, unknown>>): McpConfig | null;
+  isDefaultMcp?(id: string, value: Readonly<Record<string, unknown>>): boolean;
   doctorWarnings?(target: AdapterTarget, entries: readonly NativeEntry[]): readonly string[];
 }
 

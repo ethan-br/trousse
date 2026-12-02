@@ -9,6 +9,8 @@ export const isCursorAgentCli = (resolvedPath: string | null | undefined): boole
   return base === "agent" || base === "agent.exe" ? /cursor/i.test(resolvedPath) : false;
 };
 
+const CURSOR_DEFAULT_MCPS = new Set(["cursor-ide-browser", "cursor-browser-extension"]);
+
 export const cursorAdapter: HarnessAdapter = {
   id: "cursor", displayName: "Cursor",
   capabilities: {
@@ -22,5 +24,6 @@ export const cursorAdapter: HarnessAdapter = {
     ? { url: config.url, headers: config.headers }
     : { command: config.command, args: config.args ?? [], env: config.env, cwd: config.cwd },
   decodeMcp: (_id, value) => mcpFromNative(_id, value),
+  isDefaultMcp: (id) => CURSOR_DEFAULT_MCPS.has(id.toLowerCase()),
   doctorWarnings: (_target, _entries) => [],
 };

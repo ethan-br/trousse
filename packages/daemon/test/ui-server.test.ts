@@ -348,4 +348,86 @@ describe("local UI server", () => {
       finally { proxy.stop(true); }
     } finally { await server.stop(true); provider.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 20_000);
+
+  test("discover excludes provider-default MCPs and returns only user-added MCPs", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-discover-defaults-"));
+    const storeRoot = path.join(dir, "store");
+    const stateDir = path.join(dir, "state");
+    const codexConfig = path.join(dir, "codex", "config.toml");
+    const claudeConfig = path.join(dir, "claude", ".claude.json");
+    const cursorConfig = path.join(dir, "cursor", "mcp.json");
+    const antigravityConfig = path.join(dir, "antigravity", "mcp_config.json");
+    await mkdir(path.dirname(codexConfig), { recursive: true });
+    await mkdir(path.dirname(claudeConfig), { recursive: true });
+    await mkdir(path.dirname(cursorConfig), { recursive: true });
+    await mkdir(path.dirname(antigravityConfig), { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(
+      codexConfig,
+      '[mcp_servers.node_repl]\ncommand = "C:\\\\Users\\\\Ethan\\\\AppData\\\\Local\\\\OpenAI\\\\Codex\\\\bin\\\\abc\\\\node_repl.exe"\nargs = []\n\n'
+      + '[mcp_servers.codex_apps]\nurl = "https://chatgpt.com/mcp"\n\n'
+      + '[mcp_servers.github]\ncommand = "npx"\nargs = ["-y", "@modelcontextprotocol/server-github"]\n',
+    );
+    await writeFile(
+      claudeConfig,
+      JSON.stringify({
+        mcpServers: {
+          "claude-in-chrome": { command: "claude" },
+          "computer-use": { command: "claude" },
+          linear: { type: "http", url: "https://mcp.linear.app/mcp" },
+        },
+      }),
+    );
+    await writeFile(
+      cursorConfig,
+      JSON.stringify({
+        mcpServers: {
+          "cursor-ide-browser": { command: "cursor" },
+          filesystem: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem"] },
+        },
+      }),
+    );
+    await writeFile(
+      antigravityConfig,
+      JSON.stringify({
+        mcpServers: {
+          "t3-code": { command: "node", args: ["acp-mcp"] },
+          custom: { httpUrl: "https://mcp.example.com/mcp" },
+        },
+      }),
+    );
+    await writeFile(
+      path.join(stateDir, "machine.json"),
+      JSON.stringify({
+        machine: "test",
+        sync: { mode: "folder", storePath: storeRoot },
+        targets: {
+          codex: { adapter: "codex", config: codexConfig, skills: path.join(dir, "codex", "skills") },
+          "claude-code": { adapter: "claude-code", config: claudeConfig, skills: path.join(dir, "claude", "skills") },
+          cursor: { adapter: "cursor", config: cursorConfig, skills: path.join(dir, "cursor", "skills") },
+          antigravity: { adapter: "antigravity", config: antigravityConfig, skills: path.join(dir, "antigravity", "skills") },
+        },
+      }),
+    );
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 });
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`);
+      const auth = await authResponse.json() as { csrfToken: string };
+      const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const response = await fetch(`${origin}/api/discover`, {
+        method: "POST",
+        headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(response.status).toBe(200);
+      const discovered = await response.json() as { mcps: { id: string; harness: string }[] };
+      expect(discovered.mcps.map((item) => `${item.harness}/${item.id}`).sort()).toEqual([
+        "antigravity/custom",
+        "claude-code/linear",
+        "codex/github",
+        "cursor/filesystem",
+      ]);
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
 });
