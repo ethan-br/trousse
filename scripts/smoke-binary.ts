@@ -10,6 +10,86 @@ const run = async (args: string[], cwd: string) => {
   if (code !== 0) throw new Error(`compiled binary failed (${code}): ${stderr || stdout}`);
   return stdout;
 };
+const readAll = async (stream: ReadableStream<Uint8Array>): Promise<string> => {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) text += decoder.decode(value, { stream: true });
+    }
+  } catch { /* closed when the process exits */ }
+  finally { try { reader.releaseLock(); } catch { /* already released */ } }
+  return text + decoder.decode();
+};
+const readListenUrl = async (stdout: ReadableStream<Uint8Array>, exited: Promise<number>): Promise<string> => {
+  const reader = stdout.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const deadline = Date.now() + 20_000;
+  try {
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`timed out waiting for the ui listen url\n${buffer}`);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const pending = reader.read().then(
+        (result) => ({ type: "data" as const, result }),
+        (error: unknown) => ({ type: "read-error" as const, error }),
+      );
+      const outcome = await Promise.race([
+        pending,
+        new Promise<{ type: "timeout" }>((resolve) => { timer = setTimeout(() => resolve({ type: "timeout" }), remaining); }),
+        exited.then((code) => ({ type: "exit" as const, code })),
+      ]);
+      if (timer) clearTimeout(timer);
+      if (outcome.type === "timeout") throw new Error(`timed out waiting for the ui listen url\n${buffer}`);
+      if (outcome.type === "read-error") throw outcome.error;
+      if (outcome.type === "exit") {
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        const drained = await Promise.race([
+          pending,
+          new Promise<{ type: "read-error"; error: Error }>((resolve) => { drainTimer = setTimeout(() => resolve({ type: "read-error", error: new Error("stdout drain timed out") }), 250); }),
+        ]);
+        if (drainTimer) clearTimeout(drainTimer);
+        if (drained.type === "data" && drained.result.value) buffer += decoder.decode(drained.result.value);
+        throw new Error(`ui exited (${outcome.code}) before printing a listen url\n${buffer}`);
+      }
+      if (outcome.result.done) throw new Error(`ui stdout closed before printing a listen url\n${buffer}`);
+      buffer += decoder.decode(outcome.result.value, { stream: true });
+      const match = buffer.match(/http:\/\/127\.0\.0\.1:\d+/);
+      if (match?.[0]) return match[0];
+    }
+  } finally { await reader.cancel().catch(() => undefined); }
+};
+const stopUi = async (child: { exitCode: number | null; kill: (signal?: NodeJS.Signals) => void; exited: Promise<number> }): Promise<void> => {
+  if (child.exitCode !== null) return;
+  try { child.kill("SIGTERM"); } catch { return; }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const exited = await Promise.race([
+    child.exited.then(() => true),
+    new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 5_000); }),
+  ]);
+  if (timer) clearTimeout(timer);
+  if (!exited && child.exitCode === null) {
+    try { child.kill("SIGKILL"); } catch { /* already gone */ }
+    throw new Error("ui process did not exit after SIGTERM");
+  }
+};
+const assertEmbeddedUi = async (url: string): Promise<void> => {
+  const home = await fetch(`${url}/`, { signal: AbortSignal.timeout(20_000) });
+  const html = await home.text();
+  if (home.status !== 200 || (!html.includes('<div id="root"') && !html.includes("<title>"))) throw new Error(`GET / did not return the Trousse SPA (${home.status})`);
+  const me = await fetch(`${url}/api/auth/me`, { signal: AbortSignal.timeout(20_000) });
+  const auth = await me.json() as { authenticated?: unknown; csrfToken?: unknown };
+  const setCookies = typeof me.headers.getSetCookie === "function" ? me.headers.getSetCookie() : [];
+  const setCookie = setCookies.find((value) => value.toLowerCase().includes("trousse_ui=")) ?? me.headers.get("set-cookie") ?? "";
+  if (me.status !== 200 || auth.authenticated !== true || typeof auth.csrfToken !== "string" || auth.csrfToken.length === 0 || !setCookie.toLowerCase().includes("trousse_ui=")) throw new Error(`GET /api/auth/me did not establish a session (${me.status})`);
+  const inventoryResponse = await fetch(`${url}/api/inventory`, { headers: { cookie: setCookie.split(";")[0] ?? "" }, signal: AbortSignal.timeout(20_000) });
+  const inventory = await inventoryResponse.json() as { mode?: unknown };
+  if (inventoryResponse.status !== 200 || inventory.mode !== "folder") throw new Error(`GET /api/inventory did not return folder mode (${inventoryResponse.status}, mode=${String(inventory.mode)})`);
+};
 const temp = await mkdtemp(path.join(os.tmpdir(), "trousse-binary-smoke-"));
 try {
   const help = await run(["--help"], temp); if (!help.includes("Commands:")) throw new Error("compiled binary help is missing");
@@ -35,5 +115,20 @@ try {
     await Promise.race([child.exited, new Promise((_, reject) => setTimeout(() => reject(new Error("daemon process did not exit after stop")), 5000))]);
   } finally {
     if (child.exitCode === null) child.kill("SIGTERM");
+  }
+  const ui = Bun.spawn([binary, "ui", "--port", "0", "--store", path.join(temp, "store"), "--state-dir", path.join(temp, "state"), "--config-dir", temp], { cwd: temp, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  if (!ui.stdout || !ui.stderr) throw new Error("ui pipes were not created");
+  const stderrText = readAll(ui.stderr);
+  try {
+    const url = await readListenUrl(ui.stdout, ui.exited);
+    await assertEmbeddedUi(url);
+  } catch (error) {
+    if (ui.exitCode === null) { try { ui.kill("SIGTERM"); } catch { /* already exiting */ } }
+    const stderr = await Promise.race([stderrText, new Promise<string>((resolve) => setTimeout(() => resolve(""), 1_000))]);
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(stderr ? `${message}\n${stderr}` : message);
+  } finally {
+    await stopUi(ui);
+    await stderrText.catch(() => undefined);
   }
 } finally { await rm(temp, { recursive: true, force: true }); }
