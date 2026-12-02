@@ -88,9 +88,9 @@ export const withVaultLock = async <T>(vaultPath: string, fn: () => Promise<T>):
   const lockPath = `${absolute}.lock`; let lock;
   try {
     await fs.mkdir(path.dirname(absolute), { recursive: true, mode: 0o700 });
-    for (let i = 0; ; i++) { try { lock = await fs.open(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600); break; } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST" || i > 200) throw e; await delay(25); } }
+    for (let i = 0; ; i++) { try { lock = await fs.open(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600); await lock.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() })); break; } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST" || i > 200) throw e; try { const info = JSON.parse(await fs.readFile(lockPath, "utf8")) as { pid?: number; createdAt?: number }; let stale = typeof info.createdAt === "number" && Date.now() - info.createdAt > 30_000; if (!stale && Number.isInteger(info.pid) && info.pid! > 0) { try { process.kill(info.pid!, 0); } catch (probe) { stale = (probe as NodeJS.ErrnoException).code === "ESRCH"; } } if (stale) { await fs.rm(lockPath, { force: true }); continue; } } catch (readError) { if ((readError as NodeJS.ErrnoException).code === "ENOENT") continue; } if (i > 200) throw e; await delay(25); } }
     return await fn();
-  } finally { await lock?.close(); if (lock) await fs.rm(lockPath, { force: true }); release(); if (mutexes.get(absolute) === queued) mutexes.delete(absolute); }
+  } finally { try { await lock?.close(); } finally { try { if (lock) await fs.rm(lockPath, { force: true }); } finally { release(); if (mutexes.get(absolute) === queued) mutexes.delete(absolute); } } }
 };
 const loadVaultUnlocked = async (vaultPath: string, key: Uint8Array | string): Promise<LoadedVault> => {
   let contents: string;

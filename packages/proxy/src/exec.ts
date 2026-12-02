@@ -5,13 +5,14 @@ import type { VaultPayload } from "./vault";
 
 export const resolveStdioEnv = (mcp: McpConfig, vault: Pick<VaultPayload, "secrets">, baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
   const env = Object.assign(Object.create(null) as NodeJS.ProcessEnv, baseEnv, mcp.env);
-  delete env.TROUSSE_VAULT_KEY;
+  const stripVaultKeys = () => { for (const key of Object.keys(env)) if (key.toUpperCase() === "TROUSSE_VAULT_KEY") delete env[key]; };
+  stripVaultKeys();
   for (const ref of mcp.env_refs ?? []) {
     const value = Object.prototype.hasOwnProperty.call(vault.secrets, ref) ? vault.secrets[ref] : Object.prototype.hasOwnProperty.call(baseEnv, ref) ? baseEnv[ref] : undefined;
     if (value === undefined) throw new AuthRequiredError({ mcp: "stdio", adapter: "proxy", message: "Required MCP environment credential is missing", hint: ref });
     env[ref] = value;
   }
-  delete env.TROUSSE_VAULT_KEY;
+  stripVaultKeys();
   return env;
 };
 export interface ExecOptions { readonly baseEnv?: NodeJS.ProcessEnv; readonly cwd?: string; readonly stdio?: "inherit" | "pipe"; readonly stdin?: string | Uint8Array }

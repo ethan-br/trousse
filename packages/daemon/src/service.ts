@@ -1,13 +1,16 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { atomicWriteFile } from "@trousse/core";
+import { ValidationError } from "@trousse/core";
 
 export type ServicePlatform = "darwin" | "linux" | "win32";
 export interface ServiceManifest { readonly platform: ServicePlatform; readonly path: string; readonly contents: string; readonly installCommands: readonly (readonly string[])[]; readonly uninstallCommands: readonly (readonly string[])[] }
 export interface ServiceOptions { readonly platform?: ServicePlatform; readonly homeDir?: string; readonly command?: readonly string[] }
 const xml = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
 const systemdArg = (s: string): string => {
-  if (!/[\s"\\%$]/.test(s)) return s;
+  if (/[\u0000-\u001f\u007f]/.test(s)) throw new ValidationError({ message: "Systemd service arguments cannot contain control characters" });
+  if (s.length === 0) return '""';
+  if (!/[\s'"\\;%$]/.test(s) && !s.startsWith("'")) return s;
   return `"${s.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("$", () => "$$")}"`;
 };
 const windowsArg = (s: string): string => { if (s && !/[\s"]/.test(s)) return s; let out = '"', slashes = 0; for (const c of s) { if (c === "\\") slashes++; else if (c === '"') { out += "\\".repeat(slashes * 2 + 1) + '"'; slashes = 0; } else { out += "\\".repeat(slashes) + c; slashes = 0; } } return out + "\\".repeat(slashes * 2) + '"'; };
