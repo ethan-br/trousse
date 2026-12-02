@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { StorageError } from "@trousse/core";
 import { generateVaultKey, parseVaultKey, encryptVaultPayload, decryptVaultPayload, saveVault, loadVault, makeVaultService, type VaultPayload } from "../src/vault";
 import { makeLiveKeychain, ensureVaultKey } from "../src/keychain";
 import { resolveStdioEnv } from "../src/exec";
@@ -144,6 +145,51 @@ describe("keychain and stdio", () => {
   });
   test("provisions one key across client instances and never changes a native backend on outage",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-key-race-"));let stored:string|undefined;let down=false;const runner=async(_cmd:string,args:readonly string[],input?:string)=>{if(down)throw new Error("temporary keyring outage");if(args[0]==="lookup")return {code:stored?0:1,stdout:stored??"",stderr:stored?"":"not found"};stored=input;return {code:0,stdout:"",stderr:""};};const a=makeLiveKeychain({configDir:dir,platform:"linux",env:{},commandRunner:runner}),b=makeLiveKeychain({configDir:dir,platform:"linux",env:{},commandRunner:runner});try{const [one,two]=await Promise.all([ensureVaultKey(a),ensureVaultKey(b)]);expect(one).toBe(two);expect(stored).toBe(one);down=true;await expect(ensureVaultKey(makeLiveKeychain({configDir:dir,platform:"linux",env:{},commandRunner:runner}))).rejects.toThrow();}finally{await rm(dir,{recursive:true,force:true});}});
   test("treats empty-output Secret Service exit 1 as missing and scopes account attributes by config dir",async()=>{const first=await mkdtemp(path.join(os.tmpdir(),"trousse-key-scope-a-")),second=await mkdtemp(path.join(os.tmpdir(),"trousse-key-scope-b-"));const accounts:string[]=[];const runner=async(_command:string,args:readonly string[])=>{accounts.push(args.at(-1)!);return {code:1,stdout:"",stderr:""};};try{expect(await makeLiveKeychain({configDir:first,platform:"linux",env:{},commandRunner:runner}).getVaultKey()).toBeUndefined();expect(await makeLiveKeychain({configDir:second,platform:"linux",env:{},commandRunner:runner}).getVaultKey()).toBeUndefined();expect(accounts[0]).not.toBe(accounts[1]);expect(accounts[0]).toMatch(/^trousse-vault-[a-f0-9]{16}$/);}finally{await rm(first,{recursive:true,force:true});await rm(second,{recursive:true,force:true});}});
+  test("falls back to a 0600 keyfile when secret-tool cannot reach Secret Service before a native backend is chosen", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-headless-key-"));
+    const deniedDir = await mkdtemp(path.join(os.tmpdir(), "trousse-key-denied-"));
+    const key = generateVaultKey();
+    const fs = await import("node:fs/promises");
+    const down = async () => ({ code: 1, stdout: "", stderr: "Cannot connect to D-Bus: Secret Service collection is unavailable" });
+    try {
+      const keychain = makeLiveKeychain({ configDir: dir, platform: "linux", env: {}, commandRunner: down });
+      expect(await keychain.getVaultKey()).toBeUndefined();
+      expect((await fs.readFile(path.join(dir, "vault.key.backend"), "utf8")).trim()).toBe("file");
+      await keychain.setVaultKey(key);
+      expect(await keychain.getVaultKey()).toBe(key);
+      if (process.platform !== "win32") expect((await fs.stat(path.join(dir, "vault.key"))).mode & 0o777).toBe(0o600);
+      const denied = makeLiveKeychain({ configDir: deniedDir, platform: "linux", env: {}, commandRunner: async () => ({ code: 1, stdout: "", stderr: "permission denied" }) });
+      await expect(denied.setVaultKey(key)).rejects.toBeInstanceOf(StorageError);
+      await expect(fs.access(path.join(deniedDir, "vault.key"))).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await rm(deniedDir, { recursive: true, force: true });
+    }
+  });
+  test("keeps a committed native backend when secret-tool later exits because Secret Service is down", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-native-down-"));
+    const key = generateVaultKey();
+    const fs = await import("node:fs/promises");
+    let stored: string | undefined;
+    let down = false;
+    const runner = async (_command: string, args: readonly string[], input?: string) => {
+      if (down) return { code: 1, stdout: "", stderr: "GDBus.Error: org.freedesktop.DBus.Error.ServiceUnknown: org.freedesktop.secrets was not provided" };
+      if (args[0] === "lookup") return { code: stored ? 0 : 1, stdout: stored ?? "", stderr: stored ? "" : "not found" };
+      stored = input;
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    try {
+      const keychain = makeLiveKeychain({ configDir: dir, platform: "linux", env: {}, commandRunner: runner });
+      await keychain.setVaultKey(key);
+      expect(await keychain.getVaultKey()).toBe(key);
+      expect((await fs.readFile(path.join(dir, "vault.key.backend"), "utf8")).trim()).toBe("native");
+      down = true;
+      await expect(keychain.getVaultKey()).rejects.toBeInstanceOf(StorageError);
+      await expect(keychain.setVaultKey(key)).rejects.toBeInstanceOf(StorageError);
+      await expect(fs.access(path.join(dir, "vault.key"))).rejects.toThrow();
+      expect((await fs.readFile(path.join(dir, "vault.key.backend"), "utf8")).trim()).toBe("native");
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
   test("resolves required MCP refs and fails closed when missing", () => {
     expect(resolveStdioEnv({ command: "x", env_refs: ["TOKEN"] }, { secrets: {} }, { TOKEN: "base" }).TOKEN).toBe("base");
     expect(() => resolveStdioEnv({ command: "x", env_refs: ["TOKEN"] }, { secrets: {} }, {})).toThrow();

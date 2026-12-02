@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { generateVaultKey } from "@trousse/proxy";
@@ -37,5 +37,66 @@ describe("integrated CLI commands", () => {
       const legacy = await run(home, ["join", `http://127.0.0.1:${server.port}`, "--token", "invite-value", "--machine", "joined"]); expect(legacy.exitCode).toBe(2); expect(legacy.stderr).toContain("option --token is not valid");
       const stored = await Bun.file(path.join(home, ".trousse", "state", "hub-credentials.json")).text(); expect(stored).toContain("peer-secret-token");
     } finally { server.stop(true); await rm(home, { recursive: true, force: true }); }
+  }, 30_000);
+
+  test("ui auto-initializes a fresh machine and preserves an existing machine config", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-ui-"));
+    const store = path.join(home, "store");
+    const state = path.join(home, "state");
+    const env = { HOME: home, USERPROFILE: home };
+    const startUi = async (args: readonly string[]) => {
+      const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const deadline = Date.now() + 15_000;
+      while (!buffer.includes("\n") && Date.now() < deadline) {
+        const remaining = Math.max(1, deadline - Date.now());
+        const next = await Promise.race([
+          reader.read(),
+          new Promise<{ done: true; value?: undefined }>((resolve) => { setTimeout(() => resolve({ done: true }), remaining); }),
+        ]);
+        if (next.done || next.value === undefined) break;
+        buffer += decoder.decode(next.value, { stream: true });
+      }
+      if (!buffer.includes("http://127.0.0.1:")) {
+        const stderr = await new Response(proc.stderr).text();
+        proc.kill("SIGTERM");
+        await proc.exited;
+        throw new Error(`ui did not start\n${buffer}\n${stderr}`);
+      }
+      return { proc, url: buffer.split("\n")[0] ?? "" };
+    };
+    let proc: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await mkdir(path.join(home, ".codex", "skills"), { recursive: true });
+      await writeFile(path.join(home, ".codex", "config.toml"), "\n");
+      const fresh = await startUi(["--store", store, "--state-dir", state, "--config-dir", home, "--machine", "box", "ui", "--port", "0"]);
+      proc = fresh.proc;
+      expect(fresh.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      const created = JSON.parse(await readFile(path.join(state, "machine.json"), "utf8")) as { machine: string; targets: Record<string, { config: string }> };
+      expect(created.machine).toBe("box");
+      expect(created.targets.codex?.config).toBe(path.join(home, ".codex", "config.toml"));
+      expect(await Bun.file(path.join(store, "trousse.json")).exists()).toBe(true);
+      proc.kill("SIGTERM");
+      expect(await proc.exited).toBe(0);
+      proc = undefined;
+      const remapped = path.join(home, "remapped.toml");
+      const remap = await run(home, ["--state-dir", state, "--json", "remap", "codex", "--config", remapped]);
+      expect(remap.exitCode).toBe(0);
+      const machinePath = path.join(state, "machine.json");
+      const before = await readFile(machinePath, "utf8");
+      await rm(path.join(store, "trousse.json"));
+      const resumed = await startUi(["--store", store, "--state-dir", state, "--config-dir", home, "--machine", "box", "ui", "--port", "0"]);
+      proc = resumed.proc;
+      expect(await readFile(machinePath, "utf8")).toBe(before);
+      expect(JSON.parse(await Bun.file(path.join(store, "trousse.json")).text()).version).toBe(1);
+      const response = await fetch(resumed.url, { signal: AbortSignal.timeout(3000) });
+      expect(response.status).toBeLessThan(500);
+    } finally {
+      proc?.kill("SIGTERM");
+      await proc?.exited;
+      await rm(home, { recursive: true, force: true });
+    }
   }, 30_000);
 });

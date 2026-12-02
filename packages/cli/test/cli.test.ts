@@ -123,6 +123,101 @@ test("CLI verify exits nonzero when a native check fails", async () => {
   }
 });
 
+test("CLI prints the package version and treats -h as help", async () => {
+  for (const flag of ["--version", "-v", "-V"]) {
+    const result = await runCli([flag]);
+    expect(result.code).toBe(0);
+    expect(result.stdout.trim()).toBe("0.0.1");
+  }
+  const json = await runCli(["--json", "-V"]);
+  expect(json.code).toBe(0);
+  expect(json.stdout.trim()).toBe('{"version":"0.0.1"}');
+  const withCommand = await runCli(["export", "--version"]);
+  expect(withCommand.code).toBe(0);
+  expect(withCommand.stdout.trim()).toBe("0.0.1");
+  const help = await runCli(["-h"]);
+  expect(help.code).toBe(0);
+  expect(help.stdout).toContain("--version");
+  expect(help.stdout).toContain("-v");
+  expect(help.stdout).toContain("-h");
+  const commandHelp = await runCli(["init", "-h"]);
+  expect(commandHelp.code).toBe(0);
+  expect(commandHelp.stdout).toContain("--help");
+});
+
+test("discover scans harnesses installed after init instead of the saved machine config", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-discover-"));
+  const home = path.join(directory, "home");
+  const store = path.join(home, ".trousse", "store");
+  const env = { HOME: home, USERPROFILE: home };
+  try {
+    await fs.mkdir(path.join(home, ".codex", "skills"), { recursive: true });
+    await fs.writeFile(path.join(home, ".codex", "config.toml"), "\n");
+    const init = await runCli(["--store", store, "--config-dir", home, "--json", "init"], env);
+    expect(init.code).toBe(0);
+    expect(JSON.parse(init.stdout).targets).toBe(1);
+    await fs.mkdir(path.join(home, ".cursor"), { recursive: true });
+    await fs.writeFile(path.join(home, ".cursor", "mcp.json"), "{}\n");
+    const discover = await runCli(["--config-dir", home, "--json", "discover"], env);
+    expect(discover.code).toBe(0);
+    expect((JSON.parse(discover.stdout) as { id: string }[]).map((target) => target.id).sort()).toEqual(["codex", "cursor"]);
+    const machinePath = path.join(home, ".trousse", "state", "machine.json");
+    const saved = JSON.parse(await fs.readFile(machinePath, "utf8")) as { targets: Record<string, unknown> };
+    expect(Object.keys(saved.targets)).toEqual(["codex"]);
+    await fs.rm(path.join(home, ".codex"), { recursive: true, force: true });
+    const live = await runCli(["--config-dir", home, "--json", "discover"], env);
+    expect(live.code).toBe(0);
+    expect((JSON.parse(live.stdout) as { id: string }[]).map((target) => target.id)).toEqual(["cursor"]);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("init merges newly discovered targets and preserves remapped targets and sync", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-merge-"));
+  const home = path.join(directory, "home");
+  const store = path.join(directory, "store");
+  const state = path.join(directory, "state");
+  const env = { HOME: home, USERPROFILE: home };
+  try {
+    await fs.mkdir(path.join(home, ".codex", "skills"), { recursive: true });
+    await fs.writeFile(path.join(home, ".codex", "config.toml"), "\n");
+    const init = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "--json", "init"], env);
+    expect(init.code).toBe(0);
+    const remapped = path.join(directory, "remapped.toml");
+    const remap = await runCli(["--state-dir", state, "--json", "remap", "codex", "--config", remapped], env);
+    expect(remap.code).toBe(0);
+    const machinePath = path.join(state, "machine.json");
+    const saved = JSON.parse(await fs.readFile(machinePath, "utf8")) as {
+      sync: { mode: string; hubUrl?: string; cachePath?: string; machineToken?: string };
+      targets: Record<string, { adapter: string; config: string; skills: string; label?: string }>;
+    };
+    saved.sync = { mode: "hub", hubUrl: "https://hub.example", cachePath: store, machineToken: "keep-me" };
+    const codex = saved.targets.codex;
+    if (!codex) throw new Error("codex target missing");
+    saved.targets.codex = { ...codex, label: "Work" };
+    saved.targets.spare = { adapter: "codex", config: path.join(directory, "spare.toml"), skills: path.join(directory, "spare-skills"), label: "Spare" };
+    await fs.writeFile(machinePath, JSON.stringify(saved));
+    await fs.mkdir(path.join(home, ".cursor"), { recursive: true });
+    await fs.writeFile(path.join(home, ".cursor", "mcp.json"), "{}\n");
+    const again = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "--json", "init"], env);
+    expect(again.code).toBe(0);
+    expect(JSON.parse(again.stdout).targets).toBe(3);
+    const merged = JSON.parse(await fs.readFile(machinePath, "utf8")) as typeof saved;
+    expect(merged.sync).toEqual({ mode: "hub", hubUrl: "https://hub.example", cachePath: store, machineToken: "keep-me" });
+    expect(merged.targets.codex).toEqual({ ...codex, label: "Work" });
+    expect(merged.targets.spare).toEqual(saved.targets.spare);
+    expect(merged.targets.cursor).toEqual({ adapter: "cursor", config: path.join(home, ".cursor", "mcp.json"), skills: path.join(home, ".cursor", "skills") });
+    await fs.rm(path.join(home, ".cursor"), { recursive: true, force: true });
+    const keptBefore = await fs.readFile(machinePath, "utf8");
+    const third = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "--json", "init"], env);
+    expect(third.code).toBe(0);
+    expect(await fs.readFile(machinePath, "utf8")).toBe(keptBefore);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("CLI init succeeds under a symlinked parent directory while rejecting interior symlinks", async () => {
   if (process.platform === "win32") return;
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-symlink-"));

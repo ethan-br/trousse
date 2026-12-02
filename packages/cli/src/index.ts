@@ -4,6 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { Effect } from "effect";
+import cliPackage from "../package.json" with { type: "json" };
 import {
   adoptItems, applyPlan, atomicWriteFile, canonicalJsonString, discoverTargets, exportBundle,
   importBundle, importFromFleet, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
@@ -20,10 +21,12 @@ class CliArgumentError extends Error { readonly exitCode = 2; }
 const parseArgs = (argv: readonly string[]): Args => {
   const options: Record<string, string | boolean> = Object.create(null) as Record<string, string | boolean>;
   const positional: string[] = [];
-  const booleanFlags = new Set(["json", "force", "help", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run"]);
-  const known = new Set(["json", "force", "help", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "store", "config-dir", "state-dir", "machine", "config", "skills", "private", "digest", "port", "host", "db", "passphrase-env", "public-origin", "public-url", "token", "token-env", "label", "hub-url"]);
+  const booleanFlags = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run"]);
+  const known = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "store", "config-dir", "state-dir", "machine", "config", "skills", "private", "digest", "port", "host", "db", "passphrase-env", "public-origin", "public-url", "token", "token-env", "label", "hub-url"]);
   for (let i = 0; i < argv.length; i += 1) {
     const value = argv[i]!;
+    if (value === "-h") { options.help = true; continue; }
+    if (value === "-v" || value === "-V") { options.version = true; continue; }
     if (!value.startsWith("--")) { positional.push(value); continue; }
     const eq = value.indexOf("=");
     const rawKey = value.slice(2, eq < 0 ? undefined : eq);
@@ -68,15 +71,18 @@ const context = async (args: Args): Promise<EngineContext> => {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  const targets = machineExists && !["init", "discover"].includes(args.command)
-    ? undefined
-    : machineExists
-      ? Object.entries(decodeMachineLocalConfig(JSON.parse(await fs.readFile(machineFile, "utf8")) as unknown).targets).map(([id, target]) => ({ id, ...target }))
-      : (await discoverTargets({ homeDir: configDir })).map((target) => ({ ...target, config: target.config }));
+  const discovered = async () => (await discoverTargets({ homeDir: configDir })).map((target) => ({ ...target, config: target.config }));
+  const targets = args.command === "discover"
+    ? await discovered()
+    : machineExists && args.command !== "init"
+      ? undefined
+      : machineExists
+        ? Object.entries(decodeMachineLocalConfig(JSON.parse(await fs.readFile(machineFile, "utf8")) as unknown).targets).map(([id, target]) => ({ id, ...target }))
+        : await discovered();
   return { storeRoot, stateDir, machineId, targets, machineConfigPath: machineFile };
 };
 
-const init = async (ctx: EngineContext): Promise<unknown> => {
+const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => {
   const storeGuard = await containRoot(ctx.storeRoot);
   const stateGuard = await containRoot(ctx.stateDir);
   for (const target of [path.join(ctx.storeRoot, "shared", "skills"), path.join(ctx.storeRoot, "machines", ctx.machineId, "skills"), path.join(ctx.storeRoot, "shared", "config.json"), path.join(ctx.storeRoot, "machines", ctx.machineId, "config.json"), path.join(ctx.storeRoot, "trousse.json")]) await storeGuard.assertContained(target);
@@ -121,7 +127,8 @@ const init = async (ctx: EngineContext): Promise<unknown> => {
   await checkTree(storeGuard.root, ["shared/skills", `machines/${ctx.machineId}/skills`]);
   await checkTree(stateGuard.root, []);
   let machineMissing = false;
-  try { decodeMachineLocalConfig(JSON.parse(await fs.readFile(machinePath, "utf8")) as unknown); }
+  let existingMachine: ReturnType<typeof decodeMachineLocalConfig> | undefined;
+  try { existingMachine = decodeMachineLocalConfig(JSON.parse(await fs.readFile(machinePath, "utf8")) as unknown); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; machineMissing = true; }
   decodeMachineLocalConfig(machine);
   for (const manifestPath of manifestPaths) await storeGuard.assertContained(manifestPath);
@@ -134,8 +141,25 @@ const init = async (ctx: EngineContext): Promise<unknown> => {
     try { await fs.access(manifestPath); } catch { await atomicWriteFile(manifestPath, "{}\n", 0o600); }
   }
   if (metadataMissing) await atomicWriteFile(metadataPath, canonicalJsonString({ version: 1, storeId: randomUUID(), createdAt: new Date().toISOString() }), 0o600);
+  let reportedTargets = targets.length;
   if (machineMissing) await atomicWriteFile(machinePath, canonicalJsonString(machine), 0o600);
-  return { storeRoot: ctx.storeRoot, stateDir: ctx.stateDir, machineId: ctx.machineId, targets: targets.length };
+  else if (existingMachine) {
+    const discovered = await discoverTargets({ homeDir: configDir });
+    const nextTargets = { ...existingMachine.targets };
+    let added = false;
+    for (const target of discovered) {
+      if (!target.adapter || Object.hasOwn(nextTargets, target.id)) continue;
+      nextTargets[target.id] = { adapter: target.adapter, config: target.config, skills: target.skills };
+      added = true;
+    }
+    if (added) {
+      const merged = { ...existingMachine, targets: nextTargets };
+      decodeMachineLocalConfig(merged);
+      await atomicWriteFile(machinePath, canonicalJsonString(merged), 0o600);
+    }
+    reportedTargets = Object.keys(nextTargets).length;
+  }
+  return { storeRoot: ctx.storeRoot, stateDir: ctx.stateDir, machineId: ctx.machineId, targets: reportedTargets };
 };
 
 const homeDir = (): string => process.env.HOME ?? process.env.USERPROFILE ?? process.cwd();
@@ -171,7 +195,7 @@ Commands:
   join HUB_URL --token-env ENV|--token-stdin [--machine ID] [--label NAME]
   hub invite|peers|revoke [MACHINE] [--hub-url URL] [--db PATH]
 
-Global options: --store PATH --config-dir PATH --state-dir PATH --machine ID --json
+Global options: --store PATH --config-dir PATH --state-dir PATH --machine ID --json -h, --help --version, -v, -V
 `;
 
 const runIntegrated = async (args: Args): Promise<boolean> => {
@@ -187,6 +211,14 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
   const port = Number(value(args, "port", args.command === "ui" ? "3141" : "0"));
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new CliArgumentError("--port must be an integer from 0 to 65535");
   if (args.command === "ui") {
+    const configDir = path.resolve(value(args, "config-dir", homeDir()));
+    const metadataPath = path.join(storeRoot, "trousse.json");
+    const machinePath = path.join(stateDir, "machine.json");
+    const present = async (file: string): Promise<boolean> => {
+      try { await fs.access(file); return true; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+    };
+    if (!(await present(metadataPath)) || !(await present(machinePath))) await init(await context(args), configDir);
     const server = await startLocalUiServer({ storeRoot, stateDir, machineId, port });
     const url = `http://127.0.0.1:${server.port}`; process.stdout.write(`${url}\n`); if (args.options.open) await browserOpen(url);
     await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await server.stop(true); return true;
@@ -285,7 +317,7 @@ const run = async (args: Args): Promise<void> => {
   if (await runIntegrated(args)) return;
   const ctx = await context(args);
   switch (args.command) {
-    case "init": print(args, await init(ctx)); return;
+    case "init": print(args, await init(ctx, path.resolve(value(args, "config-dir", homeDir())))); return;
     case "discover": print(args, ctx.targets ?? []); return;
     case "adopt": print(args, await adoptItems(ctx, { ids: args.positional, scope: args.options["shared"] ? "shared" : "machine" })); return;
     case "remap": {
@@ -328,8 +360,14 @@ const run = async (args: Args): Promise<void> => {
   }
 };
 
+const cliVersion = cliPackage.version;
+
 try {
   const args = parseArgs(process.argv.slice(2));
+  if (args.options["version"] === true) {
+    if (jsonMode(args)) process.stdout.write(canonicalJsonString({ version: cliVersion }));
+    else process.stdout.write(`${cliVersion}\n`);
+  } else {
   const count = args.positional.length;
   const minMax: Record<string, [number, number]> = { help: [0, 0], init: [0, 0], discover: [0, 0], adopt: [0, Number.MAX_SAFE_INTEGER], remap: [1, 1], effective: [0, 0], plan: [0, 0], apply: [0, 0], status: [0, 0], rollback: [1, 1], doctor: [0, 0], verify: [0, 0], export: [1, 1], import: [1, 1], "import-fleet": [1, 1], ui: [0, 0], daemon: [0, 1], auth: [1, 1], exec: [1, 1], vault: [0, 2], serve: [0, 0], join: [1, 1], hub: [1, 2] };
   const range = minMax[args.command];
@@ -354,6 +392,7 @@ try {
   if (count < range[0] || count > range[1]) throw new CliArgumentError(`unexpected positional argument for ${args.command}`);
   if (args.command === "ui" && typeof args.options.host === "string" && args.options.host !== "127.0.0.1") throw new CliArgumentError("ui only supports --host 127.0.0.1");
   await run(args);
+  }
 } catch (error) {
   const tagged = error as { _tag?: string; message?: string; conflicts?: readonly string[] };
   const code = (error as { exitCode?: number }).exitCode ?? (tagged._tag === "ValidationError" || tagged._tag === "ConflictError" || tagged._tag === "SyncConflictError" || tagged._tag === "AuthRequiredError" || tagged._tag === "AdapterParseError" || tagged._tag === "LockError" ? 2 : 1);
