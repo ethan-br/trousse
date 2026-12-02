@@ -9,19 +9,26 @@ export interface JoinHubOptions { readonly hubUrl: string; readonly inviteToken:
 export interface HubCredentials { readonly hubUrl: string; readonly machineId: MachineId; readonly token: string; }
 export const validateSnapshotPaths = (keys: readonly string[], machineId: string): void => {
   const prefix = `machines/${machineId}/`;
-  for (const relative of keys) {
-    if (!isPortableRelativePath(relative) || !(relative.startsWith("shared/") || relative.startsWith(prefix))) throw new Error(`unsafe snapshot path: ${relative}`);
-  }
-  const folded = keys.map((key) => key.toLocaleLowerCase("en-US")).sort();
-  for (let i = 0; i < folded.length; i += 1) {
-    if (i > 0 && folded[i] === folded[i - 1]) throw new Error(`case-insensitive snapshot path collision`);
-    for (let j = i + 1; j < folded.length && folded[j]!.startsWith(`${folded[i]}/`); j += 1) throw new Error(`snapshot file/directory collision`);
+  const tree = new Map<string, { kind: "file" | "dir"; key: string }>();
+  for (const key of keys) {
+    if (!isPortableRelativePath(key) || !(key.startsWith("shared/") || key.startsWith(prefix))) throw new Error(`unsafe snapshot path: ${key}`);
+    const components = key.split("/");
+    for (let i = 0; i < components.length; i += 1) {
+      const current = components.slice(0, i + 1).join("/");
+      const normalized = current.toLocaleLowerCase("en-US");
+      const kind = i === components.length - 1 ? "file" : "dir";
+      const previous = tree.get(normalized);
+      if (previous !== undefined) {
+        if (previous.key !== current) throw new Error(`case-insensitive snapshot path collision: ${current}`);
+        if (previous.kind !== kind || kind === "file") throw new Error(`snapshot file/directory collision: ${current}`);
+      } else tree.set(normalized, { kind, key: current });
+    }
   }
 };
 export const joinHub = async (options: JoinHubOptions): Promise<HubCredentials> => {
   const trustedHub = new URL(options.hubUrl);
   const response = await fetch(new URL("/api/hub/join", trustedHub), {
-    method: "POST", headers: { "content-type": "application/json" },
+    method: "POST", redirect: "error", headers: { "content-type": "application/json" },
     body: JSON.stringify({ inviteToken: options.inviteToken, machineId: options.machineId, ...(options.label === undefined ? {} : { label: options.label }) }),
   });
   if (!response.ok) throw new Error(`hub join failed (${response.status})`);
@@ -41,7 +48,6 @@ export class HubPeerClient {
   private stopped = true;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private revision = "";
-  private pullSequence = 0;
   private installTail: Promise<void> = Promise.resolve();
   constructor(readonly options: HubPeerClientOptions) {}
 
@@ -53,16 +59,14 @@ export class HubPeerClient {
   }
 
   async pullSnapshot(): Promise<{ revision: string; conflicts: readonly string[]; syncedAt: string }> {
-    const sequence = ++this.pullSequence;
-    const response = await this.request(`/api/sync/snapshot?machine=${encodeURIComponent(this.options.machineId)}`);
-    if (!response.ok) throw new Error(`hub snapshot failed (${response.status})`);
-    const snapshot = decodeSnapshot(await response.json());
-    const keys = Object.keys(snapshot.files);
-    validateSnapshotPaths(keys, this.options.machineId);
     let release!: () => void; const next = new Promise<void>((resolve) => { release = resolve; }); const previous = this.installTail; this.installTail = previous.then(() => next);
     await previous;
     try {
-      if (sequence < this.pullSequence) return { revision: snapshot.revision, conflicts: [], syncedAt: new Date().toISOString() };
+      const response = await this.request(`/api/sync/snapshot?machine=${encodeURIComponent(this.options.machineId)}`);
+      if (!response.ok) throw new Error(`hub snapshot failed (${response.status})`);
+      const snapshot = decodeSnapshot(await response.json());
+      const keys = Object.keys(snapshot.files);
+      validateSnapshotPaths(keys, this.options.machineId);
       const guard = await containRoot(this.options.cachePath);
       const expected = new Set(keys);
       for (const managedRoot of ["shared", `machines/${this.options.machineId}`]) {
@@ -85,8 +89,8 @@ export class HubPeerClient {
       if (snapshot.vault !== undefined) await atomicWriteFile(vault, snapshot.vault, 0o600);
       else await fs.rm(vault, { force: true });
       this.revision = snapshot.revision;
+      return { revision: snapshot.revision, conflicts: [], syncedAt: new Date().toISOString() };
     } finally { release(); }
-    return { revision: snapshot.revision, conflicts: [], syncedAt: new Date().toISOString() };
   }
 
   async pushManifest(scope: "shared" | { readonly machine: MachineId }, manifest: unknown, expectedRevision?: string): Promise<string> {
@@ -109,7 +113,7 @@ export class HubPeerClient {
     return (await response.json() as { envelope: string | null }).envelope;
   }
 
-  async withOAuthRefreshLease<A>(mcpId: string, fn: (lease: { leaseToken: string; signal: AbortSignal }) => Promise<A>): Promise<A> {
+  async withOAuthRefreshLease<A>(mcpId: string, fn: (lease: { leaseToken: string; signal: AbortSignal; commitVault: (envelopeJson: string, expectedRevision?: string) => Promise<string> }) => Promise<A>): Promise<A> {
     const leaseUrl = `/api/sync/oauth-lease/${encodeURIComponent(mcpId)}`;
     let lease: { leaseToken: string } | null = null;
     for (let attempt = 0; attempt < 120; attempt += 1) {
@@ -125,7 +129,7 @@ export class HubPeerClient {
         if (!response.ok) controller.abort(new Error("OAuth refresh lease lost"));
       }).catch(() => controller.abort(new Error("OAuth refresh lease renewal failed")));
     }, 15_000);
-    try { return await fn({ leaseToken: lease.leaseToken, signal: controller.signal }); }
+    try { return await fn({ leaseToken: lease.leaseToken, signal: controller.signal, commitVault: (envelopeJson, expectedRevision) => this.pushVault(envelopeJson, expectedRevision, { mcpId, leaseToken: lease!.leaseToken }) }); }
     finally {
       if (renewal) clearInterval(renewal); renewal = null;
       await this.request(`${leaseUrl}/release?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken: lease.leaseToken }) });
@@ -184,7 +188,7 @@ export const makeHubSyncBackend = (client: HubPeerClient): SyncBackendShape => (
     return client.pullSnapshot();
   }, catch: (error) => error as Error }),
   pushScopeManifest: (scope, manifest, expectedRevision) => Effect.tryPromise({ try: () => client.pushManifest(scope, manifest, expectedRevision), catch: (error) => error as Error }),
-  pushVaultBlob: (envelopeJson, expectedRevision) => Effect.tryPromise({ try: () => client.pushVault(envelopeJson, expectedRevision), catch: (error) => error as Error }),
+  pushVaultBlob: (envelopeJson, options) => Effect.tryPromise({ try: () => client.pushVault(envelopeJson, options?.expectedRevision, options?.oauthLease), catch: (error) => error as Error }),
   pullVaultBlob: () => Effect.tryPromise({ try: () => client.pullVault(), catch: (error) => error as Error }),
   listMachines: () => Effect.tryPromise({ try: async () => [client.options.machineId], catch: (error) => error as Error }),
 });

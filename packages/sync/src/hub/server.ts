@@ -11,6 +11,7 @@ import { decodePeerMessage } from "./protocol";
 import type { ServerWebSocket } from "bun";
 
 interface PeerSocketData { machineId: string; }
+type HubServerRef = { port?: number; requestIP: (request: Request) => { address: string } | null };
 interface PendingRpc { resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout>; ws: ServerWebSocket<PeerSocketData>; }
 class AsyncMutex {
   private tail: Promise<void> = Promise.resolve();
@@ -29,6 +30,8 @@ export interface HubServerOptions {
   readonly port?: number;
   readonly ownerPassphrase?: string;
   readonly trustLocalhost?: boolean;
+  readonly publicOrigin?: string;
+  readonly trustProxy?: boolean;
   readonly rpcTimeoutMs?: number;
   readonly publicUrl?: string;
   readonly allowInsecureRemoteLogin?: boolean;
@@ -49,6 +52,7 @@ const bearer = (request: Request): string | null => {
 export const startHubServer = async (options: HubServerOptions): Promise<HubServer> => {
   const normalizeHost = (host: string): string => host.toLowerCase().replace(/^\[|\]$/g, "");
   const isLoopback = (host: string): boolean => ["127.0.0.1", "::1", "localhost"].includes(normalizeHost(host)) || normalizeHost(host).startsWith("::ffff:127.");
+  const publicOrigin = options.publicOrigin === undefined ? undefined : new URL(options.publicOrigin);
   if (options.trustLocalhost === true && !isLoopback(options.hostname ?? "0.0.0.0")) throw new Error("trustLocalhost requires a loopback-bound listener");
   const guard = await containRoot(options.storeRoot);
   await fs.mkdir(path.dirname(path.resolve(options.dbPath)), { recursive: true });
@@ -64,7 +68,11 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
   const snapshotRevision = (files: Record<string, { bytes: string; mode: number }>, machineId: string): string => {
     const hash = createHash("sha256");
     for (const scope of ["shared", `machines/${machineId}`]) {
-      const entries = Object.entries(files).filter(([key]) => key.startsWith(`${scope}/`)).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      const entries = Object.entries(files).filter(([key]) => key.startsWith(`${scope}/`)).sort(([a], [b]) => {
+        const left = a.slice(scope.length + 1).split("/"); const right = b.slice(scope.length + 1).split("/");
+        for (let i = 0; i < Math.min(left.length, right.length); i += 1) if (left[i] !== right[i]) return left[i]! < right[i]! ? -1 : 1;
+        return left.length - right.length;
+      });
       for (const [key, file] of entries) {
         const relative = key.slice(scope.length + 1);
         hash.update(scope); hash.update("\0"); hash.update(relative); hash.update("\0");
@@ -88,17 +96,33 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
     const supplied = bearer(request);
     return supplied !== null && db.peerForToken(machineId, supplied);
   };
-  const requestBoundary = (request: Request): boolean => {
-    const url = new URL(request.url); const host = request.headers.get("host");
-    if (host === null || host.toLowerCase() !== url.host.toLowerCase() || Number(url.port || (url.protocol === "https:" ? 443 : 80)) !== server.port) return false;
-    const origin = request.headers.get("origin");
-    return origin === null || origin === url.origin;
+  const requestBoundary = (request: Request, serverRef: HubServerRef): boolean => {
+    const url = new URL(request.url); const host = request.headers.get("host"); const origin = request.headers.get("origin");
+    const socketIp = serverRef.requestIP(request)?.address ?? "";
+    const listenPort = serverRef.port ?? options.port ?? 0;
+    const hasForwarding = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"].some((name) => request.headers.has(name));
+    if (options.trustLocalhost === true) {
+      if (hasForwarding || !isLoopback(socketIp) || host === null) return false;
+      const allowed = [`127.0.0.1:${listenPort}`, `localhost:${listenPort}`, `[::1]:${listenPort}`];
+      if (!allowed.includes(host.toLowerCase())) return false;
+      if (origin === null) return request.method === "GET";
+      try { const parsed = new URL(origin); return origin === parsed.origin && parsed.origin === `${url.protocol}//${host}` && allowed.includes(parsed.host.toLowerCase()); } catch { return false; }
+    }
+    if (host === null) return false;
+    if (publicOrigin !== undefined) {
+      if (host.toLowerCase() !== publicOrigin.host.toLowerCase() || origin !== null && origin !== publicOrigin.origin) return false;
+    } else if (host.toLowerCase() !== url.host.toLowerCase() || origin !== null && origin !== url.origin) return false;
+    const forwardedProto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+    if (forwardedProto === "https" && (options.trustProxy !== true || !isLoopback(socketIp))) return false;
+    if (forwardedProto !== undefined && forwardedProto !== null && forwardedProto !== "https") return false;
+    if (origin === null && request.method !== "GET") return false;
+    if (publicOrigin === undefined && Number(url.port || (url.protocol === "https:" ? 443 : 80)) !== listenPort) return false;
+    return true;
   };
-  const ownerAuthorized = (request: Request, modifying = false): boolean => {
+  const ownerAuthorized = (request: Request, serverRef: HubServerRef, modifying = false): boolean => {
     const url = new URL(request.url); const host = request.headers.get("host");
-    if (!requestBoundary(request) || host === null) return false;
-    const configuredHost = normalizeHost(options.hostname ?? "0.0.0.0");
-    const localHost = options.trustLocalhost === true && isLoopback(url.hostname) && normalizeHost(url.hostname) === configuredHost;
+    if (!requestBoundary(request, serverRef) || host === null) return false;
+    const localHost = options.trustLocalhost === true && isLoopback(url.hostname);
     const cookie = request.headers.get("cookie")?.match(/(?:^|;\s*)trousse_session=([^;]+)/)?.[1];
     if (localHost && !modifying) return true;
     if (cookie === undefined || !db.verifySession(decodeURIComponent(cookie))) return false;
@@ -110,7 +134,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
   const server = Bun.serve<PeerSocketData>({
     hostname: options.hostname ?? "0.0.0.0",
     port: options.port ?? 0,
-    fetch: async (request, serverRef) => {
+    fetch: async (request, serverRef): Promise<Response | undefined> => {
       const url = new URL(request.url);
       if (url.pathname === "/ws/peer" && request.method === "GET") {
         const machineId = url.searchParams.get("machine") ?? "";
@@ -119,8 +143,8 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         return json({ error: "websocket upgrade failed" }, 400);
       }
       if (url.pathname === "/api/auth/login" && request.method === "POST") {
-        if (!requestBoundary(request)) return json({ error: "invalid host or origin" }, 403);
-        const secure = url.protocol === "https:" || request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() === "https";
+        if (!requestBoundary(request, serverRef)) return json({ error: "invalid host or origin" }, 403);
+        const secure: boolean = publicOrigin?.protocol === "https:" || url.protocol === "https:" || options.trustProxy === true && isLoopback(serverRef.requestIP(request)?.address ?? "") && request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() === "https";
         if (!secure && !isLoopback(url.hostname) && options.allowInsecureRemoteLogin !== true) return json({ error: "HTTPS required" }, 400);
         let body: { passphrase?: unknown };
         try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
@@ -129,14 +153,14 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         return json({ csrfToken: session.csrfToken, expiresAt: session.expiresAt }, 200, { "set-cookie": sessionCookie(session.token, secure) });
       }
       if (url.pathname === "/api/auth/logout" && request.method === "POST") {
-        if (!ownerAuthorized(request, true)) return json({ error: "unauthorized" }, 401);
+        if (!ownerAuthorized(request, serverRef, true)) return json({ error: "unauthorized" }, 401);
         const cookie = request.headers.get("cookie")?.match(/(?:^|;\s*)trousse_session=([^;]+)/)?.[1];
         if (cookie) db.deleteSession(decodeURIComponent(cookie));
-        const secure = url.protocol === "https:" || request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() === "https";
+        const secure = publicOrigin?.protocol === "https:" || url.protocol === "https:" || options.trustProxy === true && isLoopback(serverRef.requestIP(request)?.address ?? "") && request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() === "https";
         return json({ ok: true }, 200, { "set-cookie": `trousse_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure ? "; Secure" : ""}` });
       }
       if (url.pathname === "/api/auth/me" && request.method === "GET") {
-        if (!ownerAuthorized(request, false)) return json({ authenticated: false }, 401);
+        if (!ownerAuthorized(request, serverRef, false)) return json({ authenticated: false }, 401);
         const existingCookie = request.headers.get("cookie")?.match(/(?:^|;\s*)trousse_session=([^;]+)/)?.[1];
         const validExisting = existingCookie !== undefined && db.verifySession(decodeURIComponent(existingCookie));
         if (options.trustLocalhost === true && !validExisting) {
@@ -185,9 +209,11 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         }
         const vaultPath = path.join(guard.root, "vault", "vault.enc.json");
         await guard.assertContained(vaultPath);
-        let vault: string | undefined;
-        try { vault = await fs.readFile(vaultPath, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-        return json({ revision: snapshotRevision(files, machineId), vaultRevision: await getVaultRevision(), files, ...(vault === undefined ? {} : { vault }) });
+        let vaultBytes: Buffer | undefined;
+        try { vaultBytes = await fs.readFile(vaultPath); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+        const vault = vaultBytes?.toString("utf8");
+        const vaultRevision = vaultBytes === undefined ? "empty" : createHash("sha256").update(vaultBytes).digest("hex");
+        return json({ revision: snapshotRevision(files, machineId), vaultRevision, files, ...(vault === undefined ? {} : { vault }) });
         });
       }
 
@@ -219,9 +245,9 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         if (!authenticatedPeer(request, machineId)) return json({ error: "unauthorized" }, 401);
         const vaultPath = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(vaultPath);
         return writes.run(async () => {
-          let envelope: string | null = null;
-          try { envelope = await fs.readFile(vaultPath, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-          return json({ envelope, vaultRevision: await getVaultRevision() });
+          let bytes: Buffer | null = null;
+          try { bytes = await fs.readFile(vaultPath); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+          return json({ envelope: bytes?.toString("utf8") ?? null, vaultRevision: bytes === null ? "empty" : createHash("sha256").update(bytes).digest("hex") });
         });
       }
       if (url.pathname === "/api/sync/vault" && request.method === "PUT") {
@@ -252,17 +278,16 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         const machineId = url.searchParams.get("machine") ?? "";
         if (!authenticatedPeer(request, machineId)) return json({ error: "unauthorized" }, 401);
         const mcpId = decodeURIComponent(leaseMatch[1]!);
-        if (leaseMatch[2] === "acquire") {
-          const lease = db.acquireOAuthLease(mcpId, machineId);
-          return lease ? json(lease) : json({ error: "lease held" }, 409);
-        }
+        if (leaseMatch[2] === "acquire") return writes.run(async () => { const lease = db.acquireOAuthLease(mcpId, machineId); return lease ? json(lease) : json({ error: "lease held" }, 409); });
         let body: { leaseToken?: unknown }; try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
         if (typeof body.leaseToken !== "string") return json({ error: "invalid request" }, 400);
-        if (leaseMatch[2] === "renew") return db.renewOAuthLease(mcpId, machineId, body.leaseToken) ? json({ renewed: true }) : json({ error: "lease lost" }, 409);
-        return json({ released: db.releaseOAuthLease(mcpId, machineId, body.leaseToken) });
+        const leaseToken = body.leaseToken;
+        return writes.run(async () => leaseMatch[2] === "renew"
+          ? db.renewOAuthLease(mcpId, machineId, leaseToken) ? json({ renewed: true }) : json({ error: "lease lost" }, 409)
+          : json({ released: db.releaseOAuthLease(mcpId, machineId, leaseToken) }));
       }
 
-      if (url.pathname.startsWith("/api/hub/") && !ownerAuthorized(request, request.method !== "GET")) return json({ error: "unauthorized" }, 401);
+      if (url.pathname.startsWith("/api/hub/") && !ownerAuthorized(request, serverRef, request.method !== "GET")) return json({ error: "unauthorized" }, 401);
       if (url.pathname === "/api/hub/invites" && request.method === "POST") {
         let body: { machineId?: unknown }; try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
         const invite = db.createInvite(typeof body.machineId === "string" ? body.machineId : null); return json(invite);
@@ -276,18 +301,19 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
       }
       const rpcMatch = /^\/api\/hub\/peers\/([^/]+)\/rpc$/.exec(url.pathname);
       if (rpcMatch && request.method === "POST") {
-        const machineId = decodeURIComponent(rpcMatch[1]!); const socket = peers.get(machineId);
-        if (!socket) return json({ error: "peer offline" }, 409);
+        const machineId = decodeURIComponent(rpcMatch[1]!);
         let body: { method?: unknown; input?: unknown }; try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
         if (!["plan", "apply", "rollback", "doctor"].includes(String(body.method))) return json({ error: "invalid method" }, 400);
+        const socket = peers.get(machineId);
+        if (!socket || socket.readyState !== 1) return json({ error: "peer offline" }, 409);
         const requestId = randomUUID();
         let result: unknown;
         try { result = await new Promise<unknown>((resolve, reject) => {
           const timer = setTimeout(() => { rpc.delete(requestId); resolve({ error: "rpc timeout" }); }, options.rpcTimeoutMs ?? 30_000);
           rpc.set(requestId, { resolve, reject, timer, ws: socket });
-          try { socket.send(JSON.stringify({ type: "rpc_request", requestId, method: body.method, ...(body.input === undefined ? {} : { input: body.input }) })); }
+          try { const sent = socket.send(JSON.stringify({ type: "rpc_request", requestId, method: body.method, ...(body.input === undefined ? {} : { input: body.input }) })); if (sent === 0) { clearTimeout(timer); rpc.delete(requestId); reject(new Error("RPC send dropped")); } }
           catch (error) { clearTimeout(timer); rpc.delete(requestId); reject(error instanceof Error ? error : new Error("RPC send failed")); }
-        }); } catch (error) { return json({ error: error instanceof Error ? error.message : "peer unavailable" }, 409); }
+        }); } catch (error) { return json({ error: error instanceof Error ? error.message : "peer unavailable" }, error instanceof Error && error.message === "RPC send dropped" ? 503 : 502); }
         return json(result);
       }
       return json({ error: "not found" }, 404);

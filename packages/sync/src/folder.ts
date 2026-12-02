@@ -59,7 +59,7 @@ export const makeFolderSyncBackend = (storeRoot: string): SyncBackendShape => ({
       },
       catch: (e) => e as Error,
     }),
-  pushVaultBlob: (envelopeJson: string, expectedRevision?: string) =>
+  pushVaultBlob: (envelopeJson: string, options?: { expectedRevision?: string; oauthLease?: { mcpId: string; leaseToken: string } }) =>
     Effect.tryPromise({
       try: async () => {
         return lockFor(storeRoot).run(async () => {
@@ -69,7 +69,7 @@ export const makeFolderSyncBackend = (storeRoot: string): SyncBackendShape => ({
         const conflicts = await detectSyncConflicts(storeRoot);
         if (conflicts.length > 0) throw new SyncConflictError({ message: "resolve sync conflict copies before syncing", files: conflicts });
         const actual = await vaultRevision(storeRoot);
-        if (expectedRevision !== undefined && actual !== expectedRevision) throw revisionMismatch();
+        if (options?.expectedRevision !== undefined && actual !== options.expectedRevision) throw revisionMismatch();
         const guard = await containRoot(storeRoot);
         const target = path.join(guard.root, "vault", "vault.enc.json");
         await guard.assertContained(target);

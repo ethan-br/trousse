@@ -37,7 +37,7 @@ export interface SyncBackendShape {
     manifest: Schema.Schema.Type<typeof ScopeManifest>,
     expectedRevision?: string,
   ) => Effect.Effect<string, Error>;
-  readonly pushVaultBlob: (envelopeJson: string, expectedRevision?: string) => Effect.Effect<string, Error>;
+  readonly pushVaultBlob: (envelopeJson: string, options?: { expectedRevision?: string; oauthLease?: { mcpId: string; leaseToken: string } }) => Effect.Effect<string, Error>;
   readonly pullVaultBlob: () => Effect.Effect<string | null, Error>;
   readonly listMachines: () => Effect.Effect<readonly MachineId[], Error>;
 }
