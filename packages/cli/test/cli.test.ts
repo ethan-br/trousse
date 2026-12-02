@@ -57,7 +57,6 @@ test("init preflights all directory destinations before creating shared skills",
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });
 
-
 test("CLI rejects invalid arguments and formats inline JSON errors", async () => {
   const unknown = await runCli(["--unknown", "init"]);
   expect(unknown.code).toBe(2);
