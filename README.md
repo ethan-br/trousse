@@ -16,9 +16,9 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/install.ps1 | iex
 ```
 
-`TROUSSE_VERSION` selects a release (`latest` by default). `TROUSSE_INSTALL_DIR` selects the install directory. `TROUSSE_REPO` selects the GitHub repository as `owner/name` (default `ethan-br/trousse`).
+`TROUSSE_VERSION` selects a release (`latest` by default). `TROUSSE_INSTALL_DIR` selects the install directory. `TROUSSE_REPO` selects the GitHub repository as `owner/name` (default `ethan-br/trousse`). Set `GITHUB_TOKEN` or `GH_TOKEN` when installing from a private repository or to avoid GitHub API rate limits (for a private repository, fetch the installer with that token or run `scripts/install.sh` / `scripts/install.ps1` from a local clone).
 
-The installer writes the binary to `~/.local/bin` on macOS and Linux, or to `%LOCALAPPDATA%\Trousse\bin` on Windows. On Windows it adds that directory to your user `Path`; open a new terminal if this one was already running. On macOS and Linux it does not edit your shell profile. If `~/.local/bin` is not on `PATH`, it prints `export PATH="$HOME/.local/bin:$PATH"`.
+The installer writes the binary to `~/.local/bin` on macOS and Linux, or to `%LOCALAPPDATA%\Trousse\bin` on Windows. On Windows it adds that directory to your user `Path` and updates the current PowerShell session's `$env:Path`; open a new terminal in any other window that was already running. On macOS and Linux it does not edit your shell profile. If `~/.local/bin` is not on `PATH`, it prints `export PATH="$HOME/.local/bin:$PATH"`.
 
 Release assets on [GitHub Releases](https://github.com/ethan-br/trousse/releases):
 
@@ -131,7 +131,7 @@ If a sync tool drops a conflicted copy in the store, `plan` and `adopt` stop unt
 
 Refer to credentials by name. The UI never returns secret values. `vault set` reads the value from stdin and strips one trailing newline. Do not put the secret in the command itself, or it lands in shell history. Prompt without echo, then clear the variable:
 
-```sh
+```bash
 read -rs SECRET && printf '%s' "$SECRET" | trousse vault set API_KEY
 unset SECRET
 trousse vault list
@@ -155,9 +155,9 @@ A stdio MCP names those secrets in `env_refs` on its manifest entry:
 }
 ```
 
-`apply` rewrites that server so the harness starts `trousse exec <id>`. `exec` loads `env_refs` from the vault and starts the command. `trousse exec <id>` does the same thing when you want to run the server yourself.
+`apply` rewrites that server so the harness starts `trousse exec <id> --trousse-managed` (plus `--adapter <harness>` when an adapter override applies). `exec` loads `env_refs` from the vault—falling back to the shell environment when the vault is missing, locked, or lacks a secret—and starts the command. `trousse exec <id>` (with optional `--adapter <harness>`) runs the server the same way yourself.
 
-A remote MCP that Trousse should authenticate sets `oauth.mode` to `"proxy"`, or uses `header_refs` or `bearer_env`:
+A streamable-HTTP remote MCP (`transport: "http"`, the default) that Trousse should authenticate sets `oauth.mode` to `"proxy"`, or uses `header_refs` or `bearer_env` (legacy `transport: "sse"` servers cannot be proxy-wired and are refused during `plan`):
 
 ```json
 {
@@ -185,7 +185,7 @@ trousse daemon install
 
 `--port` selects another port. `daemon status` and `daemon stop` inspect or stop the running proxy. `daemon install --dry-run` prints the service file without installing it.
 
-`trousse auth MCP_ID` runs Trousse-managed PKCE login for an OAuth MCP. The proxy refreshes expiring credentials. Hub peers coordinate those refresh leases. Native OAuth still works when a harness logs in itself. Antigravity has no native OAuth; use proxy-managed auth for it.
+`trousse auth MCP_ID` (with optional `--adapter ID` for adapter-specific overrides) runs Trousse-managed PKCE login for an OAuth MCP. The proxy refreshes expiring credentials. Hub peers coordinate those refresh leases. Native OAuth still works when a harness logs in itself. Antigravity has no native OAuth; use proxy-managed auth for it.
 
 The vault key is stored in the macOS Keychain, Linux Secret Service, or Windows DPAPI. On macOS and Linux, if that backend is unavailable, Trousse writes a mode `0600` key file under `~/.trousse/state/keychain`. `TROUSSE_VAULT_KEY`, when set, is used instead of the stored key. `trousse vault key` prints the key. Store that output safely; it decrypts `vault/vault.enc.json`.
 
@@ -232,8 +232,8 @@ A joined machine keeps a local cache of the store and reconnects through `trouss
 
 | Command | Purpose |
 | --- | --- |
-| `--version`, `-v`, `-V` | Print the version and exit |
-| `--help`, `-h`, `help` | Print usage. `trousse --help` and `trousse -h` need no command |
+| `version`, `--version`, `-v`, `-V` | Print the version and exit |
+| `--help`, `-h`, `help` | Print usage (`--help` / `-h` also work on any subcommand) |
 | `init` | Create the store and merge newly discovered harnesses into `machine.json` |
 | `discover` | Scan harnesses on this machine |
 | `adopt ID [ID...]` | Copy those skills and MCPs into the store. No ids adopts nothing. `--shared` writes the shared layer |
@@ -250,8 +250,8 @@ A joined machine keeps a local cache of the store and reconnects through `trouss
 | `daemon start` | Start the MCP proxy. Default port is `3142` (`--port`) |
 | `daemon stop`, `daemon status` | Stop the proxy, or print whether it is running |
 | `daemon install`, `daemon uninstall` | Install or remove the login service. `install --dry-run` prints the unit |
-| `exec MCP` | Run a stdio MCP with vault `env_refs` filled in |
-| `auth MCP` | Start Trousse-managed OAuth for one remote MCP |
+| `exec MCP [--adapter ID]` | Run a stdio MCP with vault `env_refs` filled in |
+| `auth MCP [--adapter ID]` | Start Trousse-managed OAuth for one remote MCP |
 | `vault set NAME` | Store a secret read from stdin |
 | `vault delete NAME` | Delete a secret |
 | `vault list`, `vault status`, `vault key` | List secret names, show unlock state, or print the recovery key |
@@ -261,7 +261,7 @@ A joined machine keeps a local cache of the store and reconnects through `trouss
 | `hub peers` | List peers |
 | `hub revoke MACHINE` | Revoke one peer |
 
-`trousse --help` and `trousse -h` print usage. On a command, `--help` is checked only after required positional arguments. `trousse exec --help` errors because `exec` requires an MCP id; `trousse exec MCP --help` prints usage and does not start the server. The same order applies to `auth`, `remap`, `rollback`, `export`, `import`, `join`, and `hub`.
+`trousse --help`, `trousse -h`, `trousse help`, and `trousse <command> --help` / `-h` print usage immediately without requiring positional arguments (for example, `trousse exec --help` prints usage and does not start the server).
 
 `--json` prints command results as JSON on stdout and errors as JSON on stderr. `trousse ui` is the exception: it prints the bound URL as plain text (`http://127.0.0.1:3141`), including when `--json` is set. `--version --json` prints `{"version":"..."}`.
 
@@ -305,7 +305,7 @@ bun test
 bun run build:binary
 ```
 
-`bun run embed:web` embeds the built UI in the daemon package. `bun run scripts/embed-web.ts --reset` restores the source stub after a local binary build.
+`bun run build:binary` embeds the built UI, compiles `dist/trousse`, and automatically restores the source stub when it finishes. `bun run scripts/embed-web.ts --reset` restores the stub manually if you ran `bun run embed:web` directly.
 
 ## License
 
