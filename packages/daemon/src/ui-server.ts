@@ -3,12 +3,12 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { Effect } from "effect";
 import {
-  ID_PATTERN, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
+  ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
   ADAPTER_REGISTRY, adoptItems, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath,
 } from "@trousse/core";
-import type { EngineContext, ScopeManifest, PathSnapshot } from "@trousse/core";
-import { authorizeOAuth, ensureVaultKey, makeLiveKeychain, makeVaultService, withFileLock, type VaultApi } from "@trousse/proxy";
+import type { AdapterId, EngineContext, McpConfig, ScopeManifest, PathSnapshot } from "@trousse/core";
+import { authorizeOAuth, ensureVaultKey, makeLiveKeychain, makeVaultService, oauthTokenId, withFileLock, type VaultApi } from "@trousse/proxy";
 import { serveEmbeddedAsset } from "./embedded-web";
 import { isValidPeerRpcResult } from "@trousse/sync";
 
@@ -578,7 +578,17 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const [vault, scope] = await Promise.all([getVault(), resolveScope(options.storeRoot, options.localMachine ?? machineId)]);
       const sharedScope = options.mode === "hub" ? await resolveScope(options.storeRoot, "shared") : scope;
       const allScopes = options.mode === "hub" ? [scope, sharedScope, ...await Promise.all((options.hub?.listPeers?.() ?? []).map(peer => resolveScope(options.storeRoot, peer.machine_id)))] : [scope];
-      const configured = [...new Map(allScopes.flatMap(machineScope => Object.entries(machineScope.mcps).filter(([, item]) => item.config.url && item.config.oauth).map(([mcpId, item]) => [mcpId, { mcpId, mode: "oauth", config: item.config }] as const))).values()];
+      const configured = [...new Map(allScopes.flatMap(machineScope => Object.entries(machineScope.mcps).flatMap(([mcpId, item]) => {
+        const rows: { mcpId: string; mode: "oauth"; config: McpConfig }[] = [];
+        if (item.config.url && item.config.oauth && item.config.transport !== "stdio") rows.push({ mcpId, mode: "oauth", config: item.config });
+        for (const adapterId of ADAPTER_IDS) {
+          const spec = item.specs[adapterId];
+          if (!spec?.url || !spec.oauth || spec.transport === "stdio") continue;
+          const key = oauthTokenId(mcpId, adapterId, spec, item.config);
+          if (key !== mcpId) rows.push({ mcpId: key, mode: "oauth", config: spec });
+        }
+        return rows;
+      }).map(row => [row.mcpId, row] as const))).values()];
       if (!vault) return json({ unlocked: false, revision: "empty", secrets: [], oauth: configured.map(({ mcpId, mode }) => ({ mcpId, connected: false, mode })) });
       const secrets = vault.revision === "empty" ? [] : await Effect.runPromise(vault.api.listSecretNames());
       const oauth = await Promise.all(configured.map(async ({ mcpId, mode }) => {
@@ -598,30 +608,40 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     const authMcp = /^\/api\/auth\/mcp\/([^/]+)$/.exec(pathname);
     if (authMcp && request.method === "POST") {
       const id = decodeURIComponent(authMcp[1]!); if (!ID_PATTERN.test(id)) return json({ message: "Invalid MCP id" }, 400);
-      const authBody = await request.json().catch(() => ({})) as { machineId?: unknown };
+      const authBody = await request.json().catch(() => ({})) as { machineId?: unknown; adapter?: unknown };
+      const adapterId = typeof authBody.adapter === "string" ? authBody.adapter : undefined;
+      if (adapterId && !(ADAPTER_IDS as readonly string[]).includes(adapterId)) return json({ message: "Invalid adapter id" }, 400);
       const localMachine = options.localMachine ?? machineId;
       const peers = options.hub?.listPeers?.() ?? [];
       const selected = typeof authBody.machineId === "string" ? authBody.machineId : undefined;
       if (selected && (!ID_PATTERN.test(selected) || (selected !== localMachine && !peers.some(peer => peer.machine_id === selected)))) return json({ message: "Invalid machine id" }, 400);
       const preferredMachine = selected ?? localMachine;
+      const pickOauth = (scope: Awaited<ReturnType<typeof resolveScope>>) => {
+        const item = scope.mcps[id];
+        if (!item) return undefined;
+        const spec = adapterId ? item.specs[adapterId as AdapterId] ?? item.config : item.config;
+        if (!spec?.url || !spec.oauth || spec.transport === "stdio") return undefined;
+        return { spec, base: item.config };
+      };
       const preferredScope = await resolveScope(options.storeRoot, preferredMachine);
-      let mcp = preferredScope.mcps[id]?.config;
-      if (!mcp?.url || !mcp.oauth || mcp.transport === "stdio") mcp = undefined;
-      if (!mcp?.url || !mcp.oauth) {
-        for (const peer of peers) { if (peer.machine_id === preferredMachine) continue; const peerScope = await resolveScope(options.storeRoot, peer.machine_id); const candidate = peerScope.mcps[id]?.config; if (candidate?.url && candidate.oauth && candidate.transport !== "stdio") { mcp = candidate; break; } }
+      let chosen = pickOauth(preferredScope);
+      if (!chosen) {
+        for (const peer of peers) { if (peer.machine_id === preferredMachine) continue; chosen = pickOauth(await resolveScope(options.storeRoot, peer.machine_id)); if (chosen) break; }
       }
-      if (!mcp?.url || !mcp.oauth) return json({ mode: "native-fallback", instructions: "Configure native MCP authentication." });
+      if (!chosen) return json({ mode: "native-fallback", instructions: "Configure native MCP authentication." });
+      const mcp = chosen.spec;
       if (options.mode === "hub" && !["localhost", "127.0.0.1", "[::1]"].includes(new URL(options.publicOrigin ?? request.url).hostname)) return json({ mode: "native-fallback", instructions: `Run \`trousse auth ${id} --machine ${typeof authBody.machineId === "string" ? authBody.machineId : machineId}\` on a local machine (or connect via localhost) so the OAuth redirect can reach the local loopback callback.` });
       await (await containRoot(options.storeRoot)).assertContained(vaultPath); const key = await ensureVaultKey(keychain); const vault = options.vault ?? makeVaultService(vaultPath, key);
-      const resourceUrl = mcp.oauth.resource ?? mcp.url;
-      oauthFlows.get(id)?.controller.abort();
+      const resourceUrl = mcp.oauth!.resource ?? mcp.url!;
+      const tokenId = oauthTokenId(id, adapterId, mcp, chosen.base);
+      oauthFlows.get(tokenId)?.controller.abort();
       if (oauthFlows.size >= 8) { const oldest = oauthFlows.keys().next().value; if (oldest) oauthFlows.get(oldest)?.controller.abort(); }
       let resolveUrl!: (value: string) => void; const urlReady = new Promise<string>((resolve) => { resolveUrl = resolve; });
       const controller = new AbortController();
       const lockedVault: VaultApi = { ...vault, setOAuthToken: (mcpId, token) => Effect.tryPromise({ try: () => withWriteLock(async () => { await Effect.runPromise(vault.setOAuthToken(mcpId, token)); if (options.hub) { await options.hub.broadcastStoreUpdated(); await options.hub.broadcastVaultUpdated?.(); } else await broadcast(); }), catch: () => new VaultLockedError({ message: "Vault operation failed" }) }) };
-      const flow = authorizeOAuth(id, resourceUrl, lockedVault, { signal: controller.signal, openAuthorizationUrl: async url => { resolveUrl(url); } });
-      const record = { flow, controller }; oauthFlows.set(id, record);
-      void flow.then(() => { if (oauthFlows.get(id) === record) oauthFlows.delete(id); }, () => { if (oauthFlows.get(id) === record) oauthFlows.delete(id); });
+      const flow = authorizeOAuth(tokenId, resourceUrl, lockedVault, { signal: controller.signal, openAuthorizationUrl: async url => { resolveUrl(url); } });
+      const record = { flow, controller }; oauthFlows.set(tokenId, record);
+      void flow.then(() => { if (oauthFlows.get(tokenId) === record) oauthFlows.delete(tokenId); }, () => { if (oauthFlows.get(tokenId) === record) oauthFlows.delete(tokenId); });
       const outcome = await Promise.race([urlReady.then(url => ({ kind: "url" as const, url })), flow.then(result => ({ kind: "done" as const, result }))]);
       if (outcome.kind === "url") return json({ mode: "oauth", url: outcome.url });
       return json("status" in outcome.result ? { mode: "native-fallback", instructions: outcome.result.hints.join(" ") } : { mode: "native-fallback", instructions: "OAuth flow did not start" });

@@ -302,6 +302,25 @@ describe("local HTTP proxy", () => {
       } finally { overridden.stop(true); }
     } finally { server.stop(true); }
   });
+  test("forwards the adapter OAuth token when its resource differs from the base MCP", async () => {
+    const file = path.join(os.tmpdir(), `proxy-adapter-oauth-${crypto.randomUUID()}`);
+    const vault = makeVaultService(file, generateVaultKey());
+    const base = "https://base.example/mcp";
+    const codex = "https://codex.example/mcp";
+    const record = (resource: string, accessToken: string) => ({ accessToken, tokenType: "Bearer", resource, tokenEndpoint: "https://auth.example/token", registrationMode: "manual" as const, updatedAt: new Date().toISOString() });
+    await Effect.runPromise(vault.setOAuthToken("demo", record(base, "base-token")));
+    await Effect.runPromise(vault.setOAuthToken("demo:codex", record(codex, "codex-token")));
+    const server = startHttpProxy({
+      mcps: { demo: { url: base, oauth: { mode: "proxy" } } },
+      resolveMcp: (id, adapterId) => adapterId === "codex" && id === "demo" ? { url: codex, oauth: { mode: "proxy" } } : undefined,
+      vault, loopbackToken: "local",
+      fetcher: async (_input, init) => new Response(new Headers(init?.headers).get("authorization") ?? "none"),
+    });
+    try {
+      expect(await (await fetch(`http://127.0.0.1:${server.port}/mcp/demo`, { headers: { authorization: "Bearer local" } })).text()).toBe("Bearer base-token");
+      expect(await (await fetch(`http://127.0.0.1:${server.port}/mcp/codex/demo`, { headers: { authorization: "Bearer local" } })).text()).toBe("Bearer codex-token");
+    } finally { server.stop(true); await rm(file, { force: true }); }
+  });
   test("injects vault header references and preserves event-stream responses", async () => {
     const file = path.join(os.tmpdir(), `proxy-${crypto.randomUUID()}`); const vault = makeVaultService(file, generateVaultKey()); await Effect.runPromise(vault.setSecret("API_TOKEN", "secret-value"));
     const server = startHttpProxy({ mcps: { demo: { url: "https://mcp.example/mcp", header_refs: { "x-api-key": "API_TOKEN" } } }, vault, loopbackToken: "auth", fetcher: async (_input, init) => {

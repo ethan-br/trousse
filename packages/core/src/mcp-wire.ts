@@ -2,7 +2,7 @@ import path from "node:path";
 import type { HarnessAdapter } from "./adapters/types";
 import { ValidationError } from "./errors";
 import { PROXY_TOKEN_HEADER, proxyMcpUrl, type ProxyEndpoint } from "./proxy-state";
-import type { McpConfig } from "./schema";
+import { ADAPTER_IDS, ID_PATTERN, type McpConfig } from "./schema";
 
 export const DAEMON_PROXY_WARNING = "Start the local Trousse daemon (`trousse daemon start` or `trousse daemon install`) for proxied MCPs.";
 export const DAEMON_ENDPOINT_MISMATCH = "The local Trousse daemon is running with a different proxy port or token than proxy.json. Restart the daemon so proxied MCPs use the installed endpoint.";
@@ -103,15 +103,37 @@ const loopbackProxyUrl = (value: unknown): boolean => {
 const headerCarriesProxyToken = (value: unknown): boolean =>
   value !== null && typeof value === "object" && !Array.isArray(value) && Object.prototype.hasOwnProperty.call(value, PROXY_TOKEN_HEADER);
 
+const sameExecutable = (command: string, executable?: string): boolean => {
+  if (!executable) return false;
+  return command === executable || path.resolve(command) === path.resolve(executable);
+};
+
+const hasGeneratedAdapterFlag = (args: readonly unknown[]): boolean => {
+  for (let index = 0; index < args.length - 1; index += 1) {
+    const flag = args[index];
+    const value = args[index + 1];
+    if (flag === "--adapter" && typeof value === "string" && (ADAPTER_IDS as readonly string[]).includes(value)) return true;
+  }
+  return false;
+};
+
+const generatedExecArgs = (args: readonly unknown[]): boolean =>
+  args[0] === "exec" && typeof args[1] === "string" && ID_PATTERN.test(args[1]);
+
 /** Native entries Trousse wrote. Adopt must not copy them into the synced store. */
-export const isTrousseManagedNative = (value: Readonly<Record<string, unknown>>): boolean => {
+export const isTrousseManagedNative = (value: Readonly<Record<string, unknown>>, executable?: string): boolean => {
   const urls = [value["url"], value["httpUrl"], value["serverUrl"]];
   const headers = value["headers"] ?? value["http_headers"];
   if (urls.some(loopbackProxyUrl) && headerCarriesProxyToken(headers)) return true;
   const command = value["command"];
-  const args = value["args"];
-  if (typeof command === "string" && trousseCommandName(command) && Array.isArray(args) && args[0] === "exec") return true;
-  return Array.isArray(command) && command.length >= 2 && typeof command[0] === "string" && trousseCommandName(command[0]) && command[1] === "exec";
+  const declaredArgs = value["args"];
+  const wrapped = typeof command === "string" && Array.isArray(declaredArgs)
+    ? { command, args: declaredArgs }
+    : Array.isArray(command) && command.length >= 3 && command.every((part) => typeof part === "string")
+      ? { command: command[0] as string, args: command.slice(1) }
+      : undefined;
+  if (!wrapped || !generatedExecArgs(wrapped.args)) return false;
+  return trousseCommandName(wrapped.command) || sameExecutable(wrapped.command, executable) || hasGeneratedAdapterFlag(wrapped.args);
 };
 
 export const wiredMcpConfig = async (

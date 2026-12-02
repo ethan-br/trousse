@@ -312,4 +312,24 @@ describe("plan apply rollback wiring", () => {
       expect(doctor.findings.some((finding) => finding.message.includes("proxy.json"))).toBe(true);
     });
   });
+
+  test("adopt skips an exec wrapper launched by a custom trousse executable", async () => {
+    await withTempDir(async (directory) => {
+      const target = codexTarget(directory);
+      const ctx = await contextFor(directory, {
+        wrapped: { command: "node", args: ["server.js"], env_refs: ["GITHUB_TOKEN"], targets: ["codex"] },
+      }, [target]);
+      await applyPlan({ ...ctx, trousseExecutable: "/opt/bin/trousse-custom" });
+      const rendered = await fs.readFile(target.config, "utf8");
+      expect(rendered).toContain('command = "/opt/bin/trousse-custom"');
+      expect(rendered).toContain("--adapter");
+      const fresh = path.join(directory, "fresh");
+      const machineId = await createStore(fresh, {});
+      const adopted = await adoptItems({ storeRoot: fresh, stateDir: path.join(directory, "adopt-state"), machineId, targets: [target] });
+      expect(adopted.adopted).toEqual([]);
+      expect(adopted.skipped.some((item) => item.includes("already managed by Trousse proxy/exec"))).toBe(true);
+      const manifest = await fs.readFile(path.join(fresh, "machines", machineId, "config.json"), "utf8");
+      expect(manifest).not.toContain("trousse-custom");
+    });
+  });
 });

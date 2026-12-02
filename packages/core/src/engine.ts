@@ -766,7 +766,7 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
     for (const entry of doc.readEntries()) {
       if (wanted && !wanted.has(entry.id)) continue;
       if (!ID_PATTERN.test(entry.id)) { skipped.push(`${target.id}/${entry.id}: invalid id`); continue; }
-      if (isTrousseManagedNative(entry.value)) { skipped.push(`${target.id}/${entry.id}: already managed by Trousse proxy/exec`); continue; }
+      if (isTrousseManagedNative(entry.value, ctx.trousseExecutable)) { skipped.push(`${target.id}/${entry.id}: already managed by Trousse proxy/exec`); continue; }
       const config = adapter.decodeMcp(entry.id, entry.value);
       if (config === null) { skipped.push(`${target.id}/${entry.id}: unsupported native shape`); continue; }
       manifest = targetManifests.get(layer) ?? manifest;

@@ -403,3 +403,30 @@ test("CLI init succeeds under a symlinked parent directory while rejecting inter
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
+
+test("exec uses the shell environment when the vault is missing or has no matching secret", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-exec-env-"));
+  const cli = path.resolve("packages/cli/src/index.ts");
+  const run = async (args: readonly string[], env: NodeJS.ProcessEnv, input?: string) => {
+    const child = Bun.spawn([process.execPath, cli, ...args], { stdout: "pipe", stderr: "pipe", stdin: input === undefined ? "ignore" : new Blob([input]), env: { ...process.env, ...env } });
+    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    return { code, stdout, stderr };
+  };
+  try {
+    const store = path.join(directory, "store");
+    const state = path.join(directory, "state");
+    expect((await run(["--store", store, "--state-dir", state, "init"], {})).code).toBe(0);
+    await fs.writeFile(path.join(store, "shared", "config.json"), JSON.stringify({ mcps: { demo: { command: process.execPath, args: ["-e", "process.stdout.write(process.env.MCP_SECRET ?? 'missing')"], env_refs: ["MCP_SECRET"] } } }));
+    const missingVault = await run(["--store", store, "--state-dir", state, "exec", "demo"], { MCP_SECRET: "from-env" });
+    expect(missingVault.code, missingVault.stderr).toBe(0);
+    expect(missingVault.stdout).toContain("from-env");
+    const seeded = await run(["--store", store, "--state-dir", state, "vault", "set", "OTHER"], {}, "other-value");
+    expect(seeded.code, seeded.stderr).toBe(0);
+    const missingKey = await run(["--store", store, "--state-dir", state, "exec", "demo"], { MCP_SECRET: "from-env-again" });
+    expect(missingKey.code, missingKey.stderr).toBe(0);
+    expect(missingKey.stdout).toContain("from-env-again");
+    expect(missingKey.stdout).not.toContain("missing");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});

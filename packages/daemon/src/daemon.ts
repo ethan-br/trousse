@@ -41,9 +41,6 @@ export class TrousseDaemon {
         const stored = await readProxyEndpoint(this.options.stateDir);
         const proxyToken = explicitToken ?? stored?.proxyToken ?? randomBytes(32).toString("base64url");
         const bindPort = explicitPort !== undefined ? explicitPort : stored?.port ?? 0;
-        if (explicitPort !== undefined && explicitPort > 0 && (!stored || stored.port !== explicitPort || stored.proxyToken !== proxyToken)) {
-          await writeProxyEndpoint(this.options.stateDir, { port: explicitPort, proxyToken });
-        }
         return { proxyToken, bindPort, stored };
       });
       let proxyToken = selected.proxyToken;
@@ -72,23 +69,23 @@ export class TrousseDaemon {
       const launch = (proxyPort: number, loopbackToken: string) => startHttpProxy({ ...this.options, refreshLease, proxyPort, loopbackToken });
       server = launch(bindPort, proxyToken);
       let port = server.port ?? bindPort;
-      // Explicit port 0 is ephemeral and must not replace a saved port. An omitted
-      // port records the bound port unless another operation published proxy.json first.
-      if (explicitPort !== 0 || selected.stored === undefined) {
-        const adopted = await withStateLock(this.options.stateDir, async () => {
+      // Persist only after the listener is up. A failed bind leaves the previous
+      // endpoint in place, and a token written while we were binding is kept.
+      if (!(explicitPort === 0 && selected.stored !== undefined)) {
+        const persisted = await withStateLock(this.options.stateDir, async () => {
           const stored = await readProxyEndpoint(this.options.stateDir);
-          if (explicitPort !== undefined && explicitPort > 0) return undefined;
-          if (explicitPort === 0 && stored) return stored;
-          if (stored && explicitToken === undefined && (stored.proxyToken !== proxyToken || stored.port !== port)) return stored;
-          if (port > 0 && (!stored || stored.port !== port || stored.proxyToken !== proxyToken)) await writeProxyEndpoint(this.options.stateDir, { port, proxyToken });
-          return undefined;
+          if (explicitPort === 0 && stored) return { port: stored.port, proxyToken: stored.proxyToken };
+          const token = explicitToken ?? stored?.proxyToken ?? proxyToken;
+          if (port > 0 && (!stored || stored.port !== port || stored.proxyToken !== token)) await writeProxyEndpoint(this.options.stateDir, { port, proxyToken: token });
+          return { port, proxyToken: token };
         });
-        if (adopted && explicitPort !== 0 && (adopted.proxyToken !== proxyToken || adopted.port !== port)) {
+        if (persisted.proxyToken !== proxyToken || (explicitPort === undefined && persisted.port !== port)) {
           await server.stop(true);
           server = undefined;
-          proxyToken = adopted.proxyToken;
-          server = launch(adopted.port, proxyToken);
-          port = server.port ?? adopted.port;
+          proxyToken = persisted.proxyToken;
+          const nextPort = explicitPort !== undefined && explicitPort > 0 ? port : persisted.port;
+          server = launch(nextPort, proxyToken);
+          port = server.port ?? nextPort;
         }
       }
       const statePath = path.join(this.options.stateDir, "daemon.json");

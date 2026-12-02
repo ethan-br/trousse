@@ -11,7 +11,7 @@ import {
   resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, ADAPTER_IDS, containRoot, withStateLock, DEFAULT_PROXY_PORT, readProxyEndpoint, type AdapterId, type EngineContext,
 } from "@trousse/core";
 import { TrousseDaemon, createUiHandler, generateServiceManifest, protectWindowsState, recoverPendingUiTransactions, startLocalUiServer } from "@trousse/daemon";
-import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService } from "@trousse/proxy";
+import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService, oauthTokenId } from "@trousse/proxy";
 import { HubDatabase, joinHub, startHubServer, type HubFallbackContext } from "@trousse/sync";
 
 interface Args { readonly command: string; readonly positional: readonly string[]; readonly options: Readonly<Record<string, string | boolean>>; }
@@ -188,7 +188,7 @@ Commands:
   export FILE | import FILE
   ui [--port N] [--host 127.0.0.1] [--open]  Start the local Web UI
   daemon start|stop|status|install|uninstall [--port N]
-  auth MCP                               Authenticate an OAuth MCP
+  auth MCP [--adapter ID]               Authenticate an OAuth MCP
   exec MCP [--adapter ID]               Run a configured stdio MCP
   vault status|key|set NAME|delete NAME|list
   serve [--port N] [--host H] [--db PATH] [--passphrase-env ENV] [--trust-localhost]
@@ -270,8 +270,30 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
   if (args.command === "exec" || args.command === "auth") {
     const id = args.positional[0]; if (!id || !ID_PATTERN.test(id)) throw new CliArgumentError(`${args.command} requires a valid MCP id`);
     const scope = await resolveScope(storeRoot, machineId); const item = scope.mcps[id]; if (!item) throw new Error(`MCP not found: ${id}`);
-    if (args.command === "exec") { const adapterId = typeof args.options.adapter === "string" ? args.options.adapter : undefined; if (adapterId && !(ADAPTER_IDS as readonly string[]).includes(adapterId)) throw new CliArgumentError("--adapter must be a known adapter id"); const spec = adapterId ? item.specs[adapterId as AdapterId] ?? item.config : item.config; const names = spec.env_refs ?? []; let secrets: Record<string, string> = {}; if (names.length) { const { api } = await vaultAccess(storeRoot, stateDir); secrets = Object.fromEntries(await Promise.all(names.map(async name => [name, await Effect.runPromise(api.getSecret(name)) ?? ""]))); } const code = await execStdioMcp(spec, { secrets }); if (typeof code === "number") process.exitCode = code; return true; }
-    const { api } = await vaultAccess(storeRoot, stateDir); if (!item.config.url || !item.config.oauth) throw new Error("MCP does not use Trousse-managed OAuth"); const result = await authorizeOAuth(id, item.config.oauth.resource ?? item.config.url, api, { openAuthorizationUrl: browserOpen }); print(args, "status" in result ? result : { connected: true }); return true;
+    const adapterId = typeof args.options.adapter === "string" ? args.options.adapter : undefined;
+    if (adapterId && !(ADAPTER_IDS as readonly string[]).includes(adapterId)) throw new CliArgumentError("--adapter must be a known adapter id");
+    const spec = adapterId ? item.specs[adapterId as AdapterId] ?? item.config : item.config;
+    if (args.command === "exec") {
+      const names = spec.env_refs ?? [];
+      const secrets: Record<string, string> = {};
+      if (names.length) {
+        try {
+          const { api } = await vaultAccess(storeRoot, stateDir);
+          for (const name of names) {
+            const value = await Effect.runPromise(api.getSecret(name));
+            if (value !== undefined) secrets[name] = value;
+          }
+        } catch { /* A missing or locked vault leaves the shell environment as the fallback. */ }
+      }
+      const code = await execStdioMcp(spec, { secrets });
+      if (typeof code === "number") process.exitCode = code;
+      return true;
+    }
+    if (!spec.url || !spec.oauth) throw new Error("MCP does not use Trousse-managed OAuth");
+    const { api } = await vaultAccess(storeRoot, stateDir);
+    const result = await authorizeOAuth(oauthTokenId(id, adapterId, spec, item.config), spec.oauth.resource ?? spec.url, api, { openAuthorizationUrl: browserOpen });
+    print(args, "status" in result ? result : { connected: true });
+    return true;
   }
   if (args.command === "join") {
     const hubUrl = args.positional[0]; let inviteToken = "";
@@ -397,7 +419,7 @@ try {
     export: ["store", "include-machines", "json", "help"], import: ["store", "overwrite", "json", "help"],
     ui: ["store", "state-dir", "machine", "port", "host", "open", "json", "help"],
     daemon: ["store", "state-dir", "machine", "port", "dry-run", "json", "help"],
-    auth: ["store", "state-dir", "machine", "config-dir", "json", "help"],
+    auth: ["store", "state-dir", "machine", "config-dir", "adapter", "json", "help"],
     exec: ["store", "state-dir", "machine", "config-dir", "adapter", "json", "help"],
     vault: ["store", "state-dir", "config-dir", "json", "help"],
     serve: ["store", "state-dir", "machine", "port", "host", "db", "passphrase-env", "trust-localhost", "public-origin", "public-url", "trust-proxy", "json", "help"],

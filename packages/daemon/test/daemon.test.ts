@@ -145,6 +145,26 @@ describe("daemon lifecycle", () => {
       expect(messages).not.toContain("trousse daemon start");
     } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
+  test("keeps the saved proxy endpoint when the requested port is already taken", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-busy-port-"));
+    const stateDir = path.join(dir, "state");
+    await mkdir(stateDir, { recursive: true });
+    const busy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("busy") });
+    const occupied = busy.port ?? 0;
+    const previous = { port: 32111, proxyToken: "f".repeat(32) };
+    const file = path.join(stateDir, "proxy.json");
+    await writeFile(file, `${JSON.stringify(previous)}\n`);
+    const daemon = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault"), generateVaultKey()), proxyPort: occupied });
+    try {
+      await expect(daemon.start()).rejects.toThrow();
+      expect(JSON.parse(await readFile(file, "utf8"))).toEqual(previous);
+      busy.stop(true);
+      const handle = await daemon.start();
+      expect(handle.port).toBe(occupied);
+      expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ port: occupied, proxyToken: previous.proxyToken });
+      await handle.stop();
+    } finally { busy.stop(true); await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
 });
 
 const symlinkFallback = async (link: string, target: string): Promise<void> => {
