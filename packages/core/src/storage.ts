@@ -234,6 +234,8 @@ export type PathSnapshot =
       readonly kind: "dir";
       readonly files: Readonly<Record<string, FileSnapshot>>;
       readonly dirs: readonly string[];
+      readonly mode?: number;
+      readonly dirModes?: Readonly<Record<string, number>>;
     };
 
 const fileSnapshot = async (filePath: string): Promise<FileSnapshot> => {
@@ -257,6 +259,7 @@ const walkDirectory = async (
   relative: string,
   files: Record<string, FileSnapshot>,
   dirs: string[],
+  dirModes: Record<string, number>,
 ): Promise<void> => {
   const current = relative === "" ? root : path.join(root, ...relative.split("/"));
   const entries = await fs.readdir(current, { withFileTypes: true });
@@ -271,7 +274,13 @@ const walkDirectory = async (
     }
     if (entry.isDirectory()) {
       dirs.push(entryRelative);
-      await walkDirectory(root, entryRelative, files, dirs);
+      Object.defineProperty(dirModes, entryRelative, {
+        value: (await fs.lstat(entryPath)).mode & 0o777,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      await walkDirectory(root, entryRelative, files, dirs, dirModes);
       continue;
     }
     if (entry.isFile()) {
@@ -310,8 +319,9 @@ export const snapshotPath = async (targetPath: string): Promise<PathSnapshot | n
     if (stats.isDirectory()) {
       const files = Object.create(null) as Record<string, FileSnapshot>;
       const dirs: string[] = [];
-      await walkDirectory(targetPath, "", files, dirs);
-      return { kind: "dir", files, dirs };
+      const dirModes = Object.create(null) as Record<string, number>;
+      await walkDirectory(targetPath, "", files, dirs, dirModes);
+      return { kind: "dir", files, dirs, mode: stats.mode & 0o777, dirModes };
     }
     throw new StorageError({ message: "unsupported file type", path: targetPath });
   } catch (error) {
@@ -373,6 +383,14 @@ const validateSnapshotTree = (snapshot: Extract<PathSnapshot, { kind: "dir" }>):
 
   for (const dir of snapshot.dirs) register(dir, "dir");
   for (const file of Object.keys(snapshot.files)) register(file, "file");
+  if (snapshot.dirModes !== undefined) {
+    for (const key of Object.keys(snapshot.dirModes)) {
+      const mode = snapshot.dirModes[key];
+      if (!isPortableRelativePath(key) || !snapshot.dirs.includes(key) || typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0o777) {
+        throw new StorageError({ message: `unsafe directory mode path in snapshot: ${key}`, path: key });
+      }
+    }
+  }
 
   // A file cannot also be an ancestor directory of another entry.
   for (const [normalized, entry] of seen) {
@@ -442,6 +460,14 @@ export const restoreSnapshot = async (targetPath: string, snapshot: PathSnapshot
       throw error;
     }
     await removeIfPresent(displaced);
+    if (process.platform !== "win32") {
+      const directories = [...snapshot.dirs].sort((left, right) => right.split("/").length - left.split("/").length);
+      for (const dir of directories) {
+        const mode = snapshot.dirModes?.[dir];
+        if (typeof mode === "number") await fs.chmod(path.join(targetPath, ...dir.split("/")), mode);
+      }
+      if (typeof snapshot.mode === "number") await fs.chmod(targetPath, snapshot.mode);
+    }
   } catch (error) {
     await removeIfPresent(staged).catch(() => undefined);
     throw error instanceof StorageError

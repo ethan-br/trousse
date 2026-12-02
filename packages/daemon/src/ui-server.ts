@@ -8,7 +8,7 @@ import {
   resolveScope, validateSkillFrontmatter, isPortableRelativePath,
 } from "@trousse/core";
 import type { EngineContext, ScopeManifest, PathSnapshot } from "@trousse/core";
-import { authorizeOAuth, ensureVaultKey, makeLiveKeychain, makeVaultService, type VaultApi } from "@trousse/proxy";
+import { authorizeOAuth, ensureVaultKey, makeLiveKeychain, makeVaultService, withFileLock, type VaultApi } from "@trousse/proxy";
 import { serveEmbeddedAsset } from "./embedded-web";
 import { isValidPeerRpcResult } from "@trousse/sync";
 
@@ -43,12 +43,25 @@ const secretUrl = (value: unknown): boolean => {
   try { const url = new URL(value); if (url.username || url.password) return true; for (const [key, item] of url.searchParams) if (item !== "redacted" && (secretKey.test(key) || looksSecret(item))) return true; } catch {}
   return false;
 };
-const secretArgs = (value: unknown): boolean => Array.isArray(value) && value.some((item, index, all) => {
-  if (looksSecret(item)) return true;
-  if (typeof item !== "string") return false;
-  const [flag, inline] = item.split("=", 2);
-  return (credentialFlag.test(flag!) && (inline !== undefined ? inline !== "<redacted>" : all[index + 1] !== "<redacted>")) || (index > 0 && typeof all[index - 1] === "string" && credentialFlag.test((all[index - 1] as string).split("=", 1)[0]!) && item !== "<redacted>");
+const isSplitCredentialFlag = (arg: unknown): arg is string => typeof arg === "string" && !arg.includes("=") && credentialFlag.test(arg);
+const sanitizeArgs = (args: readonly unknown[]): unknown[] => args.map((item, index, all) => {
+  if (typeof item !== "string") return item;
+  const eq = item.indexOf("=");
+  const flag = eq < 0 ? item : item.slice(0, eq);
+  if (credentialFlag.test(flag) && eq >= 0) return `${flag}=<redacted>`;
+  if (index > 0 && isSplitCredentialFlag(all[index - 1])) return "<redacted>";
+  return looksSecret(item) ? "<redacted>" : item;
 });
+const secretArgs = (value: unknown): boolean => Array.isArray(value) && sanitizeArgs(value).some((item, index) => item !== value[index]);
+const sanitizeUrl = (value: string): string => {
+  const url = new URL(value);
+  url.username = "";
+  url.password = "";
+  const entries = [...url.searchParams.entries()];
+  url.search = "";
+  for (const [name, entry] of entries) url.searchParams.append(name, secretKey.test(name) || looksSecret(entry) ? "redacted" : entry);
+  return url.toString();
+};
 const manifestHasInlineCredentials = (value: unknown): boolean => {
   if (Array.isArray(value)) return value.some(manifestHasInlineCredentials);
   if (!value || typeof value !== "object") return false;
@@ -62,16 +75,10 @@ const sanitizeManifestForClient = <T>(value: T): T => {
   const out: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
     if (urlField(key) && secretUrl(child)) {
-      try { const url = new URL(String(child)); url.username = ""; url.password = ""; for (const [name, entry] of [...url.searchParams]) if (secretKey.test(name) || looksSecret(entry)) url.searchParams.set(name, "redacted"); out[key] = url.toString(); }
+      try { out[key] = sanitizeUrl(String(child)); }
       catch { out[key] = String(child); }
     }
-    else if (key === "args" && secretArgs(child)) out[key] = (child as unknown[]).map((item, index, all) => {
-      if (typeof item !== "string") return item;
-      const [flag, inline] = item.split("=", 2);
-      if (credentialFlag.test(flag!)) return inline === undefined ? item : `${flag}=<redacted>`;
-      if (index > 0 && typeof all[index - 1] === "string" && credentialFlag.test((all[index - 1] as string).split("=", 1)[0]!)) return "<redacted>";
-      return looksSecret(item) ? "<redacted>" : item;
-    });
+    else if (key === "args" && secretArgs(child)) out[key] = sanitizeArgs(child as unknown[]);
     else if ((key === "headers" || key === "env") && child && typeof child === "object" && !Array.isArray(child)) {
       out[key] = Object.fromEntries(Object.entries(child as Record<string, unknown>).map(([name, entry]) => [name, secretKey.test(name) || looksSecret(entry) ? "<redacted>" : entry]));
     } else out[key] = sanitizeManifestForClient(child);
@@ -80,6 +87,7 @@ const sanitizeManifestForClient = <T>(value: T): T => {
 };
 const restoreArgs = (next: unknown[], previous: unknown): unknown[] => {
   const old = Array.isArray(previous) ? previous : [];
+  const sanitizedOld = sanitizeArgs(old);
   return next.map((value, index) => {
     if (typeof value !== "string") return value;
     const eq = value.indexOf("="); const flag = eq < 0 ? value : value.slice(0, eq);
@@ -89,23 +97,38 @@ const restoreArgs = (next: unknown[], previous: unknown): unknown[] => {
       return oldValue;
     }
     if (value === "<redacted>") {
-      const previousFlag = index > 0 && typeof next[index - 1] === "string" ? next[index - 1] as string : "";
-      const sameFlag = index > 0 && old[index - 1] === previousFlag && credentialFlag.test(previousFlag) && typeof oldValue === "string";
-      if (!sameFlag) throw new Error("Redacted argument context changed");
-      return oldValue;
+      if (index > 0 && isSplitCredentialFlag(next[index - 1]) && old[index - 1] === next[index - 1] && typeof oldValue === "string") return oldValue;
+      if (!(index > 0 && isSplitCredentialFlag(old[index - 1])) && typeof oldValue === "string" && looksSecret(oldValue) && sanitizedOld[index] === "<redacted>") return oldValue;
+      throw new Error("Redacted argument context changed");
     }
-    if (looksSecret(value) || (credentialFlag.test(flag) && (eq >= 0 || (next[index + 1] !== undefined && next[index + 1] !== "<redacted>")))) throw new Error("Inline credentials are not accepted; use credential references");
+    if (looksSecret(value) || (isSplitCredentialFlag(value) && next[index + 1] !== undefined && next[index + 1] !== "<redacted>") || (credentialFlag.test(flag) && eq >= 0)) throw new Error("Inline credentials are not accepted; use credential references");
     return value;
   });
 };
 const restoreUrl = (value: string, previous: unknown): string => {
-  try {
-    const url = new URL(value); if (typeof previous !== "string") return value;
-    const old = new URL(previous);
-    if (url.origin !== old.origin || url.pathname !== old.pathname) return value;
-    for (const [key, item] of [...url.searchParams]) if (item === "redacted" && old.searchParams.has(key)) url.searchParams.set(key, old.searchParams.get(key)!);
-    return url.toString();
-  } catch { return value; }
+  let url: URL;
+  try { url = new URL(value); } catch { return value; }
+  let old: URL | undefined;
+  if (typeof previous === "string") { try { old = new URL(previous); } catch { return value; } }
+  if (old && (url.origin !== old.origin || url.pathname !== old.pathname)) return value;
+  const queues = new Map<string, { value: string; redacted: boolean }[]>();
+  if (old) {
+    for (const [key, item] of old.searchParams.entries()) {
+      const queue = queues.get(key) ?? [];
+      queue.push({ value: item, redacted: secretKey.test(key) || looksSecret(item) });
+      queues.set(key, queue);
+    }
+  }
+  const entries = [...url.searchParams.entries()];
+  url.search = "";
+  for (const [key, item] of entries) {
+    const prior = queues.get(key)?.shift();
+    if (item !== "redacted" && (secretKey.test(key) || looksSecret(item))) throw new Error("Inline credentials are not accepted; use credential references");
+    if (item === "redacted" && prior?.redacted) { url.searchParams.append(key, prior.value); continue; }
+    if (item === "redacted" && (secretKey.test(key) || looksSecret(item))) throw new Error("Redacted argument context changed");
+    url.searchParams.append(key, item);
+  }
+  return url.toString();
 };
 const preserveRedacted = (next: unknown, previous: unknown): unknown => {
   if (Array.isArray(next)) return next.map((item, index) => preserveRedacted(item, Array.isArray(previous) ? previous[index] : undefined));
@@ -136,23 +159,75 @@ const preserveRedacted = (next: unknown, previous: unknown): unknown => {
 };
 const scopePath = (store: string, scope: string) => path.join(store, scope === "shared" ? "shared" : `machines/${scope.slice(8)}`);
 const readJson = async (file: string, fallback: unknown = {}) => { try { return JSON.parse(await fs.readFile(file, "utf8")) as unknown; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return fallback; throw e; } };
+const uiTransactionTails = new Map<string, Promise<void>>();
+const withKeyedTail = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+  const previous = uiTransactionTails.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const queued = previous.then(() => gate);
+  uiTransactionTails.set(key, queued);
+  await previous;
+  try { return await fn(); }
+  finally { release(); if (uiTransactionTails.get(key) === queued) uiTransactionTails.delete(key); }
+};
+const withUiTransactionLock = async <T>(stateDir: string, fn: () => Promise<T>): Promise<T> => withKeyedTail(path.resolve(stateDir), async () => {
+  await fs.mkdir(stateDir, { recursive: true });
+  const canonical = await fs.realpath(stateDir);
+  const run = () => withFileLock(path.join(canonical, "ui-tx.lock"), fn);
+  return canonical === path.resolve(stateDir) ? run() : withKeyedTail(canonical, run);
+});
 type UiTransaction = { treePath: string; tree: PathSnapshot | null; manifestPath: string; manifest: PathSnapshot | null };
-const rollbackUiTransaction = async (journalPath: string, tx: UiTransaction): Promise<void> => {
-  await restoreSnapshot(tx.treePath, tx.tree);
-  await restoreSnapshot(tx.manifestPath, tx.manifest);
+type LegacyUiTransaction = { treePath: string; treeExisted: boolean; files: { relative: string; data: string }[]; manifestPath: string; manifest: string | null };
+const fileSnapshotFromLegacy = (data: string): Extract<PathSnapshot, { kind: "file" }> => {
+  const bytes = Buffer.from(data, "base64");
+  return { kind: "file", bytes: bytes.toString("base64"), sha256: sha256Hex(bytes), mode: 0o600 };
+};
+const legacyTreeSnapshot = (files: { relative: string; data: string }[]): PathSnapshot => {
+  const treeFiles = Object.create(null) as Record<string, { sha256: string; mode: number; bytes: string }>;
+  const dirs: string[] = [];
+  for (const file of files) {
+    if (typeof file?.relative !== "string" || typeof file.data !== "string" || !isPortableRelativePath(file.relative)) throw new Error("Invalid legacy journal path");
+    const snapshot = fileSnapshotFromLegacy(file.data);
+    Object.defineProperty(treeFiles, file.relative, { value: { sha256: snapshot.sha256, mode: snapshot.mode, bytes: snapshot.bytes }, enumerable: true, writable: true, configurable: true });
+    const parts = file.relative.split("/");
+    for (let index = 1; index < parts.length; index += 1) {
+      const dir = parts.slice(0, index).join("/");
+      if (!dirs.includes(dir)) dirs.push(dir);
+    }
+  }
+  return { kind: "dir", files: treeFiles, dirs };
+};
+const decodeUiTransaction = (value: unknown): UiTransaction => {
+  if (!value || typeof value !== "object") throw new Error("Invalid UI transaction journal");
+  const tx = value as Partial<UiTransaction> & Partial<LegacyUiTransaction>;
+  if (tx.tree === undefined && typeof tx.treeExisted === "boolean") {
+    if (typeof tx.treePath !== "string" || typeof tx.manifestPath !== "string" || !Array.isArray(tx.files)) throw new Error("Invalid legacy UI transaction journal");
+    const manifest = typeof tx.manifest === "string" ? fileSnapshotFromLegacy(tx.manifest) : null;
+    if (tx.manifest !== null && typeof tx.manifest !== "string") throw new Error("Invalid legacy UI transaction journal");
+    return { treePath: tx.treePath, tree: tx.treeExisted ? legacyTreeSnapshot(tx.files) : null, manifestPath: tx.manifestPath, manifest };
+  }
+  if (typeof tx.treePath !== "string" || typeof tx.manifestPath !== "string" || !("tree" in tx) || !("manifest" in tx)) throw new Error("Invalid UI transaction journal");
+  return { treePath: tx.treePath, tree: tx.tree ?? null, manifestPath: tx.manifestPath, manifest: tx.manifest ?? null };
+};
+const rollbackUiTransaction = async (journalPath: string, tx: unknown): Promise<void> => {
+  const decoded = decodeUiTransaction(tx);
+  await restoreSnapshot(decoded.treePath, decoded.tree);
+  await restoreSnapshot(decoded.manifestPath, decoded.manifest);
   await fs.rm(journalPath, { force: true });
 };
-export const recoverPendingUiTransactions = async (stateDir: string, storeRoot: string): Promise<void> => {
+const recoverPendingUiTransactionsUnlocked = async (stateDir: string, storeRoot: string): Promise<void> => {
   const txRoot = path.join(stateDir, "ui-tx"); await fs.mkdir(txRoot, { recursive: true }); const txGuard = await containRoot(stateDir); await txGuard.assertContained(txRoot);
   const storeGuard = await containRoot(storeRoot);
   for (const name of await fs.readdir(txRoot)) {
     if (!/^[a-f0-9]{24}\.json$/.test(name)) continue;
     const journalPath = path.join(txRoot, name); await txGuard.assertContained(journalPath);
-    const tx = JSON.parse(await fs.readFile(journalPath, "utf8")) as UiTransaction;
-    await storeGuard.assertContained(tx.treePath); await storeGuard.assertContained(tx.manifestPath);
+    const tx = decodeUiTransaction(JSON.parse(await fs.readFile(journalPath, "utf8")));
     await storeGuard.assertContained(tx.treePath); await storeGuard.assertContained(tx.manifestPath);
     await rollbackUiTransaction(journalPath, tx);
   }
+};
+export const recoverPendingUiTransactions = async (stateDir: string, storeRoot: string): Promise<void> => {
+  await withUiTransactionLock(stateDir, () => recoverPendingUiTransactionsUnlocked(stateDir, storeRoot));
 };
 const beginUiTransaction = async (stateDir: string, treePath: string, manifestPath: string): Promise<string> => {
   const tree = await snapshotPath(treePath); const manifest = await snapshotPath(manifestPath);
@@ -253,8 +328,10 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     const context = await getContext();
     const revision = () => computeStoreRevision(options.storeRoot);
-    const baseWriteLock = options.hub?.runWriteLock ?? (<A>(fn: () => Promise<A>) => withStateLock(options.stateDir, fn));
-    const withWriteLock = <A>(fn: () => Promise<A>) => baseWriteLock(async () => { await recoverPendingUiTransactions(options.stateDir, options.storeRoot); return fn(); });
+    const baseWriteLock = options.hub?.runWriteLock
+      ? <A>(fn: () => Promise<A>) => options.hub!.runWriteLock!(() => withUiTransactionLock(options.stateDir, fn))
+      : <A>(fn: () => Promise<A>) => withStateLock(options.stateDir, () => withUiTransactionLock(options.stateDir, fn));
+    const withWriteLock = <A>(fn: () => Promise<A>) => baseWriteLock(async () => { await recoverPendingUiTransactionsUnlocked(options.stateDir, options.storeRoot); return fn(); });
     await withWriteLock(async () => {});
     const conditionalWrite = async <T>(expected: string | undefined, operation: () => Promise<T>): Promise<{ conflict?: string; value?: T }> => withWriteLock(async () => {
       const current = await revision(); if (expected !== current) return { conflict: current };
@@ -540,7 +617,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       if (oauthFlows.size >= 8) { const oldest = oauthFlows.keys().next().value; if (oldest) oauthFlows.get(oldest)?.controller.abort(); }
       let resolveUrl!: (value: string) => void; const urlReady = new Promise<string>((resolve) => { resolveUrl = resolve; });
       const controller = new AbortController();
-      const lockedVault: VaultApi = { ...vault, setOAuthToken: (mcpId, token) => Effect.tryPromise({ try: () => withWriteLock(async () => { await Effect.runPromise(vault.setOAuthToken(mcpId, token)); if (options.hub?.broadcastVaultUpdated) await options.hub.broadcastVaultUpdated(); else await broadcast(); }), catch: () => new VaultLockedError({ message: "Vault operation failed" }) }) };
+      const lockedVault: VaultApi = { ...vault, setOAuthToken: (mcpId, token) => Effect.tryPromise({ try: () => withWriteLock(async () => { await Effect.runPromise(vault.setOAuthToken(mcpId, token)); if (options.hub) { await options.hub.broadcastStoreUpdated(); await options.hub.broadcastVaultUpdated?.(); } else await broadcast(); }), catch: () => new VaultLockedError({ message: "Vault operation failed" }) }) };
       const flow = authorizeOAuth(id, resourceUrl, lockedVault, { signal: controller.signal, openAuthorizationUrl: async url => { resolveUrl(url); } });
       const record = { flow, controller }; oauthFlows.set(id, record);
       void flow.then(() => { if (oauthFlows.get(id) === record) oauthFlows.delete(id); }, () => { if (oauthFlows.get(id) === record) oauthFlows.delete(id); });

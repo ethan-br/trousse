@@ -117,7 +117,7 @@ export interface VaultApi {
   readonly setOAuthToken: (id: string, token: OAuthTokenRecord) => Effect.Effect<void, VaultLockedError>;
   readonly updateOAuthTokenIf: (id: string, expected: OAuthTokenRecord, token: OAuthTokenRecord) => Effect.Effect<OAuthTokenRecord | undefined, VaultLockedError>;
   readonly updateOAuthTokenIfWithEnvelope?: (id: string, expected: OAuthTokenRecord, token: OAuthTokenRecord) => Effect.Effect<{ token: OAuthTokenRecord; envelopeJson?: string } | undefined, VaultLockedError>;
-  readonly commitOAuthTokenFromEnvelope?: (id: string, token: OAuthTokenRecord, authoritativeEnvelope: string | null, commit: (envelopeJson: string) => Promise<void>) => Promise<void>;
+  readonly commitOAuthTokenFromEnvelope?: (id: string, expected: OAuthTokenRecord, token: OAuthTokenRecord, authoritativeEnvelope: string | null, commit: (envelopeJson: string) => Promise<void>) => Promise<{ token: OAuthTokenRecord; replaced: boolean }>;
   readonly deleteOAuthToken: (id: string) => Effect.Effect<void, VaultLockedError>;
   readonly listOAuthMcps: () => Effect.Effect<readonly string[], VaultLockedError>;
 }
@@ -183,12 +183,23 @@ export const makeVaultService = (vaultPath: string, key: Uint8Array | string): V
       const saved = await saveVaultUnlocked(vaultPath, key, payload, { expectedRevision: existing.revision, vaultId: existing.vaultId });
       return { token: next, envelopeJson: saved.envelopeJson };
     }), catch: () => new VaultLockedError({ message: "Vault operation failed" }) }),
-    commitOAuthTokenFromEnvelope: async (n, token, authoritativeEnvelope, commit) => withVaultLock(vaultPath, async () => {
+    commitOAuthTokenFromEnvelope: async (n, expected, token, authoritativeEnvelope, commit) => withVaultLock(vaultPath, async () => {
       let payload: VaultPayload = { secrets: Object.create(null), oauth: Object.create(null) };
       let revision = 0; let vaultId = randomBytes(16).toString("hex");
       if (authoritativeEnvelope !== null) {
         const envelope = Schema.decodeUnknownSync(VaultEncryptedEnvelope, strict)(JSON.parse(authoritativeEnvelope));
         payload = await decryptVaultPayload(key, envelope); revision = envelope.revision; vaultId = envelope.vaultId;
+      }
+      const current = payload.oauth[n];
+      if (!current) {
+        if (authoritativeEnvelope === null) await fs.rm(path.resolve(vaultPath), { force: true });
+        else await atomicWriteFile(path.resolve(vaultPath), authoritativeEnvelope, 0o600);
+        throw new VaultLockedError({ message: "OAuth token was removed on Hub during refresh" });
+      }
+      if (!sameOAuthToken(current, expected)) {
+        if (authoritativeEnvelope === null) throw new VaultLockedError({ message: "OAuth token was removed on Hub during refresh" });
+        await atomicWriteFile(path.resolve(vaultPath), authoritativeEnvelope, 0o600);
+        return { token: current, replaced: true };
       }
       const nextPayload = safePayload(payload) as { secrets: Record<string, string>; oauth: Record<string, OAuthTokenRecord> };
       nextPayload.oauth[n] = token;
@@ -196,6 +207,7 @@ export const makeVaultService = (vaultPath: string, key: Uint8Array | string): V
       const envelopeJson = `${JSON.stringify(encrypted, null, 2)}\n`;
       await atomicWriteFile(path.resolve(vaultPath), envelopeJson, 0o600);
       await commit(envelopeJson);
+      return { token, replaced: false };
     }),
     deleteOAuthToken: (n) => mutate((p) => { delete p.oauth[n]; }),
     listOAuthMcps: () => read.pipe(Effect.map((v) => Object.keys(v.payload.oauth))),

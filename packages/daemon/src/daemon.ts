@@ -5,7 +5,6 @@ import { applyPlan, atomicWriteFile, containRoot, planMachine, rollbackApplicati
 import { acquireFileLock, startHttpProxy, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
 import type { RefreshLease } from "@trousse/proxy";
 import { HubPeerClient, type HubPeerClientOptions } from "@trousse/sync";
-import { Effect } from "effect";
 import type { VaultApi } from "@trousse/proxy";
 
 export interface DaemonOptions extends Omit<HttpProxyOptions, "loopbackToken"> { readonly stateDir: string; readonly proxyToken?: string; readonly hub?: HubPeerClientOptions; readonly engineContext?: EngineContext; readonly beforeStart?: () => Promise<void>; readonly afterStop?: () => Promise<void>; readonly protectStateFile?: (path: string) => Promise<void>; readonly drainTimeoutMs?: number }
@@ -109,23 +108,22 @@ export const createHubRefreshLease = (client: HubPeerClient, vault?: VaultApi): 
   withLease: (mcpId, fn) => client.withOAuthRefreshLease(mcpId, async lease => fn({
     signal: lease.signal,
     beforeRefresh: async () => {},
-    afterCommit: async (envelopeJson) => {
-      if (!envelopeJson) return;
+    afterCommit: async (envelopeJson, committed) => {
+      if (!envelopeJson || !committed) return;
       const vaultPath = path.join(client.options.cachePath, "vault", "vault.enc.json");
       if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
       try { await lease.commitVault(envelopeJson); }
       catch (error) {
         if (!vault || !(error instanceof Error) || !error.message.includes("(409)")) throw error;
-        const refreshed = await Effect.runPromise(vault.getOAuthToken(mcpId));
-        if (!refreshed) throw error;
         const authoritative = await client.pullVaultState(lease.signal);
         const guard = await containRoot(client.options.cachePath);
         await guard.assertContained(vaultPath);
         if (!vault.commitOAuthTokenFromEnvelope) throw error;
-        await vault.commitOAuthTokenFromEnvelope(mcpId, refreshed, authoritative.envelope, async retryEnvelope => {
+        const outcome = await vault.commitOAuthTokenFromEnvelope(mcpId, committed.expected, committed.token, authoritative.envelope, async retryEnvelope => {
           if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
           await lease.commitVault(retryEnvelope, authoritative.revision);
         });
+        if (outcome.replaced) return outcome.token;
       }
     },
   })),

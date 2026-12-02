@@ -168,4 +168,66 @@ describe("Hub mounted UI integration", () => {
       expect(invalidApply).toMatchObject({ ok: false, error: expect.stringContaining("invalid_input:") });
     } finally { await daemon.stop(); hub.close(); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
+
+  test("delivers a browser OAuth token to a connected peer without a manual pull", async () => {
+    let provider!: ReturnType<typeof Bun.serve>; provider = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => {
+      const url = new URL(request.url); const issuer = `http://127.0.0.1:${provider.port}`;
+      if (url.pathname === "/mcp") return new Response("", { status: 401 });
+      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") return Response.json({ resource: `${issuer}/mcp`, authorization_servers: [issuer] });
+      if (url.pathname === "/.well-known/oauth-authorization-server") return Response.json({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, registration_endpoint: `${issuer}/register`, code_challenge_methods_supported: ["S256"] });
+      if (url.pathname === "/register") return Response.json({ client_id: "test-client" });
+      if (url.pathname === "/token") return Response.json({ access_token: "access-token", token_type: "Bearer", expires_in: 3600 });
+      return new Response("not found", { status: 404 });
+    } });
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-oauth-broadcast-")); const storeRoot = path.join(dir, "store"); const cachePath = path.join(dir, "peer-cache");
+    await fs.mkdir(path.join(storeRoot, "shared"), { recursive: true });
+    await fs.writeFile(path.join(storeRoot, "shared", "config.json"), JSON.stringify({ mcps: { sample: { url: `http://127.0.0.1:${provider.port}/mcp`, oauth: { mode: "proxy" } } } }));
+    const key = generateVaultKey(); const vault = makeVaultService(path.join(storeRoot, "vault", "vault.enc.json"), key);
+    let hubContext: Parameters<NonNullable<Parameters<typeof startHubServer>[0]["fallbackHandler"]>>[1] | undefined;
+    const ui = createUiHandler({ storeRoot, stateDir: path.join(dir, "state"), mode: "hub", machineId: "hubhost", localMachine: "hubhost", vault, hub: { ownerAuthorized: (request, modifying) => hubContext?.ownerAuthorized(request, modifying) ?? false, invokePeerRpc: (id, method, input) => hubContext ? hubContext.invokePeerRpc(id, method, input) : Promise.reject(new Error("Hub is not ready")), broadcastStoreUpdated: () => hubContext?.broadcastStoreUpdated() ?? Promise.resolve(), broadcastVaultUpdated: () => hubContext?.broadcastVaultUpdated() ?? Promise.resolve(), subscribeEvents: listener => hubContext?.subscribeEvents(listener) ?? (() => {}), listPeers: () => hubContext?.listPeers() ?? [], runWriteLock: fn => hubContext ? hubContext.runWriteLock(fn) : fn(), sessionToken: request => hubContext?.sessionToken(request), sessionValid: token => hubContext?.sessionValid(token) ?? false } });
+    const hub = await startHubServer({ storeRoot, dbPath: path.join(dir, "hub.sqlite"), hostname: "127.0.0.1", port: 0, trustLocalhost: true, fallbackHandler: (request, ctx) => { hubContext = ctx; return ui(request); } });
+    const paired = hub.db.consumeInvite(hub.db.createInvite().token, "peer-one")!;
+    const client = new HubPeerClient({ hubUrl: `http://127.0.0.1:${hub.server.port}`, machineId: "peer-one" as never, token: paired.bearerToken, cachePath });
+    client.start();
+    const origin = `http://127.0.0.1:${hub.server.port}`;
+    try {
+      const cachedConfig = path.join(cachePath, "shared", "config.json"); const peerVault = path.join(cachePath, "vault", "vault.enc.json");
+      for (let attempt = 0; attempt < 50 && !await fs.stat(cachedConfig).then(() => true, () => false); attempt += 1) await new Promise(resolve => setTimeout(resolve, 20));
+      expect(await fs.stat(cachedConfig).then(() => true, () => false)).toBe(true);
+      expect(await fs.stat(peerVault).then(() => true, () => false)).toBe(false);
+      const session = await fetch(`${origin}/api/auth/me`); const auth = await session.json() as { csrfToken: string }; const cookie = session.headers.get("set-cookie")!.split(";")[0]!;
+      const flow = await fetch(`${origin}/api/auth/mcp/sample`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" });
+      expect(flow.status).toBe(200); const authFlow = await flow.json() as { mode: string; url: string }; expect(authFlow.mode).toBe("oauth");
+      const authorize = new URL(authFlow.url); const callback = new URL(authorize.searchParams.get("redirect_uri")!); callback.searchParams.set("state", authorize.searchParams.get("state")!); callback.searchParams.set("code", "test-code"); expect((await fetch(callback)).status).toBe(200);
+      let token: { accessToken?: string } | undefined;
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        try { token = await Effect.runPromise(makeVaultService(peerVault, key).getOAuthToken("sample")); if (token?.accessToken === "access-token") break; } catch { /* peer has not installed the vault yet */ }
+        await new Promise(resolve => setTimeout(resolve, 40));
+      }
+      expect(token?.accessToken).toBe("access-token");
+      expect((await Effect.runPromise(vault.getOAuthToken("sample")))?.accessToken).toBe("access-token");
+    } finally { await client.stop(); hub.close(); provider.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 20_000);
+
+  test("keeps a newer Hub OAuth record when a peer refresh commit conflicts", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-refresh-replaced-")); const storeRoot = path.join(dir, "hub-store"); const hub = await startHubServer({ storeRoot, dbPath: path.join(dir, "hub.sqlite"), hostname: "127.0.0.1", port: 0 });
+    const peerA = hub.db.consumeInvite(hub.db.createInvite().token, "peer-a")!; const cacheA = path.join(dir, "peer-a-cache"); const key = generateVaultKey();
+    const vaultA = makeVaultService(path.join(cacheA, "vault", "vault.enc.json"), key); const hubVault = makeVaultService(path.join(storeRoot, "vault", "vault.enc.json"), key);
+    const original = { accessToken: "access-old", refreshToken: "refresh-old", tokenType: "Bearer", expiresAt: new Date(Date.now() - 60_000).toISOString(), clientId: "client", tokenEndpoint: "https://issuer.example/token", resource: "https://mcp.example/", registrationMode: "manual" as const, updatedAt: "2026-01-01T00:00:00.000Z" };
+    const replacement = { ...original, accessToken: "access-replaced", refreshToken: "refresh-replaced", expiresAt: new Date(Date.now() + 3_600_000).toISOString(), updatedAt: "2026-02-01T00:00:00.000Z" };
+    const clientA = new HubPeerClient({ hubUrl: `http://127.0.0.1:${hub.server.port}`, machineId: "peer-a" as never, token: peerA.bearerToken, cachePath: cacheA });
+    try {
+      await Effect.runPromise(vaultA.setOAuthToken("sample", original));
+      await clientA.pushVault(await fs.readFile(path.join(cacheA, "vault", "vault.enc.json"), "utf8"));
+      clientA.start();
+      for (let attempt = 0; attempt < 50 && !hub.db.peer("peer-a")?.online; attempt += 1) await new Promise(resolve => setTimeout(resolve, 20));
+      const fetcher = async () => { await Effect.runPromise(hubVault.setOAuthToken("sample", replacement)); return Response.json({ access_token: "access-stale", refresh_token: "refresh-stale", token_type: "Bearer", expires_in: 3600 }); };
+      const refreshed = await ensureFreshToken("sample", vaultA, { lease: createHubRefreshLease(clientA, vaultA), fetcher });
+      expect(refreshed.accessToken).toBe("access-replaced"); expect(refreshed.refreshToken).toBe("refresh-replaced");
+      expect((await Effect.runPromise(vaultA.getOAuthToken("sample")))?.accessToken).toBe("access-replaced");
+      expect((await Effect.runPromise(vaultA.getOAuthToken("sample")))?.refreshToken).toBe("refresh-replaced");
+      expect((await Effect.runPromise(hubVault.getOAuthToken("sample")))?.accessToken).toBe("access-replaced");
+      expect((await Effect.runPromise(hubVault.getOAuthToken("sample")))?.refreshToken).toBe("refresh-replaced");
+    } finally { await clientA.stop(); hub.close(); await rm(dir, { recursive: true, force: true }); }
+  }, 20_000);
 });

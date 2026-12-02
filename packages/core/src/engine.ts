@@ -415,7 +415,7 @@ const normalizeSnapshotForPlatform = (snapshot: PathSnapshot): PathSnapshot => {
   if (process.platform !== "win32") return snapshot;
   if (snapshot.kind === "file") return { ...snapshot, mode: 0 };
   const files = Object.fromEntries(Object.entries(snapshot.files).map(([name, file]) => [name, { ...file, mode: 0 }]));
-  return { ...snapshot, files };
+  return { kind: "dir", files, dirs: snapshot.dirs };
 };
 const snapshotDigest = (snapshot: PathSnapshot | null): string | null => snapshot === null ? null : sha256Hex(canonicalJsonString(normalizeSnapshotForPlatform(snapshot)));
 const skillSnapshotHash = (snapshot: PathSnapshot | null): string | undefined => snapshotDigest(snapshot) ?? undefined;
@@ -620,7 +620,14 @@ const validateSnapshot = (snapshot: PathSnapshot | null, filePath: string): void
     validateFile(snapshot); return;
   }
   if (snapshot.kind !== "dir" || !snapshot.files || typeof snapshot.files !== "object" || !Array.isArray(snapshot.dirs)) throw new ValidationError({ message: "invalid rollback directory snapshot", path: filePath });
-  if (Object.keys(snapshot).sort().join(",") !== "dirs,files,kind") throw new ValidationError({ message: "invalid rollback directory snapshot", path: filePath });
+  if (Object.keys(snapshot).filter((key) => key !== "mode" && key !== "dirModes").sort().join(",") !== "dirs,files,kind") throw new ValidationError({ message: "invalid rollback directory snapshot", path: filePath });
+  if (snapshot.mode !== undefined && (typeof snapshot.mode !== "number" || !Number.isInteger(snapshot.mode) || snapshot.mode < 0 || snapshot.mode > 0o777)) throw new ValidationError({ message: "invalid rollback directory mode", path: filePath });
+  if (snapshot.dirModes !== undefined) {
+    if (snapshot.dirModes === null || typeof snapshot.dirModes !== "object" || Array.isArray(snapshot.dirModes)) throw new ValidationError({ message: "invalid rollback directory modes", path: filePath });
+    for (const [relative, mode] of Object.entries(snapshot.dirModes)) {
+      if (!isPortableRelativePath(relative) || !snapshot.dirs.includes(relative) || typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0o777) throw new ValidationError({ message: "invalid rollback directory mode", path: relative });
+    }
+  }
   const files = Object.keys(snapshot.files);
   const dirs = snapshot.dirs;
   const allPaths = [...files, ...dirs];

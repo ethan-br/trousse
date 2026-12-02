@@ -197,6 +197,37 @@ describe("snapshots", () => {
     });
   });
 
+  test("restores directory modes after the tree is populated", async () => {
+    if (process.platform === "win32") return;
+    await withTempDir(async (directory) => {
+      const target = path.join(directory, "skill");
+      const child = path.join(target, "child");
+      await fs.mkdir(child, { recursive: true });
+      await writeTextFile(path.join(target, "SKILL.md"), "kept\n");
+      await fs.chmod(target, 0o700);
+      await fs.chmod(child, 0o750);
+      const snapshot = await snapshotPath(target);
+      expect(snapshot?.kind).toBe("dir");
+      if (snapshot?.kind === "dir") {
+        expect(snapshot.mode).toBe(0o700);
+        expect(snapshot.dirModes?.child).toBe(0o750);
+      }
+      await fs.chmod(target, 0o500);
+      const restrictive = await snapshotPath(target);
+      await fs.chmod(target, 0o755);
+      await fs.chmod(child, 0o755);
+      await fs.writeFile(path.join(target, "SKILL.md"), "changed\n");
+      await restoreSnapshot(target, restrictive);
+      expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("kept\n");
+      expect((await fs.stat(target)).mode & 0o777).toBe(0o500);
+      expect((await fs.stat(child)).mode & 0o777).toBe(0o750);
+      await fs.chmod(target, 0o755);
+      await restoreSnapshot(target, snapshot);
+      expect((await fs.stat(target)).mode & 0o777).toBe(0o700);
+      expect((await fs.stat(child)).mode & 0o777).toBe(0o750);
+    });
+  });
+
   test("validates every key before deleting the destination", async () => {
     await withTempDir(async (directory) => {
       const destination = path.join(directory, "skill");
@@ -222,6 +253,8 @@ describe("snapshots", () => {
         { kind: "dir", files: {}, dirs: ["nested/LPT\u00b2"] },
         { kind: "dir", files: { "trailing.": file }, dirs: [] },
         { kind: "dir", files: { "trailing ": file }, dirs: [] },
+        { kind: "dir", files: {}, dirs: [], dirModes: { ghost: 0o700 } },
+        { kind: "dir", files: {}, dirs: ["ok"], dirModes: { "../escape": 0o700 } },
       ];
 
       for (const snapshot of malformed) {

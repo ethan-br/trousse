@@ -6,7 +6,7 @@ import type { OAuthTokenRecord } from "./vault";
 import type { VaultApi } from "./vault";
 
 export interface OAuthFallbackResult { readonly status: "native-fallback"; readonly reason: string; readonly httpStatus?: number; readonly recommendedMode: "native"; readonly hints: readonly string[] }
-export interface OAuthRefreshLeaseContext { readonly signal?: AbortSignal; readonly beforeRefresh?: () => Promise<void>; readonly afterCommit?: (envelopeJson?: string) => Promise<void> }
+export interface OAuthRefreshLeaseContext { readonly signal?: AbortSignal; readonly beforeRefresh?: () => Promise<void>; readonly afterCommit?: (envelopeJson?: string, committed?: { readonly expected: OAuthTokenRecord; readonly token: OAuthTokenRecord }) => Promise<OAuthTokenRecord | void> }
 export interface RefreshLease { acquire(mcpId: string): Promise<string | undefined>; release(mcpId: string, leaseToken: string): Promise<void>; withLease?: <A>(mcpId: string, fn: (ctx: OAuthRefreshLeaseContext) => Promise<A>) => Promise<A> }
 export interface OAuthDiscovery { readonly protectedResource: Record<string, unknown>; readonly authorizationServer: Record<string, unknown>; readonly issuer: string; readonly resourceMetadataUrl: string }
 export type OAuthFetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -78,7 +78,7 @@ export const authorizeOAuth = async (mcpId: string, resourceUrl: string, vault: 
  } finally {await callback.cleanup();}
  } finally { clearTimeout(timer); }
 };
-export interface RefreshOptions { readonly fetcher?: OAuthFetcher; readonly lease?: RefreshLease; readonly force?: boolean; readonly rejectedAccessToken?: string; readonly expectedResource?: string; readonly signal?: AbortSignal; readonly onCommittedEnvelope?: (envelopeJson: string) => void }
+export interface RefreshOptions { readonly fetcher?: OAuthFetcher; readonly lease?: RefreshLease; readonly force?: boolean; readonly rejectedAccessToken?: string; readonly expectedResource?: string; readonly signal?: AbortSignal; readonly onCommittedEnvelope?: (envelopeJson: string, committed?: { readonly expected: OAuthTokenRecord; readonly token: OAuthTokenRecord }) => void }
 const refreshLocks = new Map<string, Promise<void>>();
 const serializeRefresh = async <T>(id: string, fn: () => Promise<T>): Promise<T> => { const previous=refreshLocks.get(id)??Promise.resolve(); let release!:()=>void; const gate=new Promise<void>((r)=>{release=r;}); const queued=previous.then(()=>gate); refreshLocks.set(id,queued); await previous; try{return await fn();}finally{release();if(refreshLocks.get(id)===queued)refreshLocks.delete(id);} };
 const ensureFreshTokenUnlocked = (mcpId:string,vault:VaultApi,options:RefreshOptions={}):Promise<OAuthTokenRecord> => serializeRefresh(mcpId, async()=>{
@@ -89,7 +89,7 @@ const ensureFreshTokenUnlocked = (mcpId:string,vault:VaultApi,options:RefreshOpt
  const failed=token.accessToken;const lease=options.lease?await options.lease.acquire(mcpId):undefined;
  if(options.lease&&!lease){const peer=await Effect.runPromise(vault.getOAuthToken(mcpId));if(peer){verify(peer);if(peer.accessToken!==failed||(!force&&(!peer.expiresAt||Date.parse(peer.expiresAt)>Date.now()+30_000)))return peer;}throw new VaultLockedError({message:"OAuth refresh lease is unavailable"});}
  try{const latest=await Effect.runPromise(vault.getOAuthToken(mcpId));if(!latest)throw new VaultLockedError({message:"OAuth token unavailable"});verify(latest);if(options.rejectedAccessToken!==undefined&&latest.accessToken!==options.rejectedAccessToken)return latest;if(latest.accessToken!==failed||(options.lease&&!force&&(!latest.expiresAt||Date.parse(latest.expiresAt)>Date.now()+30_000)))return latest;if(!latest.refreshToken)throw new VaultLockedError({message:"OAuth refresh is required"});
- const response=await(options.fetcher??fetch)(latest.tokenEndpoint,{method:"POST",redirect:"error",signal:options.signal,headers:{"content-type":"application/x-www-form-urlencoded",accept:"application/json"},body:new URLSearchParams({grant_type:"refresh_token",refresh_token:latest.refreshToken,client_id:latest.clientId??"",...(latest.clientSecret?{client_secret:latest.clientSecret}:{}),...(latest.resource?{resource:latest.resource}:{})})});if(!response.ok)throw new Error("OAuth token refresh failed");const body=await response.json();if(!validToken(body))throw new Error("OAuth token response is invalid");token={...latest,accessToken:body.access_token as string,...(typeof body.refresh_token==="string"?{refreshToken:body.refresh_token}:{}),...(typeof body.expires_in==="number"?{expiresAt:new Date(Date.now()+body.expires_in*1000).toISOString()}:{}),updatedAt:new Date().toISOString()};const committedWithEnvelope=vault.updateOAuthTokenIfWithEnvelope?await Effect.runPromise(vault.updateOAuthTokenIfWithEnvelope(mcpId,latest,token)):undefined;const committed=committedWithEnvelope?.token??(await Effect.runPromise(vault.updateOAuthTokenIf(mcpId,latest,token)));if(!committed)throw new VaultLockedError({message:"OAuth token was removed during refresh"});if(committedWithEnvelope?.envelopeJson)options.onCommittedEnvelope?.(committedWithEnvelope.envelopeJson);verify(committed);return committed;
+ const response=await(options.fetcher??fetch)(latest.tokenEndpoint,{method:"POST",redirect:"error",signal:options.signal,headers:{"content-type":"application/x-www-form-urlencoded",accept:"application/json"},body:new URLSearchParams({grant_type:"refresh_token",refresh_token:latest.refreshToken,client_id:latest.clientId??"",...(latest.clientSecret?{client_secret:latest.clientSecret}:{}),...(latest.resource?{resource:latest.resource}:{})})});if(!response.ok)throw new Error("OAuth token refresh failed");const body=await response.json();if(!validToken(body))throw new Error("OAuth token response is invalid");token={...latest,accessToken:body.access_token as string,...(typeof body.refresh_token==="string"?{refreshToken:body.refresh_token}:{}),...(typeof body.expires_in==="number"?{expiresAt:new Date(Date.now()+body.expires_in*1000).toISOString()}:{}),updatedAt:new Date().toISOString()};const committedWithEnvelope=vault.updateOAuthTokenIfWithEnvelope?await Effect.runPromise(vault.updateOAuthTokenIfWithEnvelope(mcpId,latest,token)):undefined;const committed=committedWithEnvelope?.token??(await Effect.runPromise(vault.updateOAuthTokenIf(mcpId,latest,token)));if(!committed)throw new VaultLockedError({message:"OAuth token was removed during refresh"});if(committedWithEnvelope?.envelopeJson)options.onCommittedEnvelope?.(committedWithEnvelope.envelopeJson,{expected:latest,token:committedWithEnvelope.token});verify(committed);return committed;
  }finally{if(lease!==undefined)await options.lease?.release(mcpId,lease);}
 });
 export const ensureFreshToken = (mcpId: string, vault: VaultApi, options: RefreshOptions = {}): Promise<OAuthTokenRecord> => {
@@ -98,8 +98,15 @@ export const ensureFreshToken = (mcpId: string, vault: VaultApi, options: Refres
   return lease.withLease(mcpId, async ctx => {
     await ctx.beforeRefresh?.();
     let envelopeJson: string | undefined;
-    const result = await ensureFreshTokenUnlocked(mcpId, vault, { ...options, lease: undefined, signal: ctx.signal, onCommittedEnvelope: value => { envelopeJson = value; options.onCommittedEnvelope?.(value); } });
-    if (envelopeJson !== undefined) await ctx.afterCommit?.(envelopeJson);
+    let committed: { expected: OAuthTokenRecord; token: OAuthTokenRecord } | undefined;
+    const result = await ensureFreshTokenUnlocked(mcpId, vault, { ...options, lease: undefined, signal: ctx.signal, onCommittedEnvelope: (value, meta) => { envelopeJson = value; committed = meta; options.onCommittedEnvelope?.(value); } });
+    if (envelopeJson !== undefined) {
+      const replacement = await ctx.afterCommit?.(envelopeJson, committed);
+      if (replacement) {
+        if (options.expectedResource && (!replacement.resource || new URL(replacement.resource).toString() !== new URL(options.expectedResource).toString())) throw new AuthRequiredError({ mcp: mcpId, adapter: "proxy", message: "OAuth token is bound to a different MCP resource" });
+        return replacement;
+      }
+    }
     return result;
   });
 };

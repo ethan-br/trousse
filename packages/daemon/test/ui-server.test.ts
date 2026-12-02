@@ -113,7 +113,7 @@ describe("local UI server", () => {
     const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
     try {
       const authResponse = await fetch(`${origin}/api/auth/me`); const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
-      expect(await readFile(path.join(treePath, "SKILL.md"), "utf8")).toBe(beforeMarkdown); expect((await stat(path.join(treePath, "SKILL.md"))).mode & 0o777).toBe(0o640); expect(await readFile(path.join(treePath, "extra.txt"), "utf8")).toBe("old file"); expect(await readFile(manifestPath, "utf8")).toBe(beforeManifest); expect(await readdir(path.join(treePath, "empty"))).toEqual([]);
+      expect(await readFile(path.join(treePath, "SKILL.md"), "utf8")).toBe(beforeMarkdown); if (process.platform !== "win32") expect((await stat(path.join(treePath, "SKILL.md"))).mode & 0o777).toBe(0o640); expect(await readFile(path.join(treePath, "extra.txt"), "utf8")).toBe("old file"); expect(await readFile(manifestPath, "utf8")).toBe(beforeManifest); expect(await readdir(path.join(treePath, "empty"))).toEqual([]);
       const loaded = await fetch(`${origin}/api/skills/shared/sample`, { headers: { cookie } }); expect((await loaded.json() as { skillMd: string }).skillMd).toBe(beforeMarkdown);
       expect(await Bun.file(path.join(stateDir, "ui-tx", "0123456789abcdef01234567.json")).exists()).toBe(false);
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
@@ -161,7 +161,94 @@ describe("local UI server", () => {
       const vaultStatus = await fetch(`${origin}/api/vault/status`, { headers: { cookie } }); expect((await vaultStatus.json() as { oauth: { mcpId: string }[] }).oauth.map(item => item.mcpId)).toContain("sample");
       const flow = await fetch(`${origin}/api/auth/mcp/sample`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" }); expect(flow.status).toBe(200); const authFlow = await flow.json() as { url: string };
       const start = Date.now(); const inventory = await fetch(`${origin}/api/inventory`, { headers: { cookie } }); expect(inventory.status).toBe(200); expect(Date.now() - start).toBeLessThan(500);
-      const authorize = new URL(authFlow.url); const callback = new URL(authorize.searchParams.get("redirect_uri")!); callback.searchParams.set("state", authorize.searchParams.get("state")!); callback.searchParams.set("code", "test-code"); expect((await fetch(callback)).status).toBe(200);
+      const authorize = new URL(authFlow.url);       const callback = new URL(authorize.searchParams.get("redirect_uri")!); callback.searchParams.set("state", authorize.searchParams.get("state")!); callback.searchParams.set("code", "test-code"); expect((await fetch(callback)).status).toBe(200);
     } finally { await server.stop(true); provider.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
+  test("round-trips inline flags, standalone secrets, and repeated credential query keys without masking neighbors", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-redaction-roundtrip-")); const storeRoot = path.join(dir, "store"); await mkdir(path.join(storeRoot, "shared"), { recursive: true });
+    const manifestPath = path.join(storeRoot, "shared", "config.json");
+    const source = { mcps: { inline: { url: "https://example.com/inline", args: ["--token=fixture-token", "--mode=safe"] }, bearer: { url: "https://example.com/bearer", args: ["Bearer secret-abc"] }, pat: { url: "https://example.com/pat", args: ["ghp_1234567890abcdef"] }, repeated: { url: "https://example.com/mcp?token=first-secret&mode=1&token=second-secret" } } };
+    await writeFile(manifestPath, JSON.stringify(source));
+    const server = await startLocalUiServer({ storeRoot, stateDir: path.join(dir, "state"), machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const inventoryResponse = await fetch(`${origin}/api/inventory`, { headers: { cookie } }); if (!inventoryResponse.ok) throw new Error(`inventory ${inventoryResponse.status}: ${await inventoryResponse.text()}`);
+      const inventory = await inventoryResponse.json() as { revision: string; scopes: { shared: { mcps: { inline: { args: string[] }; bearer: { args: string[] }; pat: { args: string[] }; repeated: { url: string } } } } };
+      expect(inventory.scopes.shared.mcps.inline.args).toEqual(["--token=<redacted>", "--mode=safe"]);
+      expect(inventory.scopes.shared.mcps.bearer.args).toEqual(["<redacted>"]);
+      expect(inventory.scopes.shared.mcps.pat.args).toEqual(["<redacted>"]);
+      expect([...new URL(inventory.scopes.shared.mcps.repeated.url).searchParams.entries()]).toEqual([["token", "redacted"], ["mode", "1"], ["token", "redacted"]]);
+      const printed = JSON.stringify(inventory.scopes.shared); expect(printed).not.toContain("fixture-token"); expect(printed).not.toContain("secret-abc"); expect(printed).not.toContain("ghp_1234567890abcdef"); expect(printed).not.toContain("first-secret"); expect(printed).not.toContain("second-secret");
+      const update = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: inventory.scopes.shared, expectedRevision: inventory.revision }) });
+      expect(update.status).toBe(200);
+      const stored = JSON.parse(await readFile(manifestPath, "utf8")) as typeof source;
+      expect(stored.mcps.inline.args).toEqual(["--token=fixture-token", "--mode=safe"]);
+      expect(stored.mcps.bearer.args).toEqual(["Bearer secret-abc"]);
+      expect(stored.mcps.pat.args).toEqual(["ghp_1234567890abcdef"]);
+      expect([...new URL(stored.mcps.repeated.url).searchParams.entries()]).toEqual([["token", "first-secret"], ["mode", "1"], ["token", "second-secret"]]);
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
+  test("startup recovery waits for an in-flight skill save instead of rolling it back", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-startup-lock-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
+    const skillDir = path.join(storeRoot, "shared", "skills", "sample"); const manifestPath = path.join(storeRoot, "shared", "config.json");
+    const priorMarkdown = "---\nname: sample\ndescription: Old skill.\n---\n# Old\n"; const nextMarkdown = "---\nname: sample\ndescription: New skill.\n---\n# New\n";
+    await mkdir(skillDir, { recursive: true }); await writeFile(path.join(skillDir, "SKILL.md"), priorMarkdown); await writeFile(manifestPath, JSON.stringify({ skills: { sample: { enabled: false } } }));
+    let releaseWrite!: () => void; const writeGate = new Promise<void>(resolve => { releaseWrite = resolve; }); let signalPaused!: () => void; const paused = new Promise<void>(resolve => { signalPaused = resolve; }); let pausedOnce = false;
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0, writeSkillFile: async (file, data) => { await writeFile(file, data); if (!pausedOnce && path.basename(file) === "SKILL.md") { pausedOnce = true; signalPaused(); await writeGate; } } }); const origin = `http://127.0.0.1:${server.port}`;
+    let second: Awaited<ReturnType<typeof startLocalUiServer>> | undefined;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const revision = (await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string }).revision;
+      const put = fetch(`${origin}/api/scopes/shared/skills/sample`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ spec: { enabled: true }, markdown: nextMarkdown, expectedRevision: revision }) });
+      await paused;
+      let started = false; const starting = startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 }).then(value => { started = true; return value; });
+      await new Promise(resolve => setTimeout(resolve, 80)); expect(started).toBe(false);
+      releaseWrite(); second = await starting; expect((await put).status).toBe(200);
+      expect(await readFile(path.join(skillDir, "SKILL.md"), "utf8")).toBe(nextMarkdown);
+      expect(await readFile(manifestPath, "utf8")).toContain("\"enabled\":true");
+      expect(await readdir(path.join(stateDir, "ui-tx"))).toEqual([]);
+    } finally { releaseWrite(); await second?.stop(true); await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
+  test("preserves directory modes and recovers a legacy journal", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-legacy-journal-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
+    const treePath = path.join(storeRoot, "shared", "skills", "sample"); const child = path.join(treePath, "child"); const manifestPath = path.join(storeRoot, "shared", "config.json");
+    const beforeMarkdown = "---\nname: sample\ndescription: Before.\n---\n# Before\n"; const afterMarkdown = "---\nname: sample\ndescription: After.\n---\n# After\n"; const beforeManifest = JSON.stringify({ skills: { sample: { enabled: true } } });
+    await mkdir(child, { recursive: true }); await writeFile(path.join(treePath, "SKILL.md"), beforeMarkdown); await writeFile(manifestPath, beforeManifest);
+    if (process.platform !== "win32") { await chmod(treePath, 0o700); await chmod(child, 0o750); }
+    const tree = await snapshotPath(treePath);
+    if (process.platform !== "win32") {
+      expect(tree?.kind).toBe("dir");
+      if (tree?.kind === "dir") { expect(tree.mode).toBe(0o700); expect(tree.dirModes?.child).toBe(0o750); }
+      await chmod(treePath, 0o755); await chmod(child, 0o700);
+    }
+    await writeFile(path.join(treePath, "SKILL.md"), afterMarkdown); await writeFile(manifestPath, JSON.stringify({ skills: { sample: { enabled: false } } }));
+    await mkdir(path.join(stateDir, "ui-tx"), { recursive: true });
+    const legacy = { treePath, treeExisted: true, files: [{ relative: "SKILL.md", data: Buffer.from(beforeMarkdown).toString("base64") }, { relative: "child/note.txt", data: Buffer.from("keep").toString("base64") }], manifestPath, manifest: Buffer.from(beforeManifest).toString("base64") };
+    await writeFile(path.join(stateDir, "ui-tx", "abcdef0123456789abcdef01.json"), JSON.stringify(legacy));
+    if (process.platform !== "win32" && tree) {
+      await mkdir(path.join(stateDir, "ui-tx"), { recursive: true });
+      const modeTree = path.join(storeRoot, "shared", "skills", "modes"); const modeChild = path.join(modeTree, "child"); const modeManifest = path.join(storeRoot, "machines", "test", "config.json");
+      await mkdir(modeChild, { recursive: true }); await writeFile(path.join(modeTree, "SKILL.md"), beforeMarkdown); await chmod(modeTree, 0o700); await chmod(modeChild, 0o750);
+      await mkdir(path.dirname(modeManifest), { recursive: true }); await writeFile(modeManifest, beforeManifest);
+      const modeSnapshot = await snapshotPath(modeTree); const manifestSnapshot = await snapshotPath(modeManifest);
+      await chmod(modeTree, 0o755); await chmod(modeChild, 0o700); await writeFile(path.join(modeTree, "SKILL.md"), afterMarkdown);
+      await writeFile(path.join(stateDir, "ui-tx", "0123456789abcdef01234567.json"), JSON.stringify({ treePath: modeTree, tree: modeSnapshot, manifestPath: modeManifest, manifest: manifestSnapshot }));
+    }
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 });
+    try {
+      expect(await readFile(path.join(treePath, "SKILL.md"), "utf8")).toBe(beforeMarkdown);
+      expect(await readFile(path.join(treePath, "child", "note.txt"), "utf8")).toBe("keep");
+      expect(await readFile(manifestPath, "utf8")).toBe(beforeManifest);
+      expect(await Bun.file(path.join(stateDir, "ui-tx", "abcdef0123456789abcdef01.json")).exists()).toBe(false);
+      if (process.platform !== "win32") {
+        const modeTree = path.join(storeRoot, "shared", "skills", "modes");
+        expect((await stat(modeTree)).mode & 0o777).toBe(0o700);
+        expect((await stat(path.join(modeTree, "child"))).mode & 0o777).toBe(0o750);
+        expect(await readFile(path.join(modeTree, "SKILL.md"), "utf8")).toBe(beforeMarkdown);
+      }
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 });
