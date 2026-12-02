@@ -3,13 +3,14 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { Effect } from "effect";
 import {
-  ID_PATTERN, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock,
-  ADAPTER_REGISTRY, adoptItems, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify,
+  ID_PATTERN, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
+  ADAPTER_REGISTRY, adoptItems, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath,
 } from "@trousse/core";
-import type { EngineContext, ScopeManifest } from "@trousse/core";
+import type { EngineContext, ScopeManifest, PathSnapshot } from "@trousse/core";
 import { authorizeOAuth, ensureVaultKey, makeLiveKeychain, makeVaultService, type VaultApi } from "@trousse/proxy";
 import { serveEmbeddedAsset } from "./embedded-web";
+import { isValidPeerRpcResult } from "@trousse/sync";
 
 export interface UiHubContext {
   readonly ownerAuthorized: (request: Request, modifying?: boolean) => boolean;
@@ -39,20 +40,20 @@ const credentialFlag = /^--?(?:[a-z0-9]*[-_]*)?(?:client[-_]?secret|secret|token
 const looksSecret = (value: unknown): boolean => typeof value === "string" && (/^Bearer\s+\S+/i.test(value) || /(?:^|\s)Bearer\s+\S+/i.test(value) || /^(?:sk-[A-Za-z0-9_-]{3,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.)/i.test(value) || (value.length >= 20 && !/\s/.test(value) && /^[A-Za-z0-9._~+/=-]+$/.test(value)));
 const secretUrl = (value: unknown): boolean => {
   if (typeof value !== "string") return false;
-  try { const url = new URL(value); if (url.username || url.password) return true; for (const [key, item] of url.searchParams) if (secretKey.test(key) || looksSecret(item)) return true; } catch {}
+  try { const url = new URL(value); if (url.username || url.password) return true; for (const [key, item] of url.searchParams) if (item !== "redacted" && (secretKey.test(key) || looksSecret(item))) return true; } catch {}
   return false;
 };
 const secretArgs = (value: unknown): boolean => Array.isArray(value) && value.some((item, index, all) => {
   if (looksSecret(item)) return true;
   if (typeof item !== "string") return false;
-  const flag = item.split("=", 1)[0]!;
-  return (credentialFlag.test(flag) && (item.includes("=") || all[index + 1] !== "<redacted>")) || (index > 0 && typeof all[index - 1] === "string" && credentialFlag.test((all[index - 1] as string).split("=", 1)[0]!) && item !== "<redacted>");
+  const [flag, inline] = item.split("=", 2);
+  return (credentialFlag.test(flag!) && (inline !== undefined ? inline !== "<redacted>" : all[index + 1] !== "<redacted>")) || (index > 0 && typeof all[index - 1] === "string" && credentialFlag.test((all[index - 1] as string).split("=", 1)[0]!) && item !== "<redacted>");
 });
 const manifestHasInlineCredentials = (value: unknown): boolean => {
   if (Array.isArray(value)) return value.some(manifestHasInlineCredentials);
   if (!value || typeof value !== "object") return false;
   return Object.entries(value as Record<string, unknown>).some(([key, child]) =>
-    ((key === "headers" || key === "env") && child && typeof child === "object" && !Array.isArray(child) && Object.entries(child as Record<string, unknown>).some(([name, entry]) => secretKey.test(name) || looksSecret(entry))) ||
+    ((key === "headers" || key === "env") && child && typeof child === "object" && !Array.isArray(child) && Object.entries(child as Record<string, unknown>).some(([name, entry]) => (secretKey.test(name) && entry !== "<redacted>") || looksSecret(entry))) ||
     (key === "args" && secretArgs(child)) || (urlField(key) && secretUrl(child)) || manifestHasInlineCredentials(child));
 }
 const sanitizeManifestForClient = <T>(value: T): T => {
@@ -60,13 +61,51 @@ const sanitizeManifestForClient = <T>(value: T): T => {
   if (!value || typeof value !== "object") return value;
   const out: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if (urlField(key) && secretUrl(child)) out[key] = "<redacted>";
-    else if (key === "args" && secretArgs(child)) out[key] = (child as unknown[]).map((item, index, all) => looksSecret(item) || (typeof item === "string" && credentialFlag.test(item.split("=", 1)[0]!)) || (index > 0 && typeof all[index - 1] === "string" && credentialFlag.test((all[index - 1] as string).split("=", 1)[0]!)) ? "<redacted>" : item);
+    if (urlField(key) && secretUrl(child)) {
+      try { const url = new URL(String(child)); url.username = ""; url.password = ""; for (const [name, entry] of [...url.searchParams]) if (secretKey.test(name) || looksSecret(entry)) url.searchParams.set(name, "redacted"); out[key] = url.toString(); }
+      catch { out[key] = String(child); }
+    }
+    else if (key === "args" && secretArgs(child)) out[key] = (child as unknown[]).map((item, index, all) => {
+      if (typeof item !== "string") return item;
+      const [flag, inline] = item.split("=", 2);
+      if (credentialFlag.test(flag!)) return inline === undefined ? item : `${flag}=<redacted>`;
+      if (index > 0 && typeof all[index - 1] === "string" && credentialFlag.test((all[index - 1] as string).split("=", 1)[0]!)) return "<redacted>";
+      return looksSecret(item) ? "<redacted>" : item;
+    });
     else if ((key === "headers" || key === "env") && child && typeof child === "object" && !Array.isArray(child)) {
       out[key] = Object.fromEntries(Object.entries(child as Record<string, unknown>).map(([name, entry]) => [name, secretKey.test(name) || looksSecret(entry) ? "<redacted>" : entry]));
     } else out[key] = sanitizeManifestForClient(child);
   }
   return out as T;
+};
+const restoreArgs = (next: unknown[], previous: unknown): unknown[] => {
+  const old = Array.isArray(previous) ? previous : [];
+  return next.map((value, index) => {
+    if (typeof value !== "string") return value;
+    const eq = value.indexOf("="); const flag = eq < 0 ? value : value.slice(0, eq);
+    const oldValue = old[index];
+    if (eq >= 0 && value.slice(eq + 1) === "<redacted>") {
+      if (oldValue === undefined || typeof oldValue !== "string" || !oldValue.startsWith(`${flag}=`) || !credentialFlag.test(flag)) throw new Error("Redacted argument context changed");
+      return oldValue;
+    }
+    if (value === "<redacted>") {
+      const previousFlag = index > 0 && typeof next[index - 1] === "string" ? next[index - 1] as string : "";
+      const sameFlag = index > 0 && old[index - 1] === previousFlag && credentialFlag.test(previousFlag) && typeof oldValue === "string";
+      if (!sameFlag) throw new Error("Redacted argument context changed");
+      return oldValue;
+    }
+    if (looksSecret(value) || (credentialFlag.test(flag) && (eq >= 0 || (next[index + 1] !== undefined && next[index + 1] !== "<redacted>")))) throw new Error("Inline credentials are not accepted; use credential references");
+    return value;
+  });
+};
+const restoreUrl = (value: string, previous: unknown): string => {
+  try {
+    const url = new URL(value); if (typeof previous !== "string") return value;
+    const old = new URL(previous);
+    if (url.origin !== old.origin || url.pathname !== old.pathname) return value;
+    for (const [key, item] of [...url.searchParams]) if (item === "redacted" && old.searchParams.has(key)) url.searchParams.set(key, old.searchParams.get(key)!);
+    return url.toString();
+  } catch { return value; }
 };
 const preserveRedacted = (next: unknown, previous: unknown): unknown => {
   if (Array.isArray(next)) return next.map((item, index) => preserveRedacted(item, Array.isArray(previous) ? previous[index] : undefined));
@@ -75,11 +114,12 @@ const preserveRedacted = (next: unknown, previous: unknown): unknown => {
   const prior = previous && typeof previous === "object" && !Array.isArray(previous) ? previous as Record<string, unknown> : {};
   for (const [field, raw] of Object.entries(next as Record<string, unknown>)) {
     if (urlField(field) && raw !== "<redacted>" && secretUrl(raw)) throw new Error("Inline credentials are not accepted; use credential references");
-    if (field === "args" && Array.isArray(raw) && secretArgs(raw)) throw new Error("Inline credentials are not accepted; use credential references");
-    if ((urlField(field) || field === "args") && (urlField(field) ? raw === "<redacted>" : Array.isArray(raw) && raw.some(item => item === "<redacted>"))) {
+    if (urlField(field) && typeof raw === "string" && raw !== "<redacted>") { result[field] = restoreUrl(raw, prior[field]); continue; }
+    if (urlField(field) && raw !== "<redacted>" && secretUrl(raw)) throw new Error("Inline credentials are not accepted; use credential references");
+    if ((urlField(field) && raw === "<redacted>") || (field === "args" && Array.isArray(raw))) {
       const old = prior[field];
       if (urlField(field) && raw === "<redacted>" && old !== undefined) result[field] = old;
-      else if (field === "args" && Array.isArray(raw) && Array.isArray(old)) result[field] = raw.map((value, index) => value === "<redacted>" && old[index] !== undefined ? old[index] : value);
+      else if (field === "args" && Array.isArray(raw)) result[field] = restoreArgs(raw, old);
       else result[field] = raw;
     } else if ((field === "headers" || field === "env") && raw && typeof raw === "object" && !Array.isArray(raw)) {
       const old = prior[field] && typeof prior[field] === "object" ? prior[field] as Record<string, unknown> : {};
@@ -96,13 +136,13 @@ const preserveRedacted = (next: unknown, previous: unknown): unknown => {
 };
 const scopePath = (store: string, scope: string) => path.join(store, scope === "shared" ? "shared" : `machines/${scope.slice(8)}`);
 const readJson = async (file: string, fallback: unknown = {}) => { try { return JSON.parse(await fs.readFile(file, "utf8")) as unknown; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return fallback; throw e; } };
-type UiTransaction = { treePath: string; treeExisted: boolean; files: { relative: string; data: string }[]; manifestPath: string; manifest: string | null };
-const captureTree = async (root: string): Promise<{ existed: boolean; files: { relative: string; data: string }[] }> => {
-  const files: { relative: string; data: string }[] = [];
-  const walk = async (dir: string, prefix = "") => { for (const entry of await fs.readdir(dir, { withFileTypes: true })) { const relative = prefix ? `${prefix}/${entry.name}` : entry.name; const target = path.join(dir, entry.name); if (entry.isDirectory()) await walk(target, relative); else if (entry.isFile()) files.push({ relative, data: (await fs.readFile(target)).toString("base64") }); else throw new Error("Unsupported entry in skill tree"); } };
-  try { await walk(root); return { existed: true, files }; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { existed: false, files: [] }; throw error; }
+type UiTransaction = { treePath: string; tree: PathSnapshot | null; manifestPath: string; manifest: PathSnapshot | null };
+const rollbackUiTransaction = async (journalPath: string, tx: UiTransaction): Promise<void> => {
+  await restoreSnapshot(tx.treePath, tx.tree);
+  await restoreSnapshot(tx.manifestPath, tx.manifest);
+  await fs.rm(journalPath, { force: true });
 };
-const recoverPendingUiTransactions = async (stateDir: string, storeRoot: string): Promise<void> => {
+export const recoverPendingUiTransactions = async (stateDir: string, storeRoot: string): Promise<void> => {
   const txRoot = path.join(stateDir, "ui-tx"); await fs.mkdir(txRoot, { recursive: true }); const txGuard = await containRoot(stateDir); await txGuard.assertContained(txRoot);
   const storeGuard = await containRoot(storeRoot);
   for (const name of await fs.readdir(txRoot)) {
@@ -110,16 +150,14 @@ const recoverPendingUiTransactions = async (stateDir: string, storeRoot: string)
     const journalPath = path.join(txRoot, name); await txGuard.assertContained(journalPath);
     const tx = JSON.parse(await fs.readFile(journalPath, "utf8")) as UiTransaction;
     await storeGuard.assertContained(tx.treePath); await storeGuard.assertContained(tx.manifestPath);
-    await fs.rm(tx.treePath, { recursive: true, force: true });
-    if (tx.treeExisted) { await fs.mkdir(tx.treePath, { recursive: true }); for (const file of tx.files) { const target = path.join(tx.treePath, ...file.relative.split("/")); await storeGuard.assertContained(target); await fs.mkdir(path.dirname(target), { recursive: true }); await atomicWriteFile(target, Buffer.from(file.data, "base64")); } }
-    if (tx.manifest === null) await fs.rm(tx.manifestPath, { force: true }); else await atomicWriteFile(tx.manifestPath, Buffer.from(tx.manifest, "base64"));
-    await fs.rm(journalPath, { force: true });
+    await storeGuard.assertContained(tx.treePath); await storeGuard.assertContained(tx.manifestPath);
+    await rollbackUiTransaction(journalPath, tx);
   }
 };
 const beginUiTransaction = async (stateDir: string, treePath: string, manifestPath: string): Promise<string> => {
-  const tree = await captureTree(treePath); let manifest: string | null = null; try { manifest = (await fs.readFile(manifestPath)).toString("base64"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  const tree = await snapshotPath(treePath); const manifest = await snapshotPath(manifestPath);
   const id = randomBytes(12).toString("hex"); const root = path.join(stateDir, "ui-tx"); await fs.mkdir(root, { recursive: true }); const file = path.join(root, `${id}.json`);
-  await atomicWriteFile(file, JSON.stringify({ treePath, treeExisted: tree.existed, files: tree.files, manifestPath, manifest } satisfies UiTransaction), 0o600); return file;
+  await atomicWriteFile(file, JSON.stringify({ treePath, tree, manifestPath, manifest } satisfies UiTransaction), 0o600); return file;
 };
 const decodeUiManifest = (input: unknown): ScopeManifest => {
   const manifest = decodeScopeManifest(input);
@@ -294,17 +332,12 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         const dir = configured ? path.resolve(options.storeRoot, ...configured.split("/")) : path.join(scopePath(options.storeRoot, scope), "skills", id);
         const md = path.join(dir, "SKILL.md");
         await guard.assertContained(dir); await guard.assertContained(md);
-        let priorMarkdown: Buffer | undefined; let priorManifest: Buffer | undefined;
-        try { priorMarkdown = await fs.readFile(md); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-        try { priorManifest = await fs.readFile(manifestFile); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         const txFile = await beginUiTransaction(options.stateDir, dir, manifestFile);
         await fs.mkdir(dir, { recursive: true });
         try { await writeSkillFile(md, markdown); await writeSkillFile(manifestFile, canonicalJsonString(next)); await fs.rm(txFile, { force: true }); }
         catch (error) {
           const rollbackErrors: unknown[] = [];
-          try { if (priorMarkdown) await writeSkillFile(md, priorMarkdown); else await fs.rm(md, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
-          try { if (priorManifest) await writeSkillFile(manifestFile, priorManifest); else await fs.rm(manifestFile, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
-          await fs.rm(txFile, { force: true });
+          try { const tx = JSON.parse(await fs.readFile(txFile, "utf8")) as UiTransaction; await rollbackUiTransaction(txFile, tx); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
           if (rollbackErrors.length) throw new AggregateError([error, ...rollbackErrors], "Skill save failed and rollback was incomplete");
           throw error;
         }
@@ -346,9 +379,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const configuredPath = `${body.scope === "shared" ? "shared" : `machines/${body.scope.slice(8)}`}/skills/${id}`;
       const write = await withWriteLock(async () => {
         const manifest = decodeUiManifest(await readJson(manifestFile)); const next = decodeUiManifest({ ...manifest, skills: { ...(manifest.skills ?? {}), [id]: { enabled: true, path: configuredPath } } });
-        const previous = new Map<string, Buffer | undefined>();
-        for (const file of staged) { const output = path.join(destination, ...file.relative.split("/")); await guard.assertContained(output); try { previous.set(file.relative, await fs.readFile(output)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; previous.set(file.relative, undefined); } }
-        let priorManifest: Buffer | undefined; try { priorManifest = await fs.readFile(manifestFile); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        for (const file of staged) await guard.assertContained(path.join(destination, ...file.relative.split("/")));
         const txFile = await beginUiTransaction(options.stateDir, destination, manifestFile);
         try {
           await fs.mkdir(destination, { recursive: true });
@@ -357,9 +388,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
           await fs.rm(txFile, { force: true });
         } catch (error) {
           const rollbackErrors: unknown[] = [];
-          for (const file of staged) { const output = path.join(destination, ...file.relative.split("/")); const prior = previous.get(file.relative); try { if (prior) await writeSkillFile(output, prior); else await fs.rm(output, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); } }
-          try { if (priorManifest) await writeSkillFile(manifestFile, priorManifest); else await fs.rm(manifestFile, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
-          await fs.rm(txFile, { force: true });
+          try { const tx = JSON.parse(await fs.readFile(txFile, "utf8")) as UiTransaction; await rollbackUiTransaction(txFile, tx); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
           if (rollbackErrors.length) throw new AggregateError([error, ...rollbackErrors], "Skill import failed and rollback was incomplete");
           throw error;
         }
@@ -370,11 +399,13 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     if (pathname === "/api/bundle/export" && request.method === "GET") {
       const temp = path.join(options.stateDir, `export-${randomBytes(8).toString("hex")}.json`); await (await containRoot(options.stateDir)).assertContained(temp);
       try {
-        await exportBundle(options.storeRoot, temp); const document = JSON.parse(await fs.readFile(temp, "utf8")) as { files?: { path: string; data: string }[] };
+        await exportBundle(options.storeRoot, temp); const document = JSON.parse(await fs.readFile(temp, "utf8")) as { version: 1; files: { path: string; data: string; sha256: string }[]; integrity: string };
         for (const file of document.files ?? []) if (/^(?:shared|machines\/[^/]+)\/config\.json$/.test(file.path)) {
           const manifest = JSON.parse(Buffer.from(file.data, "base64").toString("utf8"));
           file.data = Buffer.from(canonicalJsonString(sanitizeManifestForClient(manifest))).toString("base64");
+          file.sha256 = sha256Hex(Buffer.from(file.data, "base64"));
         }
+        document.integrity = sha256Hex(canonicalJsonString({ version: 1, files: document.files }));
         await atomicWriteFile(temp, JSON.stringify(document));
         const bytes = await fs.readFile(temp); return new Response(bytes, { headers: { "content-type": "application/json", "content-disposition": "attachment; filename=trousse-bundle.json" } });
       } finally { await fs.rm(temp, { force: true }); }
@@ -393,7 +424,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     if (pathname === "/api/plan" && request.method === "POST") {
       const body = await request.json().catch(() => ({})) as { machineId?: string };
-      if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "plan", {}); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); const result = envelope.result; if (typeof result.planDigest !== "string" || !/^[a-f0-9]{64}$/i.test(result.planDigest) || !Array.isArray(result.actions)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid plan" }, 502); return json(uiPlan(result, body.machineId, await revision())); }
+      if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "plan", {}); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); const result = envelope.result; if (!isValidPeerRpcResult("plan", result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid plan" }, 502); return json(uiPlan(result, body.machineId, await revision())); }
       const result = await planMachine(context);
       return json(uiPlan(result, machineId, await revision()));
     }
@@ -402,7 +433,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       if (body.force !== undefined && typeof body.force !== "boolean") return json({ code: "invalid_force", message: "force must be a boolean" }, 400);
       const force = body.force === true;
       if (!force && (typeof body.expectedPlanDigest !== "string" || !/^[a-f0-9]{64}$/i.test(body.expectedPlanDigest.trim()))) return json({ code: "plan_digest_required", message: "A valid expectedPlanDigest is required" }, 400);
-      if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "apply", { expectedPlanDigest: force ? undefined : body.expectedPlanDigest!.trim(), force }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); const result = envelope.result; if (typeof result.applicationId !== "string" || !result.applicationId.trim() || !result.plan || typeof result.plan !== "object") return json({ code: "invalid_peer_response", message: "Peer returned an invalid apply result" }, 502); const plan = result.plan as { planDigest?: string; actions?: readonly unknown[] }; return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: plan.planDigest ?? body.expectedPlanDigest ?? "", summary: `${plan.actions?.length ?? 0} changes` }); }
+      if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "apply", { expectedPlanDigest: force ? undefined : body.expectedPlanDigest!.trim(), force }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); const result = envelope.result; if (!isValidPeerRpcResult("apply", result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid apply result" }, 502); const plan = result.plan as { planDigest: string; actions: readonly unknown[] }; return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: plan.planDigest, summary: `${plan.actions.length} changes` }); }
       const plan = await planMachine(context); if (!force && body.expectedPlanDigest!.trim() !== plan.planDigest) return json({ code: "plan_digest_mismatch", message: "Plan changed; review it before applying" }, 409);
       const result = await applyPlan(context, { expectedPlanDigest: force ? undefined : body.expectedPlanDigest!.trim(), force }); await broadcast(); return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: result.plan.planDigest, summary: `${result.plan.actions.length} changes` });
     }
@@ -414,7 +445,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       return json({ applications });
     }
     if (pathname === "/api/rollback" && request.method === "POST") {
-      const body = await request.json() as { applicationId?: string; machineId?: string }; if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "rollback", { applicationId: body.applicationId }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (envelope.result.rolledBack !== true) return json({ code: "invalid_peer_response", message: "Peer returned an invalid rollback result" }, 502); return json(envelope.result); }
+      const body = await request.json() as { applicationId?: string; machineId?: string }; if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "rollback", { applicationId: body.applicationId }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (!isValidPeerRpcResult("rollback", envelope.result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid rollback result" }, 502); return json(envelope.result); }
       if (typeof body.applicationId !== "string") return json({ message: "applicationId is required" }, 400); await rollbackApplication(context, body.applicationId); await broadcast(); return json({ applicationId: body.applicationId, rolledBack: true });
     }
     if (pathname === "/api/discover" && request.method === "POST") {
@@ -457,7 +488,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     if (pathname === "/api/doctor" && request.method === "GET") {
       const requestedMachine = url.searchParams.get("machineId");
-      if (options.mode === "hub" && requestedMachine && isPeerMachine(requestedMachine)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(requestedMachine, "doctor"); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (!Array.isArray(envelope.result.findings)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid doctor result" }, 502); const result = envelope.result as { findings: readonly { level: string; message: string }[] }; return json({ diagnostics: result.findings.map(item => ({ severity: item.level, message: item.message })) }); }
+      if (options.mode === "hub" && requestedMachine && isPeerMachine(requestedMachine)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(requestedMachine, "doctor"); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (!isValidPeerRpcResult("doctor", envelope.result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid doctor result" }, 502); const result = envelope.result as { findings: readonly { level: string; message: string }[] }; return json({ diagnostics: result.findings.map(item => ({ severity: item.level, message: item.message })) }); }
       const result = await runDoctor(context); return json({ diagnostics: result.findings.map(x => ({ severity: x.level, message: x.message })) });
     }
     if (pathname === "/api/verify" && request.method === "POST") {
@@ -466,9 +497,9 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const results = await runVerify(context); const diagnostics = results.map(x => ({ severity: x.status === "failed" ? "error" : "notice", message: `${x.targetId}: ${x.message}` })); return json({ ok: results.every(x => x.status !== "failed"), diagnostics });
     }
     if (pathname === "/api/vault/status" && request.method === "GET") {
-      const [vault, scope] = await Promise.all([getVault(), resolveScope(options.storeRoot, machineId)]);
+      const [vault, scope] = await Promise.all([getVault(), resolveScope(options.storeRoot, options.localMachine ?? machineId)]);
       const sharedScope = options.mode === "hub" ? await resolveScope(options.storeRoot, "shared") : scope;
-      const allScopes = options.mode === "hub" ? [sharedScope, ...await Promise.all((options.hub?.listPeers?.() ?? []).map(peer => resolveScope(options.storeRoot, peer.machine_id)))] : [scope];
+      const allScopes = options.mode === "hub" ? [scope, sharedScope, ...await Promise.all((options.hub?.listPeers?.() ?? []).map(peer => resolveScope(options.storeRoot, peer.machine_id)))] : [scope];
       const configured = [...new Map(allScopes.flatMap(machineScope => Object.entries(machineScope.mcps).filter(([, item]) => item.config.url && item.config.oauth).map(([mcpId, item]) => [mcpId, { mcpId, mode: "oauth", config: item.config }] as const))).values()];
       if (!vault) return json({ unlocked: false, revision: "empty", secrets: [], oauth: configured.map(({ mcpId, mode }) => ({ mcpId, connected: false, mode })) });
       const secrets = vault.revision === "empty" ? [] : await Effect.runPromise(vault.api.listSecretNames());
@@ -490,16 +521,16 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     if (authMcp && request.method === "POST") {
       const id = decodeURIComponent(authMcp[1]!); if (!ID_PATTERN.test(id)) return json({ message: "Invalid MCP id" }, 400);
       const authBody = await request.json().catch(() => ({})) as { machineId?: unknown };
-      const sharedScope = await resolveScope(options.storeRoot, "shared");
-      let mcp = sharedScope.mcps[id]?.config;
+      const localMachine = options.localMachine ?? machineId;
+      const peers = options.hub?.listPeers?.() ?? [];
+      const selected = typeof authBody.machineId === "string" ? authBody.machineId : undefined;
+      if (selected && (!ID_PATTERN.test(selected) || (selected !== localMachine && !peers.some(peer => peer.machine_id === selected)))) return json({ message: "Invalid machine id" }, 400);
+      const preferredMachine = selected ?? localMachine;
+      const preferredScope = await resolveScope(options.storeRoot, preferredMachine);
+      let mcp = preferredScope.mcps[id]?.config;
+      if (!mcp?.url || !mcp.oauth || mcp.transport === "stdio") mcp = undefined;
       if (!mcp?.url || !mcp.oauth) {
-        const peers = options.hub?.listPeers?.() ?? [];
-        const selected = typeof authBody.machineId === "string" ? authBody.machineId : undefined;
-        if (selected && (!ID_PATTERN.test(selected) || !peers.some(peer => peer.machine_id === selected))) return json({ message: "Invalid machine id" }, 400);
-        if (selected) { const peerScope = await resolveScope(options.storeRoot, selected); mcp = peerScope.mcps[id]?.config; }
-        else {
-          for (const peer of peers) { const peerScope = await resolveScope(options.storeRoot, peer.machine_id); if (peerScope.mcps[id]) { return json({ mode: "native-fallback", instructions: `Run \`trousse auth ${id} --machine ${peer.machine_id}\` on peer ${peer.machine_id} to complete OAuth.` }); } }
-        }
+        for (const peer of peers) { if (peer.machine_id === preferredMachine) continue; const peerScope = await resolveScope(options.storeRoot, peer.machine_id); const candidate = peerScope.mcps[id]?.config; if (candidate?.url && candidate.oauth && candidate.transport !== "stdio") { mcp = candidate; break; } }
       }
       if (!mcp?.url || !mcp.oauth) return json({ mode: "native-fallback", instructions: "Configure native MCP authentication." });
       if (options.mode === "hub" && !["localhost", "127.0.0.1", "[::1]"].includes(new URL(options.publicOrigin ?? request.url).hostname)) return json({ mode: "native-fallback", instructions: `Run \`trousse auth ${id} --machine ${typeof authBody.machineId === "string" ? authBody.machineId : machineId}\` on a local machine (or connect via localhost) so the OAuth redirect can reach the local loopback callback.` });
@@ -509,9 +540,10 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       if (oauthFlows.size >= 8) { const oldest = oauthFlows.keys().next().value; if (oldest) oauthFlows.get(oldest)?.controller.abort(); }
       let resolveUrl!: (value: string) => void; const urlReady = new Promise<string>((resolve) => { resolveUrl = resolve; });
       const controller = new AbortController();
-      const flow = authorizeOAuth(id, resourceUrl, vault, { signal: controller.signal, openAuthorizationUrl: async url => { resolveUrl(url); } });
+      const lockedVault: VaultApi = { ...vault, setOAuthToken: (mcpId, token) => Effect.tryPromise({ try: () => withWriteLock(async () => { await Effect.runPromise(vault.setOAuthToken(mcpId, token)); if (options.hub?.broadcastVaultUpdated) await options.hub.broadcastVaultUpdated(); else await broadcast(); }), catch: () => new VaultLockedError({ message: "Vault operation failed" }) }) };
+      const flow = authorizeOAuth(id, resourceUrl, lockedVault, { signal: controller.signal, openAuthorizationUrl: async url => { resolveUrl(url); } });
       const record = { flow, controller }; oauthFlows.set(id, record);
-      void flow.then(async () => { if (oauthFlows.get(id) === record) oauthFlows.delete(id); if (options.hub?.broadcastVaultUpdated) await options.hub.broadcastVaultUpdated(); else await broadcast(); }, () => { if (oauthFlows.get(id) === record) oauthFlows.delete(id); });
+      void flow.then(() => { if (oauthFlows.get(id) === record) oauthFlows.delete(id); }, () => { if (oauthFlows.get(id) === record) oauthFlows.delete(id); });
       const outcome = await Promise.race([urlReady.then(url => ({ kind: "url" as const, url })), flow.then(result => ({ kind: "done" as const, result }))]);
       if (outcome.kind === "url") return json({ mode: "oauth", url: outcome.url });
       return json("status" in outcome.result ? { mode: "native-fallback", instructions: outcome.result.hints.join(" ") } : { mode: "native-fallback", instructions: "OAuth flow did not start" });
@@ -544,6 +576,7 @@ const thisEvents = (request: Request, subscribe: (listener: (event: unknown) => 
 };
 
 export const startLocalUiServer = async (options: UiServerOptions): Promise<ReturnType<typeof Bun.serve>> => {
+  await recoverPendingUiTransactions(options.stateDir, options.storeRoot);
   const hostname = options.mode === "hub" ? options.hostname ?? "0.0.0.0" : "127.0.0.1";
   const handler = createUiHandler(options);
   const server = Bun.serve({ hostname, port: options.port ?? 3141, idleTimeout: 255, fetch: async (request, serverRef) => {

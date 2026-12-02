@@ -12,7 +12,7 @@ import type { ServerWebSocket } from "bun";
 
 interface PeerSocketData { machineId: string; }
 type HubServerRef = { port?: number; requestIP: (request: Request) => { address: string } | null };
-interface PendingRpc { resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout>; ws: ServerWebSocket<PeerSocketData>; }
+interface PendingRpc { resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout>; ws: ServerWebSocket<PeerSocketData>; method: "plan" | "apply" | "rollback" | "doctor"; }
 class AsyncMutex {
   private tail: Promise<void> = Promise.resolve();
   async run<A>(fn: () => Promise<A>): Promise<A> {
@@ -64,6 +64,14 @@ const sessionCookie = (token: string, secure: boolean): string => `trousse_sessi
 const bearer = (request: Request): string | null => {
   const header = request.headers.get("authorization");
   return header?.startsWith("Bearer ") ? header.slice(7) : null;
+};
+export const isValidPeerRpcResult = (method: "plan" | "apply" | "rollback" | "doctor", result: unknown): boolean => {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const value = result as Record<string, unknown>;
+  if (method === "plan") return typeof value.planDigest === "string" && Array.isArray(value.actions);
+  if (method === "apply") return typeof value.applicationId === "string" && value.applicationId.trim().length > 0 && isValidPeerRpcResult("plan", value.plan);
+  if (method === "rollback") return value.rolledBack === true;
+  return typeof value.ok === "boolean" && Array.isArray(value.findings);
 };
 
 export const startHubServer = async (options: HubServerOptions): Promise<HubServer> => {
@@ -163,7 +171,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
     const requestId = randomUUID();
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => { rpc.delete(requestId); reject(new Error("rpc timeout")); }, options.rpcTimeoutMs ?? 30_000);
-      rpc.set(requestId, { resolve, reject, timer, ws: socket });
+      rpc.set(requestId, { resolve, reject, timer, ws: socket, method });
       try {
         if (socket.send(JSON.stringify({ type: "rpc_request", requestId, method, ...(input === undefined ? {} : { input }) })) === 0) {
           clearTimeout(timer); rpc.delete(requestId); reject(new Error("RPC send dropped"));
@@ -381,13 +389,10 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         try { result = await invokePeerRpc(machineId, body.method as "plan" | "apply" | "rollback" | "doctor", body.input); }
         catch (error) { const message = error instanceof Error ? error.message : ""; return json({ code: message.includes("timeout") ? "rpc_timeout" : message.includes("offline") || message.includes("disconnected") ? "peer_offline" : "peer_error", error: message.includes("timeout") ? "Peer request timed out" : message.includes("offline") || message.includes("disconnected") ? "Peer is unavailable" : "Peer request failed" }, message.includes("timeout") ? 504 : message.includes("offline") || message.includes("disconnected") ? 409 : 502); }
         const envelope = result as { ok?: boolean; error?: string };
-        if (envelope.ok === false) return json({ code: envelope.error?.startsWith("stale_plan:") ? "stale_plan" : envelope.error?.startsWith("invalid_input:") ? "invalid_input" : "peer_error", error: envelope.error?.startsWith("stale_plan:") ? "Plan changed; review it before applying" : envelope.error?.startsWith("invalid_input:") ? "Invalid peer request" : "Peer request failed" }, envelope.error?.startsWith("stale_plan:") ? 409 : envelope.error?.startsWith("invalid_input:") ? 400 : 502);
+        if (envelope.ok === false) return json({ code: envelope.error === "invalid_peer_response" ? "malformed_peer_response" : envelope.error?.startsWith("stale_plan:") ? "stale_plan" : envelope.error?.startsWith("invalid_input:") ? "invalid_input" : "peer_error", error: envelope.error === "invalid_peer_response" ? "malformed peer response" : envelope.error?.startsWith("stale_plan:") ? "Plan changed; review it before applying" : envelope.error?.startsWith("invalid_input:") ? "Invalid peer request" : "Peer request failed" }, envelope.error === "invalid_peer_response" ? 502 : envelope.error?.startsWith("stale_plan:") ? 409 : envelope.error?.startsWith("invalid_input:") ? 400 : 502);
         const payload = envelope && typeof envelope === "object" ? envelope as { result?: unknown } : {};
         const value = payload.result;
-        const valid = body.method === "plan" ? Boolean(value && typeof value === "object" && !Array.isArray(value) && typeof (value as any).planDigest === "string" && Array.isArray((value as any).actions))
-          : body.method === "apply" ? Boolean(value && typeof value === "object" && !Array.isArray(value) && typeof (value as any).applicationId === "string" && (value as any).applicationId.trim())
-          : body.method === "rollback" ? Boolean(value && typeof value === "object" && !Array.isArray(value))
-          : Array.isArray(value);
+        const valid = isValidPeerRpcResult(body.method as "plan" | "apply" | "rollback" | "doctor", value);
         if (envelope.ok !== true || !valid) return json({ error: "malformed peer response", code: "malformed_peer_response" }, 502);
         return json(result);
       }
@@ -424,7 +429,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
           }
           else if (parsed.type === "heartbeat") { db.setPeerState(socket.data.machineId, { online: true, appliedRevision: parsed.revision, driftSummary: parsed.driftSummary }); publishEvent({ type: "peer_updated", machineId: socket.data.machineId, online: true, revision: parsed.revision }); socket.send(JSON.stringify({ type: "pong", at: new Date().toISOString() })); }
           else {
-            const pending = rpc.get(parsed.requestId); if (pending?.ws === socket) { clearTimeout(pending.timer); rpc.delete(parsed.requestId); pending.resolve(parsed.ok ? { ok: true, result: parsed.result } : { ok: false, error: parsed.error }); }
+            const pending = rpc.get(parsed.requestId); if (pending?.ws === socket) { clearTimeout(pending.timer); rpc.delete(parsed.requestId); pending.resolve(parsed.ok && isValidPeerRpcResult(pending.method, parsed.result) ? { ok: true, result: parsed.result } : parsed.ok ? { ok: false, error: "invalid_peer_response" } : { ok: false, error: parsed.error }); }
           }
         } catch { socket.close(1008, "invalid message"); }
       },

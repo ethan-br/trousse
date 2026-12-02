@@ -1,4 +1,5 @@
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { Effect } from "effect";
 import { atomicWriteFile, computeStoreRevision, containRoot, isPortableRelativePath, MachineId } from "@trousse/core";
@@ -51,13 +52,13 @@ export class HubPeerClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private revision = "";
   private installTail: Promise<void> = Promise.resolve();
-  private readonly socketReadiness = new WeakMap<WebSocket, { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void }>();
+  private readonly socketReadiness = new WeakMap<WebSocket, { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void; ready: boolean; failed: boolean }>();
   private installFailure: Error | null = null;
   private vaultWriteTail: Promise<void> = Promise.resolve();
   private readonly activeTasks = new Set<Promise<void>>();
   constructor(readonly options: HubPeerClientOptions) {}
 
-  private newReadiness(socket: WebSocket): Promise<void> { let resolve!: () => void; let reject!: (error: Error) => void; const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; }); promise.catch(() => {}); this.socketReadiness.set(socket, { promise, resolve, reject }); return promise; }
+  private newReadiness(socket: WebSocket): Promise<void> { let resolve!: () => void; let reject!: (error: Error) => void; const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; }); promise.catch(() => {}); this.socketReadiness.set(socket, { promise, resolve, reject, ready: false, failed: false }); return promise; }
   private runCacheTask<A>(fn: () => Promise<A>): Promise<A> { let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; }); const previous = this.installTail; this.installTail = previous.then(() => gate); return previous.then(fn).finally(release); }
   private async withVaultWriteLock<A>(fn: () => Promise<A>): Promise<A> {
     const previous = this.vaultWriteTail; let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; }); this.vaultWriteTail = previous.then(() => gate); await previous;
@@ -75,6 +76,9 @@ export class HubPeerClient {
   async pullSnapshot(): Promise<{ revision: string; conflicts: readonly string[]; syncedAt: string }> { return this.runCacheTask(() => this.pullSnapshotUnlocked()); }
   private async pullSnapshotUnlocked(): Promise<{ revision: string; conflicts: readonly string[]; syncedAt: string }> {
     try {
+      const vaultPath = path.join(this.options.cachePath, "vault", "vault.enc.json");
+      let vaultFingerprint: string | null = null;
+      try { vaultFingerprint = createHash("sha256").update(await fs.readFile(vaultPath)).digest("hex"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
       const response = await this.request(`/api/sync/snapshot?machine=${encodeURIComponent(this.options.machineId)}`);
       if (!response.ok) throw new Error(`hub snapshot failed (${response.status})`);
       const snapshot = decodeSnapshot(await response.json());
@@ -101,11 +105,14 @@ export class HubPeerClient {
       const vault = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(vault);
       await this.withVaultWriteLock(() => withVaultLock(vault, async () => {
         if (this.controller.signal.aborted) throw this.controller.signal.reason ?? new Error("peer stopped");
+        let currentBytes: Buffer | null = null; try { currentBytes = await fs.readFile(vault); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        const currentFingerprint = currentBytes === null ? null : createHash("sha256").update(currentBytes).digest("hex");
+        if (currentFingerprint !== vaultFingerprint) return;
+        let incoming: { revision?: number; vaultId?: string } = {};
+        let current: { revision?: number; vaultId?: string } = {};
+        try { if (snapshot.vault !== undefined) incoming = JSON.parse(snapshot.vault) as typeof incoming; } catch {}
+        try { if (currentBytes !== null) current = JSON.parse(currentBytes.toString("utf8")) as typeof current; } catch {}
         if (snapshot.vault !== undefined) {
-          let incoming: { revision?: number; vaultId?: string } = {};
-          let current: { revision?: number; vaultId?: string } = {};
-          try { incoming = JSON.parse(snapshot.vault) as typeof incoming; } catch {}
-          try { current = JSON.parse(await fs.readFile(vault, "utf8")) as typeof current; } catch {}
           if (!(incoming.vaultId && incoming.vaultId === current.vaultId && typeof incoming.revision === "number" && typeof current.revision === "number" && current.revision > incoming.revision)) await atomicWriteFile(vault, snapshot.vault, 0o600);
         } else await fs.rm(vault, { force: true });
       }));
@@ -211,32 +218,38 @@ export class HubPeerClient {
       this.heartbeat = setInterval(() => socket.send(JSON.stringify({ type: "heartbeat", revision: this.revision })), this.options.heartbeatMs ?? 15_000);
     };
     socket.onmessage = (event) => { const task = this.handleMessage(String(event.data), socket).finally(() => this.activeTasks.delete(task)); this.activeTasks.add(task); };
-    socket.onclose = () => { if (this.heartbeat) clearInterval(this.heartbeat); this.heartbeat = null; if (this.socket === socket) this.socket = null; this.socketReadiness.get(socket)?.reject(new Error("peer connection closed before snapshot readiness")); if (!this.stopped) this.reconnectTimer = setTimeout(() => this.connect(), 1_000); };
+    socket.onclose = () => { if (this.heartbeat) clearInterval(this.heartbeat); this.heartbeat = null; if (this.socket === socket) this.socket = null; const readiness = this.socketReadiness.get(socket); if (readiness) readiness.failed = true; readiness?.reject(new Error("peer connection closed before snapshot readiness")); if (!this.stopped) this.reconnectTimer = setTimeout(() => this.connect(), 1_000); };
     socket.onerror = () => socket.close();
   }
   private async handleMessage(raw: string, socket: WebSocket): Promise<void> {
     try {
       if (this.socket !== socket) return;
       const message = decodeHubMessage(JSON.parse(raw));
-      if (message.type === "welcome") { this.revision = message.revision; const ready = this.socketReadiness.get(socket); try { await this.pullSnapshot(); if (this.stopped || this.socket !== socket) throw new Error("peer stopped"); ready?.resolve(); } catch (error) { ready?.reject(error instanceof Error ? error : new Error("snapshot installation failed")); socket.close(1011, "snapshot installation failed"); throw error; } }
+      if (message.type === "welcome") { this.revision = message.revision; const ready = this.socketReadiness.get(socket); try { await this.pullSnapshot(); if (this.stopped || this.socket !== socket) throw new Error("peer stopped"); if (ready) ready.ready = true; ready?.resolve(); } catch (error) { if (ready) ready.failed = true; ready?.reject(error instanceof Error ? error : new Error("snapshot installation failed")); socket.close(1011, "snapshot installation failed"); throw error; } }
       else if (message.type === "store_updated") { this.options.onStoreUpdated?.(message.revision); await this.pullSnapshot(); }
       else if (message.type === "rpc_request") {
         if (this.stopped) { try { socket.send(JSON.stringify({ type: "rpc_result", requestId: message.requestId, ok: false, error: "peer_stopped: peer is shutting down" })); } catch {} return; }
         await (this.socketReadiness.get(socket)?.promise ?? Promise.reject(new Error("peer socket is not ready")));
-        if (this.installFailure) throw this.installFailure;
-        if (this.stopped) return;
         const handler = this.options.onRpc?.[message.method];
         try {
           if (!handler) throw new Error(`no handler registered for ${message.method}`);
-          const result = await this.runCacheTask(() => handler(message.input));
+          const result = await this.runCacheTask(async () => {
+            const state = this.socketReadiness.get(socket);
+            if (this.stopped || this.socket !== socket || !state?.ready || state.failed || this.installFailure) {
+              if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "rpc_result", requestId: message.requestId, ok: false, error: "peer not ready" }));
+              throw new Error("peer not ready");
+            }
+            return handler(message.input);
+          });
           socket.send(JSON.stringify({ type: "rpc_result", requestId: message.requestId, ok: true, result }));
         } catch (error) {
           const tagged = error as { code?: string; _tag?: string; message?: string };
+          if (tagged?.message === "peer not ready") return;
           const code = tagged?.code === "invalid_input" ? "invalid_input" : tagged?._tag === "ConflictError" || (tagged?.message ?? "").toLowerCase().includes("plan changed") ? "stale_plan" : "peer_error";
           socket.send(JSON.stringify({ type: "rpc_result", requestId: message.requestId, ok: false, error: `${code}: remote operation failed` }));
         }
       }
-    } catch { socket.close(1008, "invalid hub message"); }
+      } catch { socket.close(1008, "invalid hub message"); }
   }
 }
 

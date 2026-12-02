@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { applyPlan, atomicWriteFile, containRoot, planMachine, rollbackApplication, runDoctor, StorageError, type EngineContext } from "@trousse/core";
-import { acquireFileLock, startHttpProxy, takeCommittedOAuthEnvelope, withVaultLock, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
+import { acquireFileLock, startHttpProxy, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
 import type { RefreshLease } from "@trousse/proxy";
 import { HubPeerClient, type HubPeerClientOptions } from "@trousse/sync";
 import { Effect } from "effect";
@@ -109,23 +109,23 @@ export const createHubRefreshLease = (client: HubPeerClient, vault?: VaultApi): 
   withLease: (mcpId, fn) => client.withOAuthRefreshLease(mcpId, async lease => fn({
     signal: lease.signal,
     beforeRefresh: async () => {},
-    afterCommit: async () => {
+    afterCommit: async (envelopeJson) => {
+      if (!envelopeJson) return;
       const vaultPath = path.join(client.options.cachePath, "vault", "vault.enc.json");
       if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
-      const contents = (vault ? takeCommittedOAuthEnvelope(vault, mcpId) : undefined) ?? await withVaultLock(vaultPath, async () => fs.readFile(vaultPath, "utf8"));
-      if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
-      try { await lease.commitVault(contents); }
+      try { await lease.commitVault(envelopeJson); }
       catch (error) {
         if (!vault || !(error instanceof Error) || !error.message.includes("(409)")) throw error;
         const refreshed = await Effect.runPromise(vault.getOAuthToken(mcpId));
         if (!refreshed) throw error;
-        const authoritative = await client.pullVaultState();
+        const authoritative = await client.pullVaultState(lease.signal);
         const guard = await containRoot(client.options.cachePath);
         await guard.assertContained(vaultPath);
-        await withVaultLock(vaultPath, async () => { if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost"); if (authoritative.envelope === null) await fs.rm(vaultPath, { force: true }); else await atomicWriteFile(vaultPath, authoritative.envelope, 0o600); });
-        await Effect.runPromise(vault.setOAuthToken(mcpId, refreshed));
-        const retryEnvelope = takeCommittedOAuthEnvelope(vault, mcpId) ?? await withVaultLock(vaultPath, async () => fs.readFile(vaultPath, "utf8"));
-        await lease.commitVault(retryEnvelope, authoritative.revision);
+        if (!vault.commitOAuthTokenFromEnvelope) throw error;
+        await vault.commitOAuthTokenFromEnvelope(mcpId, refreshed, authoritative.envelope, async retryEnvelope => {
+          if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
+          await lease.commitVault(retryEnvelope, authoritative.revision);
+        });
       }
     },
   })),

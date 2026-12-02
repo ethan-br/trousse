@@ -9,7 +9,7 @@ import {
   importBundle, importFromFleet, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
   resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, containRoot, type EngineContext,
 } from "@trousse/core";
-import { TrousseDaemon, createUiHandler, generateServiceManifest, protectWindowsState, startLocalUiServer } from "@trousse/daemon";
+import { TrousseDaemon, createUiHandler, generateServiceManifest, protectWindowsState, recoverPendingUiTransactions, startLocalUiServer } from "@trousse/daemon";
 import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService } from "@trousse/proxy";
 import { HubDatabase, joinHub, startHubServer, type HubFallbackContext } from "@trousse/sync";
 
@@ -271,6 +271,7 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
       sessionValid: token => hubContext?.sessionValid(token) ?? false,
     };
     const uiHandler = createUiHandler({ storeRoot, stateDir, machineId, mode: "hub", hostname: host, publicOrigin, hub: hubProxy });
+    await recoverPendingUiTransactions(stateDir, storeRoot);
     const hub = await startHubServer({ storeRoot, dbPath, hostname: host, port: port || 0, ownerPassphrase: passphrase, trustLocalhost: args.options["trust-localhost"] === true, publicOrigin, publicUrl: value(args, "public-url", "") || undefined, trustProxy: args.options["trust-proxy"] === true, fallbackHandler: (request, ctx) => { hubContext = ctx; return uiHandler(request); } });
     print(args, { url: `http://${host}:${hub.server.port}`, dbPath }); await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); hub.close(); return true;
   }

@@ -1,14 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, mkdir, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile, readFile, readdir, chmod, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { computeStoreRevision } from "@trousse/core";
-import { startLocalUiServer } from "../src/ui-server";
+import { computeStoreRevision, snapshotPath } from "@trousse/core";
+import { recoverPendingUiTransactions, startLocalUiServer } from "../src/ui-server";
 
 describe("local UI server", () => {
   test("redacts inline credentials, preserves redacted edits, and routes encoded machine scopes", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-redaction-")); const storeRoot = path.join(dir, "store"); await mkdir(path.join(storeRoot, "shared"), { recursive: true });
-    const manifestPath = path.join(storeRoot, "shared", "config.json"); const source = { mcps: { private: { url: "https://example.test/mcp", headers: { Authorization: "Bearer inline-secret", "X-Mode": "safe" }, env: { API_SECRET: "env-secret", MODE: "safe" }, args: ["--token", "argv-secret", "--mode=safe"] }, overridden: { url: "https://example.test/mcp?api_key=url-secret", overrides: { codex: { args: ["--api-key=override-secret"] } } }, genericquery: { url: "https://example.test/mcp?x=ghp_abcdefghijklmno1234567890", args: ["--client-secret", "abc"], overrides: { codex: { oauth: { resource: "https://example.test/resource?access_token=resource-secret" } } } } } };
+    const manifestPath = path.join(storeRoot, "shared", "config.json"); const source = { mcps: { private: { url: "https://example.test/mcp", headers: { Authorization: "Bearer inline-secret", "X-Mode": "safe" }, env: { API_SECRET: "env-secret", MODE: "safe" }, args: ["--token", "argv-secret", "--mode=safe"] }, overridden: { url: "https://example.test/mcp?api_key=url-secret", overrides: { codex: { args: ["--api-key=override-secret"] } } }, genericquery: { url: "https://example.test/mcp?x=ghp_abcdefghijklmno1234567890", args: ["--client-secret", "abc", "--mode=safe"], overrides: { codex: { oauth: { resource: "https://example.test/resource?access_token=resource-secret" } } } } } };
     await writeFile(manifestPath, JSON.stringify(source));
     const server = await startLocalUiServer({ storeRoot, stateDir: path.join(dir, "state"), machineId: "test", port: 0, webAssets: { "/index.html": { contentType: "text/html", base64: "", cacheControl: "no-cache" } } }); const origin = `http://127.0.0.1:${server.port}`;
     try {
@@ -18,8 +18,14 @@ describe("local UI server", () => {
       const update = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: inventory.scopes.shared, expectedRevision: inventory.revision }) }); if (update.status !== 200) throw new Error(`redacted round-trip failed (${update.status}): ${await update.text()}`); expect(update.status).toBe(200);
       const stored = await readFile(manifestPath, "utf8"); expect(stored).toContain("inline-secret"); expect(stored).toContain("env-secret");
       expect(stored).toContain("argv-secret"); expect(stored).toContain("url-secret"); expect(stored).toContain("override-secret"); expect(stored).toContain("abcdefghijklmno"); expect(stored).toContain("resource-secret"); expect(stored).toContain("abc");
+      const edited = structuredClone(inventory.scopes.shared) as { mcps: Record<string, { args?: string[] }> };
+      edited.mcps.genericquery!.args![2] = "--mode=edited";
+      const latestRevision = (await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string }).revision;
+      const editedResponse = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: edited, expectedRevision: latestRevision }) });
+      expect(editedResponse.status).toBe(200); const editedStored = await readFile(manifestPath, "utf8"); expect(editedStored).toContain("--client-secret"); expect(editedStored).toContain("--mode=edited"); expect(editedStored).toContain("abc");
       const rejected = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: { mcps: { leaked: { url: "https://example.test/mcp", headers: { Authorization: "Bearer new-secret" } } } }, expectedRevision: (await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string }).revision }) }); expect(rejected.status).toBe(400); expect(await rejected.text()).not.toContain("new-secret");
       const exported = await fetch(`${origin}/api/bundle/export`, { headers: { cookie } }); const bundle = await exported.json() as { files: { path: string; data: string }[] }; const exportedShared = JSON.parse(Buffer.from(bundle.files.find(file => file.path === "shared/config.json")!.data, "base64").toString()); expect(JSON.stringify(exportedShared)).not.toContain("abcdefghijklmno"); expect(JSON.stringify(exportedShared)).not.toContain("resource-secret");
+      const imported = await fetch(`${origin}/api/bundle/import`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ bundle, overwrite: true }) }); if (imported.status !== 200) throw new Error(`sanitized bundle import failed (${imported.status}): ${await imported.text()}`); expect(imported.status).toBe(200);
       const badBundle = structuredClone(bundle); const sharedFile = badBundle.files.find(file => file.path === "shared/config.json")!; const leaked = JSON.parse(Buffer.from(sharedFile.data, "base64").toString()); leaked.mcps.genericquery.overrides.codex.oauth.resource = "https://example.test/resource?access_token=import-secret"; sharedFile.data = Buffer.from(JSON.stringify(leaked)).toString("base64");
       const importedBad = await fetch(`${origin}/api/bundle/import`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ bundle: badBundle }) }); expect(importedBad.status).toBe(400);
       const encodedScope = await fetch(`${origin}/api/scopes/machine%3Alaptop`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: {}, expectedRevision: (await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string }).revision }) }); expect(encodedScope.status).toBe(200);
@@ -80,7 +86,7 @@ describe("local UI server", () => {
       const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
       const revision = (await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string }).revision;
       const failed = await fetch(`${origin}/api/scopes/shared/skills/sample`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ spec: { enabled: true, path: "shared/custom/sample" }, markdown: nextMarkdown, expectedRevision: revision }) });
-      expect(failed.status).toBe(400); expect(await readFile(path.join(skillDir, "SKILL.md"), "utf8")).toBe(priorMarkdown); expect(await readFile(manifestFile, "utf8")).toBe(priorManifest); expect(writes).toBe(4);
+      expect(failed.status).toBe(400); expect(await readFile(path.join(skillDir, "SKILL.md"), "utf8")).toBe(priorMarkdown); expect(await readFile(manifestFile, "utf8")).toBe(priorManifest); expect(writes).toBe(2);
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 
@@ -93,21 +99,33 @@ describe("local UI server", () => {
     try {
       const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
       const failed = await fetch(`${origin}/api/skills/import-folder`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ scope: "shared", path: source, id: "sample" }) });
-      expect(failed.status).toBe(400); expect(await readFile(path.join(destination, "SKILL.md"), "utf8")).toBe(priorMarkdown); expect(await readFile(path.join(destination, "kept.txt"), "utf8")).toBe("keep"); expect(await readFile(manifestFile, "utf8")).toBe(priorManifest); expect(writes).toBe(4);
+      expect(failed.status).toBe(400); expect(await readFile(path.join(destination, "SKILL.md"), "utf8")).toBe(priorMarkdown); expect(await readFile(path.join(destination, "kept.txt"), "utf8")).toBe("keep"); expect(await readFile(manifestFile, "utf8")).toBe(priorManifest); expect(writes).toBe(2);
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 
-  test("recovers a pending skill transaction before serving a read", async () => {
+  test("recovers an interrupted folder import before the first request", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-journal-recovery-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state"); const treePath = path.join(storeRoot, "shared", "skills", "sample"); const manifestPath = path.join(storeRoot, "shared", "config.json");
     const beforeMarkdown = "---\nname: sample\ndescription: Before.\n---\n# Before\n"; const afterMarkdown = "---\nname: sample\ndescription: After.\n---\n# After\n"; const beforeManifest = JSON.stringify({ skills: { sample: { enabled: true } } });
-    await mkdir(treePath, { recursive: true }); await mkdir(path.join(stateDir, "ui-tx"), { recursive: true }); await writeFile(path.join(treePath, "SKILL.md"), afterMarkdown); await writeFile(manifestPath, JSON.stringify({ skills: { sample: { enabled: false } } }));
-    await writeFile(path.join(stateDir, "ui-tx", "0123456789abcdef01234567.json"), JSON.stringify({ treePath, treeExisted: true, files: [{ relative: "SKILL.md", data: Buffer.from(beforeMarkdown).toString("base64") }], manifestPath, manifest: Buffer.from(beforeManifest).toString("base64") }));
+    await mkdir(treePath, { recursive: true }); await writeFile(path.join(treePath, "SKILL.md"), beforeMarkdown); await chmod(path.join(treePath, "SKILL.md"), 0o640); await writeFile(path.join(treePath, "extra.txt"), "old file"); await mkdir(path.join(treePath, "empty")); await writeFile(manifestPath, beforeManifest);
+    const tree = await snapshotPath(treePath); const manifest = await snapshotPath(manifestPath);
+    await mkdir(path.join(stateDir, "ui-tx"), { recursive: true }); await writeFile(path.join(treePath, "SKILL.md"), afterMarkdown); await writeFile(manifestPath, JSON.stringify({ skills: { sample: { enabled: false } } }));
+    await writeFile(path.join(stateDir, "ui-tx", "0123456789abcdef01234567.json"), JSON.stringify({ treePath, tree, manifestPath, manifest }));
     const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
     try {
       const authResponse = await fetch(`${origin}/api/auth/me`); const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
-      const loaded = await fetch(`${origin}/api/skills/shared/sample`, { headers: { cookie } }); expect((await loaded.json() as { skillMd: string }).skillMd).toBe(beforeMarkdown); expect(await readFile(manifestPath, "utf8")).toBe(beforeManifest);
+      expect(await readFile(path.join(treePath, "SKILL.md"), "utf8")).toBe(beforeMarkdown); expect((await stat(path.join(treePath, "SKILL.md"))).mode & 0o777).toBe(0o640); expect(await readFile(path.join(treePath, "extra.txt"), "utf8")).toBe("old file"); expect(await readFile(manifestPath, "utf8")).toBe(beforeManifest); expect(await readdir(path.join(treePath, "empty"))).toEqual([]);
+      const loaded = await fetch(`${origin}/api/skills/shared/sample`, { headers: { cookie } }); expect((await loaded.json() as { skillMd: string }).skillMd).toBe(beforeMarkdown);
       expect(await Bun.file(path.join(stateDir, "ui-tx", "0123456789abcdef01234567.json")).exists()).toBe(false);
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("retains a UI transaction journal when rollback fails", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-journal-failure-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
+    const treePath = path.join(storeRoot, "shared", "skills", "sample"); const manifestPath = path.join(storeRoot, "shared", "config.json"); const journal = path.join(stateDir, "ui-tx", "abcdef0123456789abcdef01.json");
+    await mkdir(path.dirname(treePath), { recursive: true }); await mkdir(path.dirname(journal), { recursive: true }); await writeFile(manifestPath, "{}");
+    await writeFile(journal, JSON.stringify({ treePath, tree: { kind: "dir", files: {}, dirs: ["../escape"] }, manifestPath, manifest: await snapshotPath(manifestPath) }));
+    try { await expect(recoverPendingUiTransactions(stateDir, storeRoot)).rejects.toThrow(); expect(await Bun.file(journal).exists()).toBe(true); }
+    finally { await rm(dir, { recursive: true, force: true }); }
   });
 
   test("serializes skill reads behind the complete skill save", async () => {
@@ -135,11 +153,12 @@ describe("local UI server", () => {
       if (url.pathname === "/token") return Response.json({ access_token: "access-token", token_type: "Bearer", expires_in: 3600 });
       return new Response("not found", { status: 404 });
     } });
-    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-oauth-lock-")); const storeRoot = path.join(dir, "store"); await mkdir(path.join(storeRoot, "shared"), { recursive: true });
-    await writeFile(path.join(storeRoot, "shared", "config.json"), JSON.stringify({ mcps: { sample: { url: `http://127.0.0.1:${provider.port}/mcp`, oauth: { mode: "proxy" } } } }));
-    const server = await startLocalUiServer({ storeRoot, stateDir: path.join(dir, "state"), machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-oauth-lock-")); const storeRoot = path.join(dir, "store"); await mkdir(path.join(storeRoot, "machines", "test"), { recursive: true });
+    await writeFile(path.join(storeRoot, "machines", "test", "config.json"), JSON.stringify({ mcps: { sample: { url: `http://127.0.0.1:${provider.port}/mcp`, oauth: { mode: "proxy" } } } }));
+    const server = await startLocalUiServer({ storeRoot, stateDir: path.join(dir, "state"), machineId: "test", localMachine: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
     try {
       const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const vaultStatus = await fetch(`${origin}/api/vault/status`, { headers: { cookie } }); expect((await vaultStatus.json() as { oauth: { mcpId: string }[] }).oauth.map(item => item.mcpId)).toContain("sample");
       const flow = await fetch(`${origin}/api/auth/mcp/sample`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" }); expect(flow.status).toBe(200); const authFlow = await flow.json() as { url: string };
       const start = Date.now(); const inventory = await fetch(`${origin}/api/inventory`, { headers: { cookie } }); expect(inventory.status).toBe(200); expect(Date.now() - start).toBeLessThan(500);
       const authorize = new URL(authFlow.url); const callback = new URL(authorize.searchParams.get("redirect_uri")!); callback.searchParams.set("state", authorize.searchParams.get("state")!); callback.searchParams.set("code", "test-code"); expect((await fetch(callback)).status).toBe(200);

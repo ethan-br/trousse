@@ -12,6 +12,54 @@ import { Effect } from "effect";
 import { promises as fs } from "node:fs";
 
 describe("Hub mounted UI integration", () => {
+  test("Hub vault status includes host, shared, and every peer OAuth scope", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-all-oauth-scopes-")); const storeRoot = path.join(dir, "store");
+    for (const [scope, id] of [["shared", "shared-oauth"], ["machines/hubhost", "host-oauth"], ["machines/peer-one", "peer-oauth"]] as const) {
+      await fs.mkdir(path.join(storeRoot, scope), { recursive: true }); await fs.writeFile(path.join(storeRoot, scope, "config.json"), JSON.stringify({ mcps: { [id]: { url: "https://mcp.example/resource", oauth: { mode: "proxy" } } } }));
+    }
+    const ui = createUiHandler({ storeRoot, stateDir: path.join(dir, "state"), mode: "hub", machineId: "hubhost", localMachine: "hubhost", hub: { ownerAuthorized: () => true, invokePeerRpc: async () => ({}), broadcastStoreUpdated: async () => {}, subscribeEvents: () => () => {}, listPeers: () => [{ machine_id: "peer-one", label: "peer", revoked_at: null, last_seen_at: null, applied_revision: null, drift_summary_json: null, online: 1 }] } });
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => ui(request) ?? new Response("Not found"), websocket: { open() {}, message() {}, close() {} } });
+    try { const response = await fetch(`http://127.0.0.1:${server.port}/api/vault/status`); const oauth = (await response.json() as { oauth: { mcpId: string }[] }).oauth; expect(oauth.map(item => item.mcpId).sort()).toEqual(["host-oauth", "peer-oauth", "shared-oauth"]); }
+    finally { server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 10_000);
+
+  test("UI peer RPC routes accept daemon doctor results and reject malformed results for every method", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-ui-rpc-validation-")); const storeRoot = path.join(dir, "store"); let malformed = false;
+    const hub = { ownerAuthorized: () => true, invokePeerRpc: async (_id: string, method: "plan" | "apply" | "rollback" | "doctor") => ({ ok: true, result: malformed ? { ok: true } : method === "plan" ? { planDigest: "a".repeat(64), actions: [] } : method === "apply" ? { applicationId: "application", plan: { planDigest: "a".repeat(64), actions: [] } } : method === "rollback" ? { rolledBack: true } : { ok: true, findings: [] } }), broadcastStoreUpdated: async () => {}, subscribeEvents: () => () => {}, listPeers: () => [{ machine_id: "peer-one", label: "peer", revoked_at: null, last_seen_at: null, applied_revision: null, drift_summary_json: null, online: 1 }] };
+    const handler = createUiHandler({ storeRoot, stateDir: path.join(dir, "state"), mode: "hub", machineId: "host", hub }); const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => handler(request) ?? new Response("Not found"), websocket: { open() {}, message() {}, close() {} } }); const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const doctor = await fetch(`${origin}/api/doctor?machineId=peer-one`); expect(doctor.status).toBe(200); expect(await doctor.json()).toEqual({ diagnostics: [] });
+      const requests = [
+        () => fetch(`${origin}/api/plan`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-one" }) }),
+        () => fetch(`${origin}/api/apply`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-one", force: true }) }),
+        () => fetch(`${origin}/api/rollback`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-one", applicationId: "application" }) }),
+        () => fetch(`${origin}/api/doctor?machineId=peer-one`),
+      ];
+      malformed = true; for (const request of requests) expect((await request()).status).toBe(502);
+    } finally { server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 10_000);
+
+  test("OAuth peer selection skips a matching stdio MCP", async () => {
+    let provider!: ReturnType<typeof Bun.serve>; provider = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => {
+      const url = new URL(request.url); const issuer = `http://127.0.0.1:${provider.port}`;
+      if (url.pathname === "/mcp") return new Response("", { status: 401 });
+      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") return Response.json({ resource: `${issuer}/mcp`, authorization_servers: [issuer] });
+      if (url.pathname === "/.well-known/oauth-authorization-server") return Response.json({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, registration_endpoint: `${issuer}/register`, code_challenge_methods_supported: ["S256"] });
+      if (url.pathname === "/register") return Response.json({ client_id: "test-client" });
+      if (url.pathname === "/token") return Response.json({ access_token: "access-token", token_type: "Bearer", expires_in: 3600 });
+      return new Response("not found", { status: 404 });
+    } });
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-oauth-peer-selection-")); const storeRoot = path.join(dir, "store");
+    await fs.mkdir(path.join(storeRoot, "machines", "stdio-peer"), { recursive: true }); await fs.mkdir(path.join(storeRoot, "machines", "remote-peer"), { recursive: true });
+    await fs.writeFile(path.join(storeRoot, "machines", "stdio-peer", "config.json"), JSON.stringify({ mcps: { sample: { transport: "stdio", command: "node", oauth: { mode: "proxy" } } } }));
+    await fs.writeFile(path.join(storeRoot, "machines", "remote-peer", "config.json"), JSON.stringify({ mcps: { sample: { url: `http://127.0.0.1:${provider.port}/mcp`, oauth: { mode: "proxy" } } } }));
+    const peers = ["stdio-peer", "remote-peer"].map(machine_id => ({ machine_id, label: machine_id, revoked_at: null, last_seen_at: null, applied_revision: null, drift_summary_json: null, online: 1 }));
+    const ui = createUiHandler({ storeRoot, stateDir: path.join(dir, "state"), mode: "hub", machineId: "hubhost", localMachine: "hubhost", publicOrigin: "http://localhost", hub: { ownerAuthorized: () => true, invokePeerRpc: async () => ({}), broadcastStoreUpdated: async () => {}, subscribeEvents: () => () => {}, listPeers: () => peers } });
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => ui(request) ?? new Response("Not found"), websocket: { open() {}, message() {}, close() {} } }); const origin = `http://127.0.0.1:${server.port}`;
+    try { const response = await fetch(`${origin}/api/auth/mcp/sample`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }); expect(response.status).toBe(200); expect((await response.json() as { mode: string }).mode).toBe("oauth"); }
+    finally { server.stop(true); provider.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
   test("shows shared OAuth MCPs in vault status when the Hub has no peers", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-shared-oauth-status-")); const storeRoot = path.join(dir, "store"); await fs.mkdir(path.join(storeRoot, "shared"), { recursive: true });
     await fs.writeFile(path.join(storeRoot, "shared", "config.json"), JSON.stringify({ mcps: { sharedoauth: { url: "https://mcp.example/resource", oauth: { mode: "proxy" } } } }));
@@ -78,24 +126,26 @@ describe("Hub mounted UI integration", () => {
       await clientA.pushVault(await fs.readFile(path.join(cacheA, "vault", "vault.enc.json"), "utf8"));
       clientA.start(); clientB.start();
       for (let attempt = 0; attempt < 50 && (!hub.db.peer("peer-a")?.online || !hub.db.peer("peer-b")?.online); attempt += 1) await new Promise(resolve => setTimeout(resolve, 20));
-      let holdSnapshot = true; let captured!: () => void; const snapshotCaptured = new Promise<void>(resolve => { captured = resolve; }); let releaseSnapshot!: () => void; const snapshotGate = new Promise<void>(resolve => { releaseSnapshot = resolve; });
+      let holdSnapshot = true; let conflictCount = 0; let captured!: () => void; const snapshotCaptured = new Promise<void>(resolve => { captured = resolve; }); let releaseSnapshot!: () => void; const snapshotGate = new Promise<void>(resolve => { releaseSnapshot = resolve; });
       globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
         const response = await originalFetch(input, init);
-        if (holdSnapshot && new URL(typeof input === "string" || input instanceof URL ? input : input.url).pathname === "/api/sync/snapshot") { holdSnapshot = false; captured(); await snapshotGate; }
+        const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url); if (url.pathname === "/api/sync/vault" && init?.method === "PUT" && response.status === 409) conflictCount += 1;
+        if (holdSnapshot && url.pathname === "/api/sync/snapshot") { holdSnapshot = false; captured(); await snapshotGate; }
         return response;
       }) as typeof fetch;
-      let refreshCalls = 0;
+      let refreshCalls = 0; const hubVault = makeVaultService(path.join(storeRoot, "vault", "vault.enc.json"), key);
       const fetcher = async (_input: string | URL | Request, init?: RequestInit) => {
         refreshCalls += 1; const body = String(init?.body ?? "");
         if (!body.includes("refresh_token=refresh-old")) return new Response("stale refresh token reused", { status: 400 });
+        await Effect.runPromise(hubVault.setSecret("competing_write", "preserved"));
         return Response.json({ access_token: "access-new", refresh_token: "refresh-new", token_type: "Bearer", expires_in: 3600 });
       };
       const preRefreshSnapshot = clientA.pullSnapshot(); await snapshotCaptured;
       const refreshed = await ensureFreshToken("sample", vaultA, { lease: createHubRefreshLease(clientA, vaultA), fetcher });
       releaseSnapshot(); await preRefreshSnapshot; globalThis.fetch = originalFetch;
-      expect(refreshed.refreshToken).toBe("refresh-new"); expect(refreshCalls).toBe(1);
-      expect((await Effect.runPromise(vaultA.getOAuthToken("sample")))?.accessToken).toBe("access-new");
-      const hubVault = makeVaultService(path.join(storeRoot, "vault", "vault.enc.json"), key); expect((await Effect.runPromise(hubVault.getOAuthToken("sample")))?.accessToken).toBe("access-new");
+      expect(refreshed.refreshToken).toBe("refresh-new"); expect(refreshCalls).toBe(1); expect(conflictCount).toBeGreaterThan(0);
+      expect((await Effect.runPromise(vaultA.getOAuthToken("sample")))?.accessToken).toBe("access-new"); expect((await Effect.runPromise(vaultA.getOAuthToken("sample")))?.refreshToken).toBe("refresh-new");
+      expect((await Effect.runPromise(hubVault.getOAuthToken("sample")))?.accessToken).toBe("access-new"); expect((await Effect.runPromise(hubVault.getOAuthToken("sample")))?.refreshToken).toBe("refresh-new"); expect(await Effect.runPromise(hubVault.getSecret("competing_write"))).toBe("preserved");
       await clientB.pullSnapshot();
       const peerToken = await Effect.runPromise(vaultB.getOAuthToken("sample"));
       expect(peerToken?.accessToken).toBe("access-new"); expect(peerToken?.refreshToken).toBe("refresh-new");
