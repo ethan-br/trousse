@@ -171,4 +171,42 @@ describe("integrated CLI commands", () => {
       await rm(home, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("ui does not rewrite an existing machine.json when a new harness appears", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-ui-preserve-"));
+    const store = path.join(home, "store");
+    const state = path.join(home, "state");
+    const machinePath = path.join(state, "machine.json");
+    let proc: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await mkdir(path.join(home, ".codex", "skills"), { recursive: true });
+      await writeFile(path.join(home, ".codex", "config.toml"), "\n");
+      const init = await run(home, ["--store", store, "--state-dir", state, "--config-dir", home, "init"]);
+      expect(init.exitCode).toBe(0);
+      await mkdir(path.join(home, ".cursor"), { recursive: true });
+      await writeFile(path.join(home, ".cursor", "mcp.json"), "{}\n");
+      const before = await readFile(machinePath, "utf8");
+      expect(before).not.toContain("cursor");
+      const child = Bun.spawn([process.execPath, cli, "--store", store, "--state-dir", state, "--config-dir", home, "ui", "--port", "0"], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
+      proc = child;
+      const reader = child.stdout.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const deadline = Date.now() + 15_000;
+      while (!buffer.includes("\n") && Date.now() < deadline) {
+        const next = await Promise.race([
+          reader.read(),
+          new Promise<{ done: true; value?: undefined }>((resolve) => { setTimeout(() => resolve({ done: true }), Math.max(1, deadline - Date.now())); }),
+        ]);
+        if (next.done || next.value === undefined) break;
+        buffer += decoder.decode(next.value, { stream: true });
+      }
+      expect(buffer).toMatch(/http:\/\/127\.0\.0\.1:\d+/);
+      expect(await readFile(machinePath, "utf8")).toBe(before);
+    } finally {
+      proc?.kill("SIGTERM");
+      await proc?.exited;
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

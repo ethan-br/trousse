@@ -165,6 +165,28 @@ describe("keychain and stdio", () => {
       await expect(denied.setVaultKey(key)).rejects.toBeInstanceOf(StorageError);
       await expect(fs.access(path.join(deniedDir, "vault.key"))).rejects.toThrow();
       await expect(fs.access(path.join(deniedDir, "vault.key.backend"))).rejects.toThrow();
+      for (const sample of [
+        { stderr: "org.freedesktop.DBus.Error.InvalidArgs: Object not found", fallback: false },
+        { stderr: "GDBus.Error:org.freedesktop.DBus.Error.Spawn.ChildExited: Process org.freedesktop.secrets exited with status 1", fallback: true },
+        { stderr: "The session does not exist", fallback: true },
+      ]) {
+        const sampleDir = await mkdtemp(path.join(os.tmpdir(), "trousse-secret-class-"));
+        const sampleKeychain = makeLiveKeychain({ configDir: sampleDir, platform: "linux", env: {}, commandRunner: async () => ({ code: 1, stdout: "", stderr: sample.stderr }) });
+        try {
+          if (sample.fallback) {
+            expect(await sampleKeychain.getVaultKey()).toBeUndefined();
+            await expect(fs.access(path.join(sampleDir, "vault.key.backend"))).rejects.toThrow();
+            await sampleKeychain.setVaultKey(key);
+            expect((await fs.readFile(path.join(sampleDir, "vault.key.backend"), "utf8")).trim()).toBe("file");
+            expect(await sampleKeychain.getVaultKey()).toBe(key);
+          } else {
+            await expect(sampleKeychain.getVaultKey()).rejects.toBeInstanceOf(StorageError);
+            await expect(sampleKeychain.setVaultKey(key)).rejects.toBeInstanceOf(StorageError);
+            await expect(fs.access(path.join(sampleDir, "vault.key"))).rejects.toThrow();
+            await expect(fs.access(path.join(sampleDir, "vault.key.backend"))).rejects.toThrow();
+          }
+        } finally { await rm(sampleDir, { recursive: true, force: true }); }
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
       await rm(deniedDir, { recursive: true, force: true });

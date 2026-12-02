@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { acquireStateLock } from "@trousse/core";
 
 const runCli = async (args: readonly string[], env?: NodeJS.ProcessEnv): Promise<{ code: number; stdout: string; stderr: string }> => {
   const child = Bun.spawn([process.execPath, path.resolve("packages/cli/src/index.ts"), ...args], { stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
@@ -211,15 +212,15 @@ test("discover ignores a non-directory state dir and scans config-dir", async ()
   }
 });
 
-test("concurrent init calls merge disjoint targets without losing either", async () => {
+test("init reports a held state lock without corrupting machine.json, then merges on retry", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-init-race-"));
   const state = path.join(directory, "state");
   const store = path.join(directory, "store");
   const homeA = path.join(directory, "a");
   const homeB = path.join(directory, "b");
   const env = { HOME: directory, USERPROFILE: directory };
+  const release = await acquireStateLock(state);
   try {
-    await fs.mkdir(state, { recursive: true });
     await fs.mkdir(path.join(homeA, ".cursor"), { recursive: true });
     await fs.writeFile(path.join(homeA, ".cursor", "mcp.json"), "{}\n");
     await fs.mkdir(path.join(homeB, ".codex", "skills"), { recursive: true });
@@ -227,17 +228,21 @@ test("concurrent init calls merge disjoint targets without losing either", async
     const spareConfig = path.join(directory, "spare.toml");
     const spareSkills = path.join(directory, "spare-skills");
     const machinePath = path.join(state, "machine.json");
-    await fs.writeFile(machinePath, JSON.stringify({
+    const original = JSON.stringify({
       machine: "default",
       sync: { mode: "folder", storePath: store },
       targets: { spare: { adapter: "codex", config: spareConfig, skills: spareSkills, label: "Spare" } },
-    }));
-    const [first, second] = await Promise.all([
-      runCli(["--store", store, "--state-dir", state, "--config-dir", homeA, "--json", "init"], env),
-      runCli(["--store", store, "--state-dir", state, "--config-dir", homeB, "--json", "init"], env),
-    ]);
-    expect(first.code).toBe(0);
-    expect(second.code).toBe(0);
+    });
+    await fs.writeFile(machinePath, original);
+    const blocked = await runCli(["--store", store, "--state-dir", state, "--config-dir", homeA, "--json", "init"], env);
+    expect(blocked.code).toBe(2);
+    expect(blocked.stderr).toContain("state lock");
+    expect(await fs.readFile(machinePath, "utf8")).toBe(original);
+    await release();
+    const cursor = await runCli(["--store", store, "--state-dir", state, "--config-dir", homeA, "--json", "init"], env);
+    const codex = await runCli(["--store", store, "--state-dir", state, "--config-dir", homeB, "--json", "init"], env);
+    expect(cursor.code).toBe(0);
+    expect(codex.code).toBe(0);
     const merged = JSON.parse(await fs.readFile(machinePath, "utf8")) as {
       sync: { mode: string; storePath: string };
       targets: Record<string, { config?: string; skills?: string; label?: string }>;
@@ -246,6 +251,33 @@ test("concurrent init calls merge disjoint targets without losing either", async
     expect(merged.targets.spare).toMatchObject({ config: spareConfig, skills: spareSkills, label: "Spare" });
     expect(merged.targets.cursor?.config).toBe(path.join(homeA, ".cursor", "mcp.json"));
     expect(merged.targets.codex?.config).toBe(path.join(homeB, ".codex", "config.toml"));
+  } finally {
+    await release().catch(() => undefined);
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("init and ui reject a machine.json symlink that escapes the state directory", async () => {
+  if (process.platform === "win32") return;
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-machine-link-"));
+  const home = path.join(directory, "home");
+  const store = path.join(directory, "store");
+  const state = path.join(directory, "state");
+  const outside = path.join(directory, "outside.json");
+  const env = { HOME: home, USERPROFILE: home };
+  try {
+    await fs.mkdir(state, { recursive: true });
+    await fs.writeFile(outside, "{not json");
+    await fs.symlink(outside, path.join(state, "machine.json"));
+    const init = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "init"], env);
+    expect(init.code).not.toBe(0);
+    expect(init.stderr).toContain("symbolic link");
+    expect(init.stderr).not.toMatch(/Unexpected token|SyntaxError|invalid machine/i);
+    const ui = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "ui", "--port", "0"], env);
+    expect(ui.code).not.toBe(0);
+    expect(ui.stderr).toContain("symbolic link");
+    expect(ui.stderr).not.toMatch(/Unexpected token|SyntaxError|invalid machine/i);
+    expect(ui.stdout).toBe("");
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }

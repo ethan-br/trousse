@@ -66,18 +66,15 @@ const context = async (args: Args): Promise<EngineContext> => {
   const machineFile = path.join(stateDir, "machine.json");
   const discovered = async () => (await discoverTargets({ homeDir: configDir })).map((target) => ({ ...target, config: target.config }));
   if (args.command === "discover") return { storeRoot, stateDir, machineId, targets: await discovered(), machineConfigPath: machineFile };
+  await (await containRoot(stateDir)).assertContained(machineFile);
   let machineExists = false;
   try {
-    await fs.access(machineFile);
-    machineExists = true;
+    const stat = await fs.lstat(machineFile);
+    machineExists = stat.isFile() && !stat.isSymbolicLink();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  const targets = machineExists && args.command !== "init"
-    ? undefined
-    : machineExists
-      ? Object.entries(decodeMachineLocalConfig(JSON.parse(await fs.readFile(machineFile, "utf8")) as unknown).targets).map(([id, target]) => ({ id, ...target }))
-      : await discovered();
+  const targets = args.command === "init" || !machineExists ? await discovered() : undefined;
   return { storeRoot, stateDir, machineId, targets, machineConfigPath: machineFile };
 };
 
@@ -131,6 +128,7 @@ const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => 
   return withStateLock(ctx.stateDir, async () => {
     let machineMissing = false;
     let existingMachine: ReturnType<typeof decodeMachineLocalConfig> | undefined;
+    await stateGuard.assertContained(machinePath);
     try { existingMachine = decodeMachineLocalConfig(JSON.parse(await fs.readFile(machinePath, "utf8")) as unknown); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; machineMissing = true; }
     let metadataStillMissing = false;
@@ -214,8 +212,10 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
   const port = Number(value(args, "port", args.command === "ui" ? "3141" : "0"));
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new CliArgumentError("--port must be an integer from 0 to 65535");
   if (args.command === "ui") {
+    const machinePath = path.join(stateDir, "machine.json");
+    await (await containRoot(stateDir)).assertContained(machinePath);
     const legacyCredentials = await readJsonIfPresent(path.join(stateDir, "hub-credentials.json")) as { machineId?: string } | undefined;
-    const savedRaw = await readJsonIfPresent(path.join(stateDir, "machine.json"));
+    const savedRaw = await readJsonIfPresent(machinePath);
     const savedMachineConfig = savedRaw === undefined ? undefined : decodeMachineLocalConfig(savedRaw);
     if (typeof args.options.machine !== "string") {
       if (legacyCredentials?.machineId && ID_PATTERN.test(legacyCredentials.machineId)) machineId = legacyCredentials.machineId;
@@ -224,9 +224,16 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     if (typeof args.options.store !== "string" && savedMachineConfig) {
       storeRoot = path.resolve(savedMachineConfig.sync.mode === "hub" ? savedMachineConfig.sync.cachePath : savedMachineConfig.sync.storePath);
     }
-    const configDir = path.resolve(value(args, "config-dir", homeDir()));
-    const uiArgs: Args = { ...args, options: { ...args.options, store: storeRoot, machine: machineId, "state-dir": stateDir } };
-    await init(await context(uiArgs), configDir);
+    const metadataPath = path.join(storeRoot, "trousse.json");
+    await (await containRoot(storeRoot)).assertContained(metadataPath);
+    let metadataExists = false;
+    try { decodeStoreMeta(JSON.parse(await fs.readFile(metadataPath, "utf8")) as unknown); metadataExists = true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    if (!metadataExists || savedRaw === undefined) {
+      const configDir = path.resolve(value(args, "config-dir", homeDir()));
+      const uiArgs: Args = { ...args, options: { ...args.options, store: storeRoot, machine: machineId, "state-dir": stateDir } };
+      await init(await context(uiArgs), configDir);
+    }
     const server = await startLocalUiServer({ storeRoot, stateDir, machineId, port });
     const url = `http://127.0.0.1:${server.port}`; process.stdout.write(`${url}\n`); if (args.options.open) await browserOpen(url);
     await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await server.stop(true); return true;

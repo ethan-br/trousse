@@ -27,7 +27,7 @@ const keychainMutex = async <T>(key: string, fn: () => Promise<T>): Promise<T> =
 const unavailable = (e: unknown): boolean => (e as NodeJS.ErrnoException).code === "ENOENT";
 const SECRET_SERVICE_UNAVAILABLE = "Secret Service is unavailable";
 const secretServiceDeniedText = (text: string): boolean => /accessdenied|authfailed|invalidargs|notauthorized|unauthorized|permissiondenied|permission denied/i.test(text);
-const secretServiceUnavailableText = (text: string): boolean => !secretServiceDeniedText(text) && /could not connect|cannot autolaunch|no such interface|serviceunknown|nosession|not provided by any \.service files|no such secret collection|collection does not exist|locked collection|cannot unlock|failed to activate|no server|secret service is unavailable|secret service is not available/i.test(text);
+const secretServiceUnavailableText = (text: string): boolean => !secretServiceDeniedText(text) && /could not connect|cannot autolaunch|no such interface|serviceunknown|nosession|spawn\.childexited|the session does not exist|not provided by any \.service files|no such secret collection|collection does not exist|locked collection|cannot unlock|failed to activate|no server|secret service is unavailable|secret service is not available/i.test(text);
 const isSecretServiceUnavailable = (error: unknown): boolean => error instanceof StorageError && error.message === SECRET_SERVICE_UNAVAILABLE;
 export const makeLiveKeychain = (options: KeychainOptions): KeychainApi => {
   const os = options.platform ?? process.platform; const env = options.env ?? process.env; const command = options.commandRunner ?? run; const file = path.join(options.configDir, "vault.key"); const dpapi = path.join(options.configDir, "vault.dpapi"); const backend = path.join(options.configDir, "vault.key.backend"); const account = `trousse-vault-${createHash("sha256").update(path.resolve(options.configDir)).digest("hex").slice(0, 16)}`;
@@ -46,8 +46,10 @@ export const makeLiveKeychain = (options: KeychainOptions): KeychainApi => {
     try { r = await command("secret-tool", ["lookup", "service", "trousse", "account", account]); }
     catch (e) { if (!unavailable(e)) throw e; throw new StorageError({ message: SECRET_SERVICE_UNAVAILABLE, path: file, cause: e }); }
     if (r.code === 0 && r.stdout.trim()) { const v = r.stdout.trim(); parseVaultKey(v); return v; }
+    const text = `${r.stderr}\n${r.stdout}`;
+    if (r.code !== 0 && secretServiceDeniedText(text)) throw new StorageError({ message: "Secret Service lookup failed", path: file });
     if (r.code === 1 && r.stdout.trim() === "" && (!r.stderr.trim() || /not found/i.test(r.stderr))) return undefined;
-    if (r.code !== 0 && secretServiceUnavailableText(`${r.stderr}\n${r.stdout}`)) throw new StorageError({ message: SECRET_SERVICE_UNAVAILABLE, path: file });
+    if (r.code !== 0 && secretServiceUnavailableText(text)) throw new StorageError({ message: SECRET_SERVICE_UNAVAILABLE, path: file });
     if (r.code !== 0) throw new StorageError({ message: "Secret Service lookup failed", path: file });
     return undefined;
   };
