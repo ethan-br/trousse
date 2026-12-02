@@ -23,11 +23,25 @@ class CodexTomlDoc implements NativeConfigDoc {
     // Parsing with smol-toml validates the complete document. Rebuild only this
     // named table, retaining every other line and all unrelated comments.
     const lines = this.text.split(/(?<=\n)/);
-    const section = new RegExp(`^\\s*\\[\\s*mcp_servers\\.${escapeRegex(quoteKey(id))}\\s*\\]\\s*(?:#.*)?$`);
-    const start = lines.findIndex((line) => section.test(line.trimEnd()));
-    let end = start < 0 ? -1 : start + 1;
-    while (end >= 0 && end < lines.length && !/^\s*\[/.test(lines[end]!)) end += 1;
-    if (start >= 0) lines.splice(start, end - start);
+    const belongs = (line: string): boolean => {
+      const match = /^\s*\[\s*(.*?)\s*\]\s*(?:#.*)?$/.exec(line.trimEnd());
+      if (!match) return false;
+      try { const parsed = parse(`${match[0]}\n`); return Object.hasOwn(tableAt(parsed["mcp_servers"]), id); }
+      catch { return false; }
+    };
+    const remove = new Set<number>();
+    let cursor = 0;
+    while (cursor < lines.length) {
+      if (!belongs(lines[cursor]!)) { cursor++; continue; }
+      let end = cursor + 1;
+      while (end < lines.length && !/^\s*\[/.test(lines[end]!)) end++;
+      let bodyEnd = end;
+      while (bodyEnd > cursor + 1 && /^\s*(?:#.*)?(?:\r?\n)?$/.test(lines[bodyEnd - 1]!)) bodyEnd--;
+      for (let index = cursor; index < bodyEnd; index++) remove.add(index);
+      cursor = end;
+    }
+    const start = remove.size ? Math.min(...remove) : -1;
+    if (remove.size) lines.splice(0, lines.length, ...lines.filter((_line, index) => !remove.has(index)));
     if (value !== undefined) {
       const table = { [id]: value };
       let block = stringify(table).replace(/^\[([^\]]+)\]/gm, (_match, nested: string) => {
@@ -35,7 +49,7 @@ class CodexTomlDoc implements NativeConfigDoc {
         return `[mcp_servers.${quoteKey(id)}${tail}]`;
       });
       block = block.replace(/\n?$/, "\n");
-      const insertAt = start >= 0 ? start : lines.length;
+      const insertAt = start >= 0 ? Math.min(start, lines.length) : lines.length;
       if (insertAt > 0 && !lines[insertAt - 1]!.endsWith("\n")) lines[insertAt - 1] += "\n";
       lines.splice(insertAt, 0, block);
     }
@@ -46,7 +60,6 @@ class CodexTomlDoc implements NativeConfigDoc {
   render(): string { return this.text.endsWith("\n") ? this.text : `${this.text}\n`; }
 }
 
-const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 export const codexAdapter: HarnessAdapter = {
   id: "codex", displayName: "Codex",
@@ -60,7 +73,11 @@ export const codexAdapter: HarnessAdapter = {
     let text = "";
     try { text = await fs.readFile(configPath, "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     try { return new CodexTomlDoc(configPath, text, parse(text)); }
-    catch (error) { throw new AdapterParseError({ adapter: "codex", path: configPath, message: error instanceof TomlError ? error.message : "invalid TOML config", cause: error }); }
+    catch (error) {
+      const position = error instanceof TomlError ? error.message.match(/(?:line|row)\s+(\d+)(?:[^\d]+(?:column|col)\s+(\d+))?/i) : null;
+      const where = position ? ` at line ${position[1]}${position[2] ? `, column ${position[2]}` : ""}` : "";
+      throw new AdapterParseError({ adapter: "codex", path: configPath, message: `invalid TOML config${where}` });
+    }
   },
   encodeMcp: (_id, config: McpConfig) => config.url !== undefined
     ? { url: config.url, http_headers: config.headers ?? {}, env_http_headers: config.header_refs ?? {}, bearer_token_env_var: config.bearer_env }

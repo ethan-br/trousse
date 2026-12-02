@@ -47,6 +47,56 @@ describe("harness adapters", () => {
     });
   });
 
+
+  test("Codex updates and removes nested server tables while preserving next-section comments", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "config.toml");
+      await writeTextFile(file, '[mcp_servers.demo]\ncommand = "old"\n\n[mcp_servers.demo.env]\nTOKEN = "old"\n\n[mcp_servers.demo.http_headers]\nAuthorization = "old"\n\n# keep feature comment\n[features]\nfast = true\n');
+      const doc = await ADAPTER_REGISTRY.codex.readDocument(file);
+      doc.setEntry("demo", { command: "new", env: { NEW: "yes" } });
+      expect(doc.render()).not.toContain("http_headers");
+      expect(doc.render()).toContain("# keep feature comment");
+      expect(doc.render()).toContain("[features]");
+      doc.removeEntry("demo");
+      expect(doc.readEntries()).toEqual([]);
+      expect(doc.render()).toContain("# keep feature comment");
+      expect(doc.render()).toContain("[features]");
+    });
+  });
+
+  test("Codex parse diagnostics redact offending source", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "config.toml");
+      await writeTextFile(file, 'token = "TOP_SECRET_VALUE"\ninvalid = [');
+      try { await ADAPTER_REGISTRY.codex.readDocument(file); throw new Error("expected parse failure"); }
+      catch (error) {
+        expect(String(error)).not.toContain("TOP_SECRET_VALUE");
+        expect((error as Error).message).toContain("invalid TOML config");
+      }
+    });
+  });
+
+  test("JSONC removes the sole property from a trailing-comma object cleanly", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "mcp.json");
+      await writeTextFile(file, '{"mcpServers":{"demo":{"command":"node"},}}');
+      const doc = await ADAPTER_REGISTRY.cursor.readDocument(file);
+      doc.removeEntry("demo");
+      expect(doc.readEntries()).toEqual([]);
+      expect(() => JSON.parse(doc.render())).not.toThrow();
+    });
+  });
+
+  test("OpenCode keeps a top-level MCP named servers visible", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "opencode.json");
+      await writeTextFile(file, '{"mcp":{"servers":{"type":"local","command":["node"]}}}');
+      const doc = await ADAPTER_REGISTRY.opencode.readDocument(file);
+      expect(doc.legacyEntries).toEqual([]);
+      expect(doc.readEntries().map((entry) => entry.id)).toEqual(["servers"]);
+    });
+  });
+
   test("Antigravity has no native OAuth or env interpolation", () => {
     const adapter = ADAPTER_REGISTRY.antigravity;
     expect(adapter.capabilities.supportsRemoteOAuth).toBe(false);
@@ -61,7 +111,7 @@ describe("harness adapters", () => {
       const { findT3AntigravityTargets } = await import("../src/adapters/antigravity");
       const targets = await findT3AntigravityTargets(home);
       expect(targets[0]?.config).toBe(path.join(provider, "config", "mcp_config.json"));
-      expect(targets[0]?.skills).toBe(path.join(provider, "skills"));
+      expect(targets[0]?.skills).toBe(path.join(provider, "config", "skills"));
     });
   });
 });

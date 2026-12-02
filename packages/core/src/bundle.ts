@@ -39,7 +39,7 @@ export const exportBundle = async (
   const files = await walk(guard.root);
   const selected = files.filter((file) => file.path.startsWith("shared/") || (options.includeMachines !== false && file.path.startsWith("machines/")));
   for (const file of selected) {
-    if (file.path.endsWith("config.json")) {
+    if (file.path === "shared/config.json" || /^machines\/[^/]+\/config\.json$/.test(file.path)) {
       const decoded: unknown = JSON.parse(Buffer.from(file.data, "base64").toString("utf8"));
       decodeScopeManifest(decoded);
     }
@@ -57,12 +57,21 @@ const decodeBundle = (input: unknown): BundleDocument => {
   if (Object.keys(root).sort().join(",") !== "files,integrity,version" || root["version"] !== 1 || typeof root["integrity"] !== "string" || !Array.isArray(root["files"])) throw new ValidationError({ message: "invalid bundle document shape" });
   const files: BundleFile[] = [];
   const paths = new Set<string>();
+  const folded = new Set<string>();
   for (const raw of root["files"]) {
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new ValidationError({ message: "invalid bundle file entry" });
     const entry = raw as Record<string, unknown>;
     if (Object.keys(entry).sort().join(",") !== "data,path,sha256" || typeof entry["path"] !== "string" || typeof entry["data"] !== "string" || typeof entry["sha256"] !== "string") throw new ValidationError({ message: "invalid bundle file entry" });
     if (!isPortableRelativePath(entry["path"]) || !(entry["path"].startsWith("shared/") || entry["path"].startsWith("machines/"))) throw new ValidationError({ message: `bundle path is not portable: ${entry["path"]}` });
-    if (paths.has(entry["path"])) throw new ValidationError({ message: `duplicate bundle path: ${entry["path"]}` });
+    const normalized = entry["path"].toLowerCase();
+    if (folded.has(normalized)) throw new ValidationError({ message: `duplicate bundle path: ${entry["path"]}` });
+    const segments = normalized.split("/");
+    for (let index = 1; index < segments.length; index++) {
+      const ancestor = segments.slice(0, index).join("/");
+      if (folded.has(ancestor)) throw new ValidationError({ message: `bundle file/ancestor collision: ${entry["path"]}` });
+    }
+    if ([...folded].some((prior) => prior.startsWith(`${normalized}/`))) throw new ValidationError({ message: `bundle file/ancestor collision: ${entry["path"]}` });
+    folded.add(normalized);
     paths.add(entry["path"]);
     if (!/^[0-9a-f]{64}$/.test(entry["sha256"])) throw new ValidationError({ message: "invalid file digest" });
     const data = Buffer.from(entry["data"], "base64");
@@ -82,7 +91,7 @@ export const importBundle = async (
   const raw: unknown = JSON.parse(await fs.readFile(bundlePath, "utf8"));
   const bundle = decodeBundle(raw);
   // Validate every manifest before creating the destination or writing files.
-  for (const entry of bundle.files) if (entry.path.endsWith("config.json")) decodeScopeManifest(JSON.parse(Buffer.from(entry.data, "base64").toString("utf8")) as unknown);
+  for (const entry of bundle.files) if (entry.path === "shared/config.json" || /^machines\/[^/]+\/config\.json$/.test(entry.path)) decodeScopeManifest(JSON.parse(Buffer.from(entry.data, "base64").toString("utf8")) as unknown);
   const guard = await containRoot(storeRoot);
   for (const entry of bundle.files) {
     const output = path.join(guard.root, ...entry.path.split("/"));

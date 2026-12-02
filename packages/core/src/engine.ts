@@ -12,7 +12,7 @@ import {
 } from "./schema";
 import { decodeMachineLocalConfig, decodeScopeManifest, ID_PATTERN, type ScopeManifest, type SkillConfig } from "./schema";
 import {
-  atomicWriteFile, canonicalJsonString, containRoot, detectSyncConflicts, restoreSnapshot,
+  atomicWriteFile, canonicalJsonString, containRoot, detectSyncConflicts, isPortableRelativePath, restoreSnapshot,
   sha256Hex, snapshotPath, type PathSnapshot,
 } from "./storage";
 
@@ -40,6 +40,11 @@ export interface PlanResult {
   readonly conflicts: readonly string[];
   readonly warnings: readonly string[];
   readonly planDigest: string;
+  readonly preimageDigests: Readonly<Record<string, string | null>>;
+  readonly plannedOutputs?: {
+    readonly config: ReadonlyMap<string, string>;
+    readonly skills: ReadonlyMap<string, PathSnapshot | null>;
+  };
 }
 
 interface JournalV1 {
@@ -75,12 +80,25 @@ export const acquireStateLock = async (stateDir: string): Promise<() => Promise<
   await fs.mkdir(stateDir, { recursive: true });
   const lockPath = path.join(stateDir, ".lock");
   let handle;
-  try { handle = await fs.open(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new LockError({ message: "another Trousse operation holds the state lock", lockPath });
-    throw error;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try { handle = await fs.open(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600); break; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      let stale = false;
+      try {
+        const lock = JSON.parse(await fs.readFile(lockPath, "utf8")) as { pid?: number; createdAt?: number };
+        if (typeof lock.pid === "number") {
+          try { process.kill(lock.pid, 0); }
+          catch (probe) { if ((probe as NodeJS.ErrnoException).code === "ESRCH") stale = true; }
+        }
+        if (typeof lock.createdAt === "number" && Date.now() - lock.createdAt > 24 * 60 * 60 * 1000) stale = true;
+      } catch { stale = true; }
+      if (!stale || attempt > 0) throw new LockError({ message: "another Trousse operation holds the state lock", lockPath });
+      await fs.rm(lockPath, { force: true });
+    }
   }
-  await handle.writeFile(`${process.pid}\n${Date.now()}\n`);
+  if (!handle) throw new LockError({ message: "another Trousse operation holds the state lock", lockPath });
+  await handle.writeFile(canonicalJsonString({ pid: process.pid, createdAt: Date.now() }));
   await handle.close();
   return async () => { await fs.rm(lockPath, { force: true }); };
 };
@@ -122,30 +140,26 @@ export const planMachine = async (ctx: EngineContext): Promise<PlanResult> => {
       const destination = path.join(target.skills, id);
       desired.add(`skill:${target.id}:${id}`);
       const owned = ownership.entries.find((entry) => entry.kind === "skill" && entry.id === id && entry.adapter === adapter.id && path.resolve(entry.path) === path.resolve(destination));
-      const movedOwnership = ownership.entries.some((entry) => entry.kind === "skill" && entry.id === id && entry.adapter === adapter.id && path.resolve(entry.path) !== path.resolve(destination));
       const current = await snapshotPath(destination);
       const desiredTree = skill.directory ? await snapshotPath(skill.directory) : null;
       const currentHash = current ? sha256Hex(canonicalJsonString(current)) : undefined;
       const desiredHash = desiredTree ? sha256Hex(canonicalJsonString(desiredTree)) : undefined;
       const action = current === null ? "create" : currentHash === desiredHash ? "unchanged" : "update";
       if (current && !owned) conflicts.push(`unmanaged skill collision: ${target.id}/${id}`);
-      if (movedOwnership) conflicts.push(`target mapping changed for skill ${id} on ${target.id}; run remap`);
       if (owned && (!current || (owned.sha256 && owned.sha256 !== currentHash))) conflicts.push(`managed skill content edited or missing: ${target.id}/${id}`);
       actions.push({ kind: "skill", id, targetId: target.id, action, path: destination, beforeHash: currentHash, afterHash: desiredHash });
     }
     for (const [id, mcp] of Object.entries(scope.mcps)) {
-      if (!mcp.enabled || (mcp.config.targets && !mcp.config.targets.includes(adapter.id))) continue;
-      const config = scope.mcps[id]!.config;
+      const config = mcp.specs[adapter.id];
+      if (!config) continue;
       const nativeConfig = adapter.encodeMcp(id, config);
       const current = nativeEntries.get(id);
       const owned = ownership.entries.find((entry) => entry.kind === "mcp" && entry.id === id && entry.adapter === adapter.id && path.resolve(entry.path) === path.resolve(target.config));
-      const movedOwnership = ownership.entries.some((entry) => entry.kind === "mcp" && entry.id === id && entry.adapter === adapter.id && path.resolve(entry.path) !== path.resolve(target.config));
       const after = canonicalJsonString(nativeConfig);
       const before = current ? canonicalJsonString(current.value) : null;
       const action = before === null ? "create" : before === after ? "unchanged" : "update";
       desired.add(`mcp:${target.id}:${id}`);
       if (current && !owned) conflicts.push(`unmanaged MCP collision: ${target.id}/${id}`);
-      if (movedOwnership) conflicts.push(`target mapping changed for MCP ${id} on ${target.id}; run remap`);
       if (owned && (!current || (owned.sha256 && owned.sha256 !== textHash(before)))) conflicts.push(`managed MCP content edited or missing: ${target.id}/${id}`);
       if (current && owned && before !== after) warnings.push(`Managed MCP ${target.id}/${id} differs from the desired configuration.`);
       actions.push({ kind: "mcp", id, targetId: target.id, action, path: target.config,
@@ -177,8 +191,25 @@ export const planMachine = async (ctx: EngineContext): Promise<PlanResult> => {
     if (!current || (owned.sha256 && currentHash !== owned.sha256)) conflicts.push(`managed skill content edited or missing: ${target.id}/${owned.id}`);
     actions.push({ kind: "skill", id: owned.id, targetId: target.id, action: "remove", path: owned.path, beforeHash: currentHash });
   }
-  const data = { actions, conflicts: [...new Set(conflicts)].sort(), warnings: [...new Set(warnings)].sort() };
-  return { ...data, planDigest: sha256Hex(canonicalJsonString(data)) };
+  const preimageDigests: Record<string, string | null> = Object.create(null) as Record<string, string | null>;
+  for (const target of targets) preimageDigests[target.config] = snapshotDigest(await snapshotPath(target.config));
+  for (const action of actions) if (action.kind === "skill") preimageDigests[action.path] = snapshotDigest(await snapshotPath(action.path));
+  const ownershipPath = path.join(ctx.stateDir, "ownership.json");
+  preimageDigests[ownershipPath] = snapshotDigest(await snapshotPath(ownershipPath));
+  const machinePath = path.join(ctx.stateDir, "machine.json");
+  preimageDigests[machinePath] = snapshotDigest(await snapshotPath(machinePath));
+  const data = { actions, conflicts: [...new Set(conflicts)].sort(), warnings: [...new Set(warnings)].sort(), preimageDigests };
+  const draft: PlanResult = { ...data, planDigest: "", plannedOutputs: undefined };
+  const config = await collectDesiredConfig(ctx, targets, draft);
+  const skills = await collectDesiredSkills(ctx, targets, draft);
+  const desiredDigests = {
+    config: Object.fromEntries([...config].map(([filePath, contents]) => [filePath, sha256Hex(contents)])),
+    skills: Object.fromEntries([...skills].map(([filePath, snapshot]) => [filePath, snapshotDigest(snapshot)])),
+  };
+  const digestData = { ...data, desiredDigests };
+  const result: PlanResult = { ...data, planDigest: sha256Hex(canonicalJsonString(digestData)) };
+  Object.defineProperty(result, "plannedOutputs", { value: { config, skills }, enumerable: false });
+  return result;
 };
 
 const journalPath = (ctx: EngineContext, appId: string): string => path.join(ctx.stateDir, "backups", `${appId}.json`);
@@ -208,7 +239,8 @@ const collectDesiredConfig = async (
     const scope = await resolveScope(ctx.storeRoot, ctx.machineId);
     for (const action of targetActions) {
       const mcp = scope.mcps[action.id];
-      if (mcp?.enabled) doc.setEntry(action.id, adapter.encodeMcp(action.id, mcp.config));
+      const spec = mcp?.specs[adapter.id];
+      if (spec) doc.setEntry(action.id, adapter.encodeMcp(action.id, spec));
       else doc.removeEntry(action.id);
     }
     outputs.set(target.config, doc.render());
@@ -255,10 +287,10 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
     if (plan.conflicts.length > 0 && !options.force) throw new ConflictError({ message: "plan has conflicts; pass force to apply explicitly", conflicts: plan.conflicts });
     const appId = `${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14)}-${randomUUID().slice(0, 8)}`;
     const guard = await containRoot(ctx.stateDir);
-    const backupDir = path.join(guard.root, "backups", "snapshots", appId);
+    const backupDir = path.join(guard.root, "backups", appId);
     const targets = await defaultTargets(ctx);
-    const configOutputs = await collectDesiredConfig(ctx, targets, plan);
-    const skillOutputs = await collectDesiredSkills(ctx, targets, plan);
+    const configOutputs = plan.plannedOutputs?.config ?? new Map<string, string>();
+    const skillOutputs = plan.plannedOutputs?.skills ?? new Map<string, PathSnapshot | null>();
     const ownershipPath = path.join(ctx.stateDir, "ownership.json");
     const ownership = await readOwnership(ctx.stateDir);
     const desiredOwnership: OwnershipEntry[] = ownership.entries.filter((entry) => !plan.actions.some((action) => action.action === "remove" && action.id === entry.id && (entry.kind === action.kind) && path.resolve(entry.path) === path.resolve(action.path)));
@@ -281,6 +313,17 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
     const nextOwnership = canonicalJsonString({ version: 1, entries: desiredOwnership });
     const outputs = new Map(configOutputs);
     outputs.set(ownershipPath, nextOwnership);
+    // Verify every destination before creating any backup or touching a target.
+    for (const targetPath of [...outputs.keys(), ...skillOutputs.keys(), path.join(ctx.stateDir, "machine.json")]) {
+      if (targetPath === ownershipPath || targetPath === path.join(ctx.stateDir, "machine.json")) await guard.assertContained(targetPath);
+      else if (outputs.has(targetPath)) await (await containRoot(path.dirname(targetPath))).assertContained(targetPath);
+      else {
+        const targetRoot = targets.find((target) => targetPath.startsWith(`${path.resolve(target.skills)}${path.sep}`))?.skills;
+        if (!targetRoot) throw new ValidationError({ message: `skill destination is not under a configured target: ${targetPath}` });
+        await (await containRoot(targetRoot)).assertContained(targetPath);
+      }
+      if (snapshotDigest(await snapshotPath(targetPath)) !== plan.preimageDigests[targetPath]) throw new ConflictError({ message: `destination changed since planning: ${targetPath}`, conflicts: [targetPath] });
+    }
     const changes: { path: string; backupPath: string; afterHash: string | null }[] = [];
     let index = 0;
     for (const [targetPath, next] of outputs) {
@@ -329,7 +372,7 @@ const pruneBackups = async (ctx: EngineContext, retention: number): Promise<void
   rows.sort((a, b) => b.time - a.time);
   for (const row of rows.slice(Math.max(0, retention))) {
     const journal = parseJournal(await readJson(row.path));
-    await fs.rm(path.join(dir, "snapshots", journal.applicationId), { recursive: true, force: true });
+    await fs.rm(path.join(dir, journal.applicationId), { recursive: true, force: true });
     await fs.rm(row.path, { force: true });
   }
 };
@@ -342,7 +385,7 @@ const loadSnapshot = async (filePath: string): Promise<PathSnapshot | null> => {
 };
 
 export const rollbackApplication = async (ctx: EngineContext, applicationId: string): Promise<void> => {
-  if (!safeId(applicationId)) throw new ValidationError({ message: "invalid application id" });
+  if (!/^[a-f0-9-]{8,64}$/.test(applicationId)) throw new ValidationError({ message: "invalid application id" });
   await withStateLock(ctx.stateDir, async () => {
     const filePath = journalPath(ctx, applicationId);
     const guard = await containRoot(ctx.stateDir);
@@ -350,7 +393,9 @@ export const rollbackApplication = async (ctx: EngineContext, applicationId: str
     const journal = parseJournal(await readJson(filePath));
     if (journal.applicationId !== applicationId || journal.status === "rolled-back") return;
     const targets = await defaultTargets(ctx);
-    for (const change of journal.changes) {
+    const scope = await resolveScope(ctx.storeRoot, ctx.machineId);
+    const preimages = new Map<string, PathSnapshot | null>();
+    for (const [index, change] of journal.changes.entries()) {
       const resolved = path.resolve(change.path);
       const allowed = resolved === path.resolve(path.join(ctx.stateDir, "ownership.json")) || targets.some((target) => {
         if (resolved === path.resolve(target.config)) return true;
@@ -360,30 +405,92 @@ export const rollbackApplication = async (ctx: EngineContext, applicationId: str
       if (!allowed) throw new ValidationError({ message: "backup journal contains a path outside configured targets", path: change.path });
       await (await containRoot(path.dirname(change.path))).assertContained(change.path);
       await guard.assertContained(change.backupPath);
+      const expectedBackup = path.join(ctx.stateDir, "backups", applicationId, `${index}.json`);
+      if (path.resolve(expectedBackup) !== path.resolve(change.backupPath)) throw new ValidationError({ message: "backup snapshot path does not match application journal", path: change.backupPath });
+      const preimage = await loadSnapshot(change.backupPath);
+      validateSnapshot(preimage, change.backupPath);
+      preimages.set(change.path, preimage);
     }
-    if (journal.status === "applied") {
-      for (const change of journal.changes) {
-        const current = await snapshotPath(change.path);
-        const currentHash = current?.kind === "file" ? current.sha256 : snapshotDigest(current);
-        if (currentHash !== change.afterHash) {
-          throw new ConflictError({ message: `refusing rollback because ${change.path} changed after apply`, conflicts: [change.path] });
-        }
+    for (const change of journal.changes) {
+      const current = await snapshotPath(change.path);
+      const currentHash = current?.kind === "file" ? current.sha256 : snapshotDigest(current);
+      const preimage = preimages.get(change.path) ?? null;
+      const preimageHash = preimage?.kind === "file" ? preimage.sha256 : snapshotDigest(preimage);
+      const skillTarget = targets.find((target) => {
+        const relative = path.relative(path.resolve(target.skills), path.resolve(change.path));
+        return relative && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative) && !relative.includes(path.sep);
+      });
+      const skillId = skillTarget ? path.relative(path.resolve(skillTarget.skills), path.resolve(change.path)) : undefined;
+      const skill = skillId ? scope.skills[skillId] : undefined;
+      const expectedTree = skill?.enabled && skill.directory ? await snapshotPath(skill.directory) : null;
+      const treeCompatible = current?.kind === "dir" && expectedTree?.kind === "dir" && snapshotTreeIsSubset(current, expectedTree);
+      if (currentHash !== change.afterHash && currentHash !== preimageHash && !treeCompatible) {
+        throw new ConflictError({ message: `refusing rollback because ${change.path} changed after apply`, conflicts: [change.path] });
       }
     }
     await writeJson(filePath, { version: 1, applicationId, status: "rolling-back", createdAt: journal.createdAt,
       entries: journal.changes.map((change) => ({ originalPath: change.path, backupPath: change.backupPath, createdAt: journal.createdAt, reason: change.afterHash ?? "<deleted>" })) });
     for (const change of [...journal.changes].reverse()) {
-      await restoreSnapshot(change.path, await loadSnapshot(change.backupPath));
+      await restoreSnapshot(change.path, preimages.get(change.path) ?? null);
     }
     await writeJson(filePath, { version: 1, applicationId, status: "rolled-back", createdAt: journal.createdAt,
       entries: journal.changes.map((change) => ({ originalPath: change.path, backupPath: change.backupPath, createdAt: journal.createdAt, reason: change.afterHash ?? "<deleted>" })) });
   });
 };
 
+const snapshotTreeIsSubset = (actual: Extract<PathSnapshot, { kind: "dir" }>, expected: Extract<PathSnapshot, { kind: "dir" }>): boolean => {
+  if (actual.dirs.some((directory) => !expected.dirs.includes(directory))) return false;
+  for (const [filePath, file] of Object.entries(actual.files)) {
+    const expectedFile = expected.files[filePath];
+    if (!expectedFile || expectedFile.sha256 !== file.sha256) return false;
+  }
+  return true;
+};
+
+const validateSnapshot = (snapshot: PathSnapshot | null, filePath: string): void => {
+  const validateFile = (file: unknown, relative?: string): void => {
+    if (file === null || typeof file !== "object" || Array.isArray(file)) throw new ValidationError({ message: "invalid rollback snapshot file", path: filePath });
+    const item = file as Record<string, unknown>;
+    if (Object.keys(item).sort().join(",") !== "bytes,mode,sha256" || typeof item["bytes"] !== "string" || typeof item["sha256"] !== "string" || !/^[a-f0-9]{64}$/.test(item["sha256"]) || typeof item["mode"] !== "number" || !Number.isInteger(item["mode"]) || item["mode"] < 0 || item["mode"] > 0o777) throw new ValidationError({ message: "invalid rollback snapshot file", path: filePath });
+    if (relative !== undefined && !isPortableRelativePath(relative)) throw new ValidationError({ message: "unsafe rollback snapshot path", path: relative });
+    const bytes = Buffer.from(item["bytes"], "base64");
+    if (bytes.toString("base64") !== item["bytes"] || sha256Hex(bytes) !== item["sha256"]) throw new ValidationError({ message: "rollback snapshot integrity mismatch", path: filePath });
+  };
+  if (snapshot === null) return;
+  if (snapshot.kind === "file") {
+    if (Object.keys(snapshot).sort().join(",") !== "bytes,kind,mode,sha256") throw new ValidationError({ message: "invalid rollback file snapshot", path: filePath });
+    validateFile(snapshot); return;
+  }
+  if (snapshot.kind !== "dir" || !snapshot.files || typeof snapshot.files !== "object" || !Array.isArray(snapshot.dirs)) throw new ValidationError({ message: "invalid rollback directory snapshot", path: filePath });
+  if (Object.keys(snapshot).sort().join(",") !== "dirs,files,kind") throw new ValidationError({ message: "invalid rollback directory snapshot", path: filePath });
+  const files = Object.keys(snapshot.files);
+  const dirs = snapshot.dirs;
+  const allPaths = [...files, ...dirs];
+  const folded = new Set<string>();
+  for (const relative of allPaths) {
+    if (!isPortableRelativePath(relative)) throw new ValidationError({ message: "unsafe rollback snapshot path", path: relative });
+    const normalized = relative.toLowerCase();
+    if (folded.has(normalized)) throw new ValidationError({ message: "duplicate rollback snapshot path", path: relative });
+    folded.add(normalized);
+  }
+  for (const relative of files) {
+    validateFile(snapshot.files[relative], relative);
+    if (allPaths.some((other) => other !== relative && other.startsWith(`${relative}/`))) throw new ValidationError({ message: "rollback file path collides with a directory", path: relative });
+    const parent = path.posix.dirname(relative);
+    if (parent !== "." && !dirs.includes(parent)) throw new ValidationError({ message: "rollback snapshot file parent is missing", path: relative });
+  }
+  for (const directory of dirs) {
+    const parent = path.posix.dirname(directory);
+    if (parent !== "." && !dirs.includes(parent)) throw new ValidationError({ message: "rollback snapshot directory parent is missing", path: directory });
+  }
+};
+
 export interface AdoptOptions { readonly ids?: readonly string[]; readonly scope?: "shared" | "machine"; readonly targets?: readonly string[]; }
 
 export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {}): Promise<{ adopted: readonly string[]; skipped: readonly string[] }> => {
   return withStateLock(ctx.stateDir, async () => {
+  const syncConflicts = await detectSyncConflicts(ctx.storeRoot);
+  if (syncConflicts.length > 0) throw new SyncConflictError({ message: "resolve sync conflicts before adopting", files: syncConflicts });
   const targets = await defaultTargets(ctx);
   const wanted = options.ids ? new Set(options.ids) : undefined;
   const adopted: string[] = [];
@@ -391,6 +498,7 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
   const targetManifests = new Map<string, ScopeManifest>();
   const ownership = await readOwnership(ctx.stateDir);
   const ownershipEntries: OwnershipEntry[] = [...ownership.entries];
+  const skillCopies: { destination: string; snapshot: PathSnapshot }[] = [];
   for (const target of targets) {
     if (options.targets && !options.targets.includes(target.id)) continue;
     const adapterId = target.adapter ?? target.id as AdapterId;
@@ -414,7 +522,8 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
       if (tree === null || tree.kind !== "dir" || !Object.hasOwn(tree.files, "SKILL.md")) { skipped.push(`${target.id}/${id}: invalid or missing SKILL.md`); continue; }
       const destination = path.join(path.dirname(layer), "skills", id);
       await (await containRoot(path.dirname(layer))).assertContained(destination);
-      await restoreSnapshot(destination, tree);
+      if (await snapshotPath(destination) !== null) { skipped.push(`${target.id}/${id}: store skill destination already exists`); continue; }
+      skillCopies.push({ destination, snapshot: tree });
       const skills: Record<string, SkillConfig> = Object.assign(Object.create(null) as Record<string, SkillConfig>, manifest.skills ?? {});
       skills[id] = { enabled: true, targets: [adapter.id] };
       manifest = { ...manifest, skills };
@@ -437,19 +546,39 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
       if (Object.hasOwn(current, entry.id)) { skipped.push(`${target.id}/${entry.id}: manifest already contains id`); continue; }
       current[entry.id] = { ...config, targets: [adapter.id] };
       targetManifests.set(layer, { ...manifest, mcps: current });
-      ownershipEntries.push({ id: entry.id, kind: "mcp", adapter: adapter.id, path: target.config, sha256: sha256Hex(canonicalJsonString(adapter.encodeMcp(entry.id, config))), installedAt: now() });
+      ownershipEntries.push({ id: entry.id, kind: "mcp", adapter: adapter.id, path: target.config, sha256: sha256Hex(canonicalJsonString(entry.value)), installedAt: now() });
       adopted.push(`${target.id}/${entry.id}`);
     }
   }
   const storeGuard = await containRoot(ctx.storeRoot);
+  const manifestOutputs = new Map<string, string>();
+  const manifestPreimages = new Map<string, PathSnapshot | null>();
   for (const [filePath, manifest] of targetManifests) {
     await storeGuard.assertContained(filePath);
-    await writeJson(filePath, decodeScopeManifest(manifest));
+    manifestOutputs.set(filePath, canonicalJsonString(decodeScopeManifest(manifest)));
+    manifestPreimages.set(filePath, await snapshotPath(filePath));
   }
-  if (ownershipEntries.length !== ownership.entries.length) {
-    const ownershipPath = path.join(ctx.stateDir, "ownership.json");
+  const ownershipPath = path.join(ctx.stateDir, "ownership.json");
+  const writeOwnership = ownershipEntries.length !== ownership.entries.length;
+  let ownershipPreimage: PathSnapshot | null = null;
+  if (writeOwnership) {
     await (await containRoot(ctx.stateDir)).assertContained(ownershipPath);
-    await writeJson(ownershipPath, { version: 1, entries: ownershipEntries });
+    ownershipPreimage = await snapshotPath(ownershipPath);
+  }
+  for (const copy of skillCopies) {
+    await storeGuard.assertContained(copy.destination);
+    if (await snapshotPath(copy.destination) !== null) throw new ConflictError({ message: `adopt destination appeared during preflight: ${copy.destination}`, conflicts: [copy.destination] });
+  }
+  const copied: string[] = [];
+  try {
+    for (const copy of skillCopies) { copied.push(copy.destination); await restoreSnapshot(copy.destination, copy.snapshot); }
+    for (const [filePath, contents] of manifestOutputs) await atomicWriteFile(filePath, contents, 0o600);
+    if (writeOwnership) await writeJson(ownershipPath, { version: 1, entries: ownershipEntries });
+  } catch (error) {
+    for (const destination of copied.reverse()) await restoreSnapshot(destination, null).catch(() => undefined);
+    for (const [filePath, before] of manifestPreimages) await restoreSnapshot(filePath, before).catch(() => undefined);
+    if (writeOwnership) await restoreSnapshot(ownershipPath, ownershipPreimage).catch(() => undefined);
+    throw error;
   }
   return { adopted: adopted.sort(), skipped: skipped.sort() };
   });
@@ -467,16 +596,13 @@ export const remapTarget = async (ctx: EngineContext, targetId: string, nextPath
     if (!currentMapping) throw new ValidationError({ message: `unknown target ${targetId}` });
     const updated = { ...currentMapping, ...nextPaths };
     const updatedConfig = { ...decoded, targets: { ...decoded.targets, [targetId]: updated } };
+    decodeMachineLocalConfig(updatedConfig);
     const ownership = await readOwnership(ctx.stateDir);
     const ownershipPath = path.join(ctx.stateDir, "ownership.json");
     const oldMachine = await snapshotPath(machinePath);
     const oldOwnership = await snapshotPath(ownershipPath);
-    const moveCandidates = ownership.entries.filter((entry) => entry.adapter === currentMapping.adapter && (
-      entry.kind === "skill" ? path.resolve(entry.path) === path.resolve(path.join(currentMapping.skills, entry.id)) : path.resolve(entry.path) === path.resolve(currentMapping.config)
-    )).map((entry) => ({
-      source: entry.path,
-      destination: entry.kind === "skill" ? path.join(updated.skills, entry.id) : updated.config,
-      snapshot: null as PathSnapshot | null,
+    const moveCandidates = ownership.entries.filter((entry) => entry.kind === "skill" && entry.adapter === currentMapping.adapter && path.resolve(entry.path) === path.resolve(path.join(currentMapping.skills, entry.id))).map((entry) => ({
+      source: entry.path, destination: path.join(updated.skills, entry.id), snapshot: null as PathSnapshot | null,
     })).filter((move) => path.resolve(move.source) !== path.resolve(move.destination));
     const moves = [...new Map(moveCandidates.map((move) => [`${path.resolve(move.source)}\0${path.resolve(move.destination)}`, move])).values()];
     for (const move of moves) {
@@ -487,15 +613,42 @@ export const remapTarget = async (ctx: EngineContext, targetId: string, nextPath
       await (await containRoot(path.dirname(move.source))).assertContained(move.source);
       await (await containRoot(path.dirname(move.destination))).assertContained(move.destination);
     }
+    const nativeWrites = new Map<string, string>();
+    const nativePreimages = new Map<string, PathSnapshot | null>();
+    if (path.resolve(currentMapping.config) !== path.resolve(updated.config)) {
+      const adapter = ADAPTER_REGISTRY[currentMapping.adapter];
+      const ownedMcps = ownership.entries.filter((entry) => entry.kind === "mcp" && entry.adapter === currentMapping.adapter && path.resolve(entry.path) === path.resolve(currentMapping.config));
+      if (ownedMcps.length > 0) {
+        const sourceDoc = await adapter.readDocument(currentMapping.config);
+        const destinationDoc = await adapter.readDocument(updated.config);
+        const destinationIds = new Set(destinationDoc.readEntries().map((entry) => entry.id));
+        for (const entry of ownedMcps) {
+          const sourceEntry = sourceDoc.readEntries().find((item) => item.id === entry.id);
+          if (!sourceEntry) continue;
+          if (destinationIds.has(entry.id)) throw new ConflictError({ message: `remap MCP destination already contains ${entry.id}`, conflicts: [entry.id] });
+          destinationDoc.setEntry(entry.id, sourceEntry.value);
+          sourceDoc.removeEntry(entry.id);
+        }
+        nativeWrites.set(currentMapping.config, sourceDoc.render());
+        nativeWrites.set(updated.config, destinationDoc.render());
+        for (const configPath of nativeWrites.keys()) {
+          await (await containRoot(path.dirname(configPath))).assertContained(configPath);
+          nativePreimages.set(configPath, await snapshotPath(configPath));
+        }
+      }
+    }
     const entries = ownership.entries.map((entry) => {
-      const move = moves.find((item) => path.resolve(item.source) === path.resolve(entry.path));
-      return move ? { ...entry, path: move.destination } : entry;
+      const skillMove = moves.find((item) => path.resolve(item.source) === path.resolve(entry.path));
+      if (skillMove) return { ...entry, path: skillMove.destination };
+      if (entry.kind === "mcp" && path.resolve(entry.path) === path.resolve(currentMapping.config) && path.resolve(currentMapping.config) !== path.resolve(updated.config)) return { ...entry, path: updated.config };
+      return entry;
     });
     try {
       for (const move of moves) if (move.snapshot !== null) {
         await restoreSnapshot(move.destination, move.snapshot);
         await restoreSnapshot(move.source, null);
       }
+      for (const [configPath, contents] of nativeWrites) await atomicWriteFile(configPath, contents, 0o600);
       await writeJson(machinePath, updatedConfig);
       await writeJson(ownershipPath, { version: 1, entries });
     } catch (error) {
@@ -503,6 +656,7 @@ export const remapTarget = async (ctx: EngineContext, targetId: string, nextPath
         await restoreSnapshot(move.source, move.snapshot).catch(() => undefined);
         await restoreSnapshot(move.destination, null).catch(() => undefined);
       }
+      for (const [configPath, snapshot] of nativePreimages) await restoreSnapshot(configPath, snapshot).catch(() => undefined);
       await restoreSnapshot(machinePath, oldMachine).catch(() => undefined);
       await restoreSnapshot(ownershipPath, oldOwnership).catch(() => undefined);
       throw error;
@@ -582,18 +736,18 @@ export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {})
 };
 
 export interface VerifyOptions {
-  readonly run?: (command: readonly string[], timeoutMs: number) => Promise<{ readonly code: number; readonly output: string }>;
+  readonly run?: (command: readonly string[], timeoutMs: number, env?: NodeJS.ProcessEnv) => Promise<{ readonly code: number; readonly output: string }>;
   readonly resolveExecutable?: (name: string) => Promise<string | null>;
   readonly timeoutMs?: number;
 }
 export interface VerifyResult { readonly targetId: string; readonly status: "verified" | "failed" | "skipped"; readonly message: string; }
 
 const execFilePromise = promisify(execFile);
-const defaultRunner = async (command: readonly string[], timeoutMs: number): Promise<{ code: number; output: string }> => {
+const defaultRunner = async (command: readonly string[], timeoutMs: number, env?: NodeJS.ProcessEnv): Promise<{ code: number; output: string }> => {
   const [bin, ...args] = command;
   if (!bin) return { code: 127, output: "empty command" };
   try {
-    const result = await execFilePromise(bin, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024 });
+    const result = await execFilePromise(bin, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024, env: { ...process.env, ...env } });
     return { code: 0, output: `${result.stdout}${result.stderr}`.slice(0, 16_384) };
   } catch (error) {
     const e = error as NodeJS.ErrnoException & { code?: number; stdout?: string; stderr?: string };
@@ -610,13 +764,34 @@ export const runVerify = async (ctx: EngineContext, options: VerifyOptions = {})
     const adapter = ADAPTER_REGISTRY[adapterId];
     if (!adapter) { results.push({ targetId: target.id, status: "skipped", message: "unknown adapter" }); continue; }
     const command = adapter.capabilities.verifyCommand;
+    const env: NodeJS.ProcessEnv = {};
+    const targetHome = adapterId === "codex" || adapterId === "cursor"
+      ? path.dirname(path.dirname(target.config))
+      : adapterId === "opencode"
+        ? path.dirname(path.dirname(path.dirname(target.config)))
+        : adapterId === "antigravity"
+          ? path.dirname(path.dirname(path.dirname(target.config)))
+          : path.dirname(target.config);
+    env["HOME"] = targetHome;
+    env["USERPROFILE"] = targetHome;
+    if (adapterId === "codex") env["CODEX_HOME"] = path.dirname(target.config);
+    if (adapterId === "opencode") env["XDG_CONFIG_HOME"] = path.dirname(path.dirname(target.config));
+    if (adapterId === "antigravity") env["GEMINI_CLI_HOME"] = path.dirname(path.dirname(target.config));
+    if (adapterId === "claude-code") env["CLAUDE_CONFIG_DIR"] = path.dirname(target.config);
     if (command[0] === "agent") {
       const resolved = await resolveExecutable("agent");
-      if (!isCursorAgentCli(resolved)) { results.push({ targetId: target.id, status: "skipped", message: "agent is missing or belongs to another product; skipping Cursor verification" }); continue; }
+      if (!resolved) { results.push({ targetId: target.id, status: "skipped", message: "agent not found on PATH; skipping Cursor verification" }); continue; }
+      let identity = await run([resolved, "--version"], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env);
+      if (!/cursor/i.test(identity.output)) identity = await run([resolved, "--help"], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env);
+      if (identity.code !== 0 || !/cursor/i.test(identity.output)) { results.push({ targetId: target.id, status: "skipped", message: "agent did not identify itself as Cursor; skipping verification" }); continue; }
+      const result = await run([resolved!, ...command.slice(1)], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env);
+      results.push({ targetId: target.id, status: result.code === 0 ? "verified" : "failed", message: result.code === 0 ? "native CLI responded" : `native CLI exited ${result.code}` });
+      continue;
     } else if (!(await resolveExecutable(command[0]!))) {
       results.push({ targetId: target.id, status: "skipped", message: `${command[0]} not found on PATH` }); continue;
     }
-    const result = await run(command, Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000));
+    const resolved = await resolveExecutable(command[0]!);
+    const result = await run([resolved!, ...command.slice(1)], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env);
     results.push({ targetId: target.id, status: result.code === 0 ? "verified" : "failed", message: result.code === 0 ? "native CLI responded" : `native CLI exited ${result.code}` });
   }
   return results;

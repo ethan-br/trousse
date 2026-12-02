@@ -8,13 +8,15 @@ export class JsonConfigDoc implements NativeConfigDoc {
   private root: RawObject;
   private readonly slot: readonly string[];
   private readonly hiddenKeys: ReadonlySet<string>;
+  private readonly path: string;
   readonly legacyEntries?: readonly string[];
 
-  private constructor(text: string, root: RawObject, slot: readonly string[], hiddenKeys: ReadonlySet<string>, legacyEntries?: readonly string[]) {
+  private constructor(text: string, root: RawObject, slot: readonly string[], hiddenKeys: ReadonlySet<string>, path: string, legacyEntries?: readonly string[]) {
     this.text = text;
     this.root = root;
     this.slot = slot;
     this.hiddenKeys = hiddenKeys;
+    this.path = path;
     this.legacyEntries = legacyEntries;
   }
 
@@ -30,11 +32,12 @@ export class JsonConfigDoc implements NativeConfigDoc {
     }
     const root = objectOrEmpty(parsed);
     const legacy = legacySlot ? getNested(root, legacySlot) : undefined;
-    const legacyEntries = legacy !== undefined && typeof legacy === "object" && !Array.isArray(legacy)
-      ? Object.keys(legacy as RawObject)
-      : [];
-    const hiddenKeys = new Set(legacySlot && legacySlot.length > slot.length ? [legacySlot[slot.length]!] : []);
-    return new JsonConfigDoc(text, root, slot, hiddenKeys, legacyEntries);
+    const legacyIsContainer = legacy !== null && typeof legacy === "object" && !Array.isArray(legacy)
+      && !isMcpEntry(legacy)
+      && Object.values(legacy as RawObject).every((item) => item !== null && typeof item === "object" && !Array.isArray(item));
+    const legacyEntries = legacyIsContainer ? Object.keys(legacy as RawObject) : [];
+    const hiddenKeys = new Set(legacyIsContainer && legacySlot && legacySlot.length > slot.length ? [legacySlot[slot.length]!] : []);
+    return new JsonConfigDoc(text, root, slot, hiddenKeys, path, legacyEntries);
   }
 
   readEntries(): readonly NativeEntry[] {
@@ -50,8 +53,18 @@ export class JsonConfigDoc implements NativeConfigDoc {
       formattingOptions: { insertSpaces: true, tabSize: 2, eol: "\n" },
     });
     this.text = applyEdits(this.text, edits);
-    const errors: ParseError[] = [];
-    this.root = objectOrEmpty(parse(this.text, errors, { allowTrailingComma: true, disallowComments: false }));
+    let errors: ParseError[] = [];
+    let parsed: unknown = parse(this.text, errors, { allowTrailingComma: true, disallowComments: false });
+    if (errors.length > 0) {
+      this.text = removeDanglingCommas(this.text);
+      errors = [];
+      parsed = parse(this.text, errors, { allowTrailingComma: true, disallowComments: false });
+    }
+    this.root = objectOrEmpty(parsed);
+    if (errors.length > 0) {
+      const first = errors[0]!;
+      throw new AdapterParseError({ adapter: "json", path: this.path, message: `invalid config after edit: ${printParseErrorCode(first.error)}` });
+    }
   }
 
   render(): string { return this.text.endsWith("\n") ? this.text : `${this.text}\n`; }
@@ -62,3 +75,37 @@ const getNested = (root: RawObject, path: readonly string[]): unknown => {
   for (const key of path) current = objectOrEmpty(current)[key];
   return current;
 }
+
+const isMcpEntry = (value: unknown): boolean => {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as RawObject;
+  return item["type"] === "local" || item["type"] === "remote" || typeof item["command"] === "string" || Array.isArray(item["command"]) || typeof item["url"] === "string";
+};
+
+const removeDanglingCommas = (text: string): string => {
+  const remove = new Set<number>();
+  let quote = false;
+  let escape = false;
+  let lineComment = false;
+  let blockComment = false;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]!;
+    const next = text[index + 1];
+    if (lineComment) { if (char === "\n") lineComment = false; continue; }
+    if (blockComment) { if (char === "*" && next === "/") { blockComment = false; index++; } continue; }
+    if (quote) { if (escape) escape = false; else if (char === "\\") escape = true; else if (char === '"') quote = false; continue; }
+    if (char === "/" && next === "/") { lineComment = true; index++; continue; }
+    if (char === "/" && next === "*") { blockComment = true; index++; continue; }
+    if (char === '"') { quote = true; continue; }
+    if (char !== ",") continue;
+    let look = index + 1;
+    for (;;) {
+      while (/\s/.test(text[look] ?? "")) look++;
+      if (text[look] === "/" && text[look + 1] === "/") { look += 2; while (look < text.length && text[look] !== "\n") look++; continue; }
+      if (text[look] === "/" && text[look + 1] === "*") { look += 2; while (look < text.length && !(text[look] === "*" && text[look + 1] === "/")) look++; look += 2; continue; }
+      break;
+    }
+    if (text[look] === "}" || text[look] === "]") remove.add(index);
+  }
+  return [...text].filter((_char, index) => !remove.has(index)).join("");
+};

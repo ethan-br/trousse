@@ -28,9 +28,19 @@ export const findT3AntigravityTargets = async (homeDir: string, pathModule: type
   try { names = await fs.readdir(root); } catch { return []; }
   const targets: AdapterTarget[] = [];
   for (const hash of names.sort()) {
-    const config = pathModule.join(root, hash, "config", "mcp_config.json");
+    const provider = pathModule.join(root, hash);
+    const config = pathModule.join(provider, "config", "mcp_config.json");
     try { await fs.access(config); } catch { continue; }
-    targets.push({ id: `t3-antigravity-${hash}`, adapter: "antigravity", config, skills: pathModule.join(root, hash, "skills") });
+    const skills = pathModule.join(root, hash, "config", "skills");
+    try {
+      const real = await fs.realpath(skills);
+      const providerRoot = await fs.realpath(provider);
+      const geminiSkills = pathModule.join(homeDir, ".gemini", "config", "skills");
+      let realGemini: string | undefined;
+      try { realGemini = await fs.realpath(geminiSkills); } catch { /* Not linked to a standalone Gemini path. */ }
+      if (real !== providerRoot && !real.startsWith(`${providerRoot}${pathModule.sep}`) && real !== realGemini) continue;
+    } catch { /* A missing skills directory can still be created under the provider. */ }
+    targets.push({ id: `t3-antigravity-${hash}`, adapter: "antigravity", config, skills });
   }
   return targets;
 };

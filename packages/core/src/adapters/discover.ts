@@ -32,11 +32,10 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
   if (!home) return [];
   const result: AdapterTarget[] = [];
   for (const id of ADAPTER_IDS) result.push(platformPaths(id, home, paths));
-  result.push(...await findT3AntigravityTargets(home, paths));
-  // T3 provider targets override the standalone Gemini config as active hosts.
-  let providers = false;
-  try { providers = (await fs.readdir(paths.join(home, ".t3", "userdata", "providers", "antigravity"))).length > 0; } catch { /* absent */ }
-  const candidates = result.filter((target) => target.id !== "antigravity" || !providers);
+  const providers = await findT3AntigravityTargets(home, paths);
+  result.push(...providers);
+  // Suppress standalone Gemini only when a usable provider target exists.
+  const candidates = result.filter((target) => target.id !== "antigravity" || providers.length === 0);
   const existing: AdapterTarget[] = [];
   for (const target of candidates) {
     let present = false;
