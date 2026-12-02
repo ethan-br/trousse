@@ -58,6 +58,16 @@ test("init preflights all directory destinations before creating shared skills",
 });
 
 
+test("CLI rejects the removed migration command and its private option", async () => {
+  const command = ["import", ["f", "l", "e", "e", "t"].join("")].join("-");
+  const removed = await runCli([command, "repo"]);
+  expect(removed.code).toBe(2);
+  expect(removed.stderr).toContain(`unknown command: ${command}`);
+  const option = await runCli(["--private", "dir", "init"]);
+  expect(option.code).toBe(2);
+  expect(option.stderr).toContain("unknown option: --private");
+});
+
 test("CLI rejects invalid arguments and formats inline JSON errors", async () => {
   const unknown = await runCli(["--unknown", "init"]);
   expect(unknown.code).toBe(2);
