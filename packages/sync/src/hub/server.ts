@@ -35,10 +35,22 @@ export interface HubServerOptions {
   readonly rpcTimeoutMs?: number;
   readonly publicUrl?: string;
   readonly allowInsecureRemoteLogin?: boolean;
+  readonly fallbackHandler?: (request: Request, ctx: HubFallbackContext) => Promise<Response | undefined>;
+}
+export interface HubFallbackContext {
+  readonly ownerAuthorized: (request: Request, modifying?: boolean) => boolean;
+  readonly invokePeerRpc: (machineId: string, method: "plan" | "apply" | "rollback" | "doctor", input?: unknown) => Promise<unknown>;
+  readonly broadcastStoreUpdated: () => Promise<void>;
+  readonly subscribeEvents: (listener: (event: unknown) => void) => () => void;
+  readonly listPeers: () => ReturnType<HubDatabase["listPeers"]>;
 }
 export interface HubServer {
   readonly server: ReturnType<typeof Bun.serve<PeerSocketData>>;
   readonly db: HubDatabase;
+  readonly invokePeerRpc: HubFallbackContext["invokePeerRpc"];
+  readonly broadcastStoreUpdated: HubFallbackContext["broadcastStoreUpdated"];
+  readonly subscribeEvents: HubFallbackContext["subscribeEvents"];
+  readonly listPeers: HubFallbackContext["listPeers"];
   close(): void;
 }
 
@@ -60,6 +72,8 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
   const db = new HubDatabase(options.dbPath);
   if (options.ownerPassphrase !== undefined && !db.hasOwner()) db.setOwnerPassphrase(options.ownerPassphrase);
   const peers = new Map<string, ServerWebSocket<PeerSocketData>>();
+  const eventListeners = new Set<(event: unknown) => void>();
+  const publishEvent = (event: unknown): void => { for (const listener of eventListeners) { try { listener(event); } catch { /* A disconnected event consumer must not affect Hub requests. */ } } };
   const rpc = new Map<string, PendingRpc>();
   const rejectSocketRpcs = (socket: ServerWebSocket<PeerSocketData>, reason: string): void => {
     for (const [id, pending] of rpc) if (pending.ws === socket) { clearTimeout(pending.timer); rpc.delete(id); pending.reject(new Error(reason)); }
@@ -90,7 +104,9 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
   };
   const broadcast = async () => {
     const revision = await getRevision();
-    const payload = JSON.stringify({ type: "store_updated", revision, vaultRevision: await getVaultRevision() });
+    const event = { type: "store_updated", revision, vaultRevision: await getVaultRevision() };
+    const payload = JSON.stringify(event);
+    publishEvent(event);
     for (const peer of peers.values()) { try { peer.send(payload); } catch { /* closed socket */ } }
   };
   const authenticatedPeer = (request: Request, machineId: string): boolean => {
@@ -131,6 +147,28 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
     const csrf = request.headers.get("x-csrf-token");
     return csrf !== null && db.verifySession(decodeURIComponent(cookie), csrf);
   };
+  const invokePeerRpc: HubFallbackContext["invokePeerRpc"] = async (machineId, method, input) => {
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(machineId)) throw new Error("invalid machine id");
+    const socket = peers.get(machineId);
+    if (!socket || socket.readyState !== 1) throw new Error("peer offline");
+    const requestId = randomUUID();
+    return new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => { rpc.delete(requestId); reject(new Error("rpc timeout")); }, options.rpcTimeoutMs ?? 30_000);
+      rpc.set(requestId, { resolve, reject, timer, ws: socket });
+      try {
+        if (socket.send(JSON.stringify({ type: "rpc_request", requestId, method, ...(input === undefined ? {} : { input }) })) === 0) {
+          clearTimeout(timer); rpc.delete(requestId); reject(new Error("RPC send dropped"));
+        }
+      } catch (error) { clearTimeout(timer); rpc.delete(requestId); reject(error instanceof Error ? error : new Error("RPC send failed")); }
+    });
+  };
+  const fallbackContext: HubFallbackContext = {
+    ownerAuthorized: (request, modifying = false) => ownerAuthorized(request, server, modifying),
+    invokePeerRpc,
+    broadcastStoreUpdated: broadcast,
+    subscribeEvents: (listener) => { eventListeners.add(listener); return () => eventListeners.delete(listener); },
+    listPeers: () => db.listPeers(),
+  };
 
   const server = Bun.serve<PeerSocketData>({
     hostname: options.hostname ?? "0.0.0.0",
@@ -158,7 +196,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
         if (typeof body.passphrase !== "string" || !db.verifyOwnerPassphrase(body.passphrase)) return json({ error: "unauthorized" }, 401);
         const session = db.createSession();
-        return json({ csrfToken: session.csrfToken, expiresAt: session.expiresAt }, 200, { "set-cookie": sessionCookie(session.token, secure) });
+        return json({ authenticated: true, mode: "hub", csrfToken: session.csrfToken, expiresAt: session.expiresAt }, 200, { "set-cookie": sessionCookie(session.token, secure), "x-trousse-csrf": session.csrfToken });
       }
       if (url.pathname === "/api/auth/logout" && request.method === "POST") {
         if (!ownerAuthorized(request, serverRef, true)) return json({ error: "unauthorized" }, 401);
@@ -168,14 +206,14 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         return json({ ok: true }, 200, { "set-cookie": `trousse_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure ? "; Secure" : ""}` });
       }
       if (url.pathname === "/api/auth/me" && request.method === "GET") {
-        if (!ownerAuthorized(request, serverRef, false)) return json({ authenticated: false }, 401);
+        if (!ownerAuthorized(request, serverRef, false)) return json({ authenticated: false, mode: "hub" }, 401);
         const existingCookie = request.headers.get("cookie")?.match(/(?:^|;\s*)trousse_session=([^;]+)/)?.[1];
-        const validExisting = existingCookie !== undefined && db.verifySession(decodeURIComponent(existingCookie));
-        if (options.trustLocalhost === true && !validExisting) {
+        const validExisting = existingCookie === undefined ? null : db.getSessionCsrfToken(decodeURIComponent(existingCookie));
+        if (options.trustLocalhost === true && validExisting === null) {
           const session = db.createSession(); const secure = url.protocol === "https:";
-          return json({ authenticated: true, csrfToken: session.csrfToken }, 200, { "set-cookie": sessionCookie(session.token, secure) });
+          return json({ authenticated: true, mode: "hub", csrfToken: session.csrfToken }, 200, { "set-cookie": sessionCookie(session.token, secure), "x-trousse-csrf": session.csrfToken });
         }
-        return json({ authenticated: true });
+        return json({ authenticated: true, mode: "hub", ...(validExisting ? { csrfToken: validExisting } : {}) }, 200, validExisting ? { "x-trousse-csrf": validExisting } : undefined);
       }
 
       if (url.pathname === "/api/hub/join" && request.method === "POST") {
@@ -330,13 +368,16 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         }); } catch (error) { return json({ error: error instanceof Error ? error.message : "peer unavailable" }, error instanceof Error && error.message === "RPC send dropped" ? 503 : 502); }
         return json(result);
       }
+      if (url.pathname.startsWith("/api/") && !ownerAuthorized(request, serverRef, !["GET", "HEAD", "OPTIONS"].includes(request.method))) return json({ error: "unauthorized" }, 401);
+      const fallback = await options.fallbackHandler?.(request, fallbackContext);
+      if (fallback) return fallback;
       return json({ error: "not found" }, 404);
     },
     websocket: {
       open(socket) {
         const previous = peers.get(socket.data.machineId);
         if (previous && previous !== socket) { peers.delete(socket.data.machineId); previous.close(4001, "superseded"); rejectSocketRpcs(previous, "peer connection superseded"); }
-        peers.set(socket.data.machineId, socket); db.setPeerState(socket.data.machineId, { online: true });
+        peers.set(socket.data.machineId, socket); db.setPeerState(socket.data.machineId, { online: true }); publishEvent({ type: "peer_updated", machineId: socket.data.machineId, online: true });
         void Promise.all([getRevision(), getVaultRevision()]).then(([revision, vaultRevision]) => {
           if (peers.get(socket.data.machineId) === socket) socket.send(JSON.stringify({ type: "welcome", revision, vaultRevision, machineId: socket.data.machineId }));
         });
@@ -348,18 +389,19 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
           if (parsed.type === "hello") {
             if (parsed.machineId !== socket.data.machineId) { socket.close(1008, "machine identity mismatch"); return; }
             db.setPeerState(socket.data.machineId, { online: true, appliedRevision: parsed.revision, driftSummary: parsed.driftSummary });
+            publishEvent({ type: "peer_updated", machineId: socket.data.machineId, online: true, revision: parsed.revision });
           }
-          else if (parsed.type === "heartbeat") { db.setPeerState(socket.data.machineId, { online: true, appliedRevision: parsed.revision, driftSummary: parsed.driftSummary }); socket.send(JSON.stringify({ type: "pong", at: new Date().toISOString() })); }
+          else if (parsed.type === "heartbeat") { db.setPeerState(socket.data.machineId, { online: true, appliedRevision: parsed.revision, driftSummary: parsed.driftSummary }); publishEvent({ type: "peer_updated", machineId: socket.data.machineId, online: true, revision: parsed.revision }); socket.send(JSON.stringify({ type: "pong", at: new Date().toISOString() })); }
           else {
             const pending = rpc.get(parsed.requestId); if (pending?.ws === socket) { clearTimeout(pending.timer); rpc.delete(parsed.requestId); pending.resolve(parsed.ok ? { ok: true, result: parsed.result } : { ok: false, error: parsed.error }); }
           }
         } catch { socket.close(1008, "invalid message"); }
       },
       close(socket) {
-        if (peers.get(socket.data.machineId) === socket) { peers.delete(socket.data.machineId); db.setPeerState(socket.data.machineId, { online: false }); }
+        if (peers.get(socket.data.machineId) === socket) { peers.delete(socket.data.machineId); db.setPeerState(socket.data.machineId, { online: false }); publishEvent({ type: "peer_updated", machineId: socket.data.machineId, online: false }); }
         rejectSocketRpcs(socket, "peer disconnected");
       },
     },
   });
-  return { server, db, close: () => { for (const pending of rpc.values()) { clearTimeout(pending.timer); pending.resolve({ error: "server closed" }); } rpc.clear(); server.stop(true); db.close(); } };
+  return { server, db, invokePeerRpc, broadcastStoreUpdated: broadcast, subscribeEvents: (listener) => { eventListeners.add(listener); return () => eventListeners.delete(listener); }, listPeers: () => db.listPeers(), close: () => { eventListeners.clear(); for (const pending of rpc.values()) { clearTimeout(pending.timer); pending.resolve({ error: "server closed" }); } rpc.clear(); server.stop(true); db.close(); } };
 };

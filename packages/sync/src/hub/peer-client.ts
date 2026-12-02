@@ -113,6 +113,17 @@ export class HubPeerClient {
     return (await response.json() as { envelope: string | null }).envelope;
   }
 
+  async acquireOAuthLease(mcpId: string): Promise<string | undefined> {
+    const response = await this.request(`/api/sync/oauth-lease/${encodeURIComponent(mcpId)}/acquire?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST" });
+    if (response.status === 409) return undefined;
+    if (!response.ok) throw new Error(`OAuth lease acquire failed (${response.status})`);
+    return (await response.json() as { leaseToken: string }).leaseToken;
+  }
+  async releaseOAuthLease(mcpId: string, leaseToken: string): Promise<void> {
+    const response = await this.request(`/api/sync/oauth-lease/${encodeURIComponent(mcpId)}/release?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken }) });
+    if (!response.ok) throw new Error(`OAuth lease release failed (${response.status})`);
+  }
+
   async withOAuthRefreshLease<A>(mcpId: string, fn: (lease: { leaseToken: string; signal: AbortSignal; commitVault: (envelopeJson: string, expectedRevision?: string) => Promise<string> }) => Promise<A>): Promise<A> {
     const leaseUrl = `/api/sync/oauth-lease/${encodeURIComponent(mcpId)}`;
     let lease: { leaseToken: string } | null = null;

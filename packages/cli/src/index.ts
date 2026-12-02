@@ -2,11 +2,16 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { Effect } from "effect";
 import {
   adoptItems, applyPlan, atomicWriteFile, canonicalJsonString, discoverTargets, exportBundle,
   importBundle, importFromFleet, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
   resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, containRoot, type EngineContext,
 } from "@trousse/core";
+import { TrousseDaemon, createUiHandler, generateServiceManifest, startLocalUiServer } from "@trousse/daemon";
+import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService, type VaultPayload } from "@trousse/proxy";
+import { HubDatabase, joinHub, startHubServer } from "@trousse/sync";
 
 interface Args { readonly command: string; readonly positional: readonly string[]; readonly options: Readonly<Record<string, string | boolean>>; }
 
@@ -15,8 +20,8 @@ class CliArgumentError extends Error { readonly exitCode = 2; }
 const parseArgs = (argv: readonly string[]): Args => {
   const options: Record<string, string | boolean> = Object.create(null) as Record<string, string | boolean>;
   const positional: string[] = [];
-  const booleanFlags = new Set(["json", "force", "help", "overwrite", "include-machines", "shared", "adopt"]);
-  const known = new Set(["json", "force", "help", "overwrite", "include-machines", "shared", "adopt", "store", "config-dir", "state-dir", "machine", "config", "skills", "private", "digest"]);
+  const booleanFlags = new Set(["json", "force", "help", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy"]);
+  const known = new Set(["json", "force", "help", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "store", "config-dir", "state-dir", "machine", "config", "skills", "private", "digest", "port", "host", "db", "passphrase-env", "public-origin", "public-url", "token", "label", "hub-url"]);
   for (let i = 0; i < argv.length; i += 1) {
     const value = argv[i]!;
     if (!value.startsWith("--")) { positional.push(value); continue; }
@@ -133,14 +138,117 @@ const init = async (ctx: EngineContext): Promise<unknown> => {
   return { storeRoot: ctx.storeRoot, stateDir: ctx.stateDir, machineId: ctx.machineId, targets: targets.length };
 };
 
+const homeDir = (): string => process.env.HOME ?? process.env.USERPROFILE ?? process.cwd();
+const defaults = (args: Args) => ({
+  storeRoot: path.resolve(value(args, "store", path.join(homeDir(), ".trousse", "store"))),
+  stateDir: path.resolve(value(args, "state-dir", path.join(homeDir(), ".trousse", "state"))),
+  machineId: value(args, "machine", "default"),
+});
+const browserOpen = async (url: string): Promise<void> => {
+  const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+  const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+  await new Promise<void>((resolve, reject) => { const child = spawn(command, args, { stdio: "ignore", detached: true }); child.once("error", reject); child.once("spawn", () => { child.unref(); resolve(); }); });
+};
+const vaultAccess = async (storeRoot: string, stateDir: string) => {
+  const keychain = makeLiveKeychain({ configDir: path.join(stateDir, "keychain") }); const key = await ensureVaultKey(keychain);
+  const file = path.join(storeRoot, "vault", "vault.enc.json"); return { keychain, key, api: makeVaultService(file, key) };
+};
+const runServiceCommand = async (command: readonly string[]): Promise<void> => {
+  await new Promise<void>((resolve, reject) => { const child = spawn(command[0]!, command.slice(1), { stdio: "inherit" }); child.once("error", reject); child.once("close", code => code === 0 ? resolve() : reject(new Error(`service command exited ${code ?? 1}`))); });
+};
 const helpText = `Trousse — manage skills and MCPs across harnesses
 
-Commands: init, discover, adopt, remap, effective, plan, apply, status, rollback, doctor, verify, export, import, import-fleet
+Commands:
+  init | discover | adopt | remap | effective | plan | apply | status | rollback | doctor | verify
+  export FILE | import FILE | import-fleet REPO [--private DIR]
+  ui [--port N] [--host 127.0.0.1] [--open]  Start the local Web UI
+  daemon start|stop|status|install|uninstall [--port N]
+  auth MCP                               Authenticate an OAuth MCP
+  exec MCP                               Run a configured stdio MCP
+  vault status|key|set NAME|delete NAME|list
+  serve [--port N] [--host H] [--db PATH] [--passphrase-env ENV] [--trust-localhost]
+        [--public-origin URL] [--public-url URL] [--trust-proxy]
+  join HUB_URL --token INVITE [--machine ID] [--label NAME]
+  hub invite|peers|revoke [MACHINE] [--hub-url URL] [--db PATH]
+
 Global options: --store PATH --config-dir PATH --state-dir PATH --machine ID --json
 `;
 
+const runIntegrated = async (args: Args): Promise<boolean> => {
+  const { storeRoot, stateDir, machineId } = defaults(args);
+  const port = Number(value(args, "port", args.command === "ui" ? "3141" : "0"));
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new CliArgumentError("--port must be an integer from 0 to 65535");
+  if (args.command === "ui") {
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId, port });
+    const url = `http://127.0.0.1:${server.port}`; process.stdout.write(`${url}\n`); if (args.options.open) await browserOpen(url);
+    await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await server.stop(true); return true;
+  }
+  if (args.command === "daemon") {
+    const action = args.positional[0] ?? "status"; const statePath = path.join(stateDir, "daemon.json");
+    if (action === "status") { try { const state = JSON.parse(await fs.readFile(statePath, "utf8")) as { pid: number; port: number; startedAt: string }; print(args, { running: true, ...state }); } catch { print(args, { running: false }); } return true; }
+    if (action === "stop") { try { const state = JSON.parse(await fs.readFile(statePath, "utf8")) as { pid: number }; process.kill(state.pid, "SIGTERM"); print(args, { stopped: true }); } catch { print(args, { stopped: false }); } return true; }
+    const command = [process.execPath, process.argv[1] ?? "trousse", "daemon", "start", "--store", storeRoot, "--state-dir", stateDir, "--machine", machineId, "--port", String(port || 0)];
+    const manifest = generateServiceManifest({ command });
+    if (action === "install") { await fs.mkdir(path.dirname(manifest.path), { recursive: true }); await atomicWriteFile(manifest.path, manifest.contents, 0o600); for (const cmd of manifest.installCommands) await runServiceCommand(cmd); print(args, { installed: manifest.path }); return true; }
+    if (action === "uninstall") { for (const cmd of manifest.uninstallCommands) await runServiceCommand(cmd).catch(() => undefined); await fs.rm(manifest.path, { force: true }); print(args, { uninstalled: true }); return true; }
+    if (action !== "start") throw new CliArgumentError("daemon expects start, stop, status, install, or uninstall");
+    const scope = await resolveScope(storeRoot, machineId); const vault = await vaultAccess(storeRoot, stateDir);
+    const credentials = await readJsonIfPresent(path.join(stateDir, "hub-credentials.json")) as { hubUrl: string; machineId: string; token: string } | undefined;
+    const daemon = new TrousseDaemon({ stateDir, mcps: Object.fromEntries(Object.entries(scope.mcps).map(([id, item]) => [id, item.config])), vault: vault.api, proxyPort: port || 0, hub: credentials ? { ...credentials, cachePath: storeRoot } : undefined });
+    const handle = await daemon.start(); print(args, { running: true, port: handle.port, statePath: handle.statePath }); await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await daemon.stop(); return true;
+  }
+  if (args.command === "vault") {
+    const [action = "status", name] = args.positional; const vaultFile = path.join(storeRoot, "vault", "vault.enc.json");
+    if (action === "status") { try { const key = await makeLiveKeychain({ configDir: path.join(stateDir, "keychain") }).getVaultKey(); if (!key) { print(args, { unlocked: false, secrets: [], oauth: [] }); return true; } const api = makeVaultService(vaultFile, key); print(args, { unlocked: true, secrets: await Effect.runPromise(api.listSecretNames()), oauth: await Effect.runPromise(api.listOAuthMcps()) }); } catch { print(args, { unlocked: false, secrets: [], oauth: [] }); } return true; }
+    if (action === "key") { const { key } = await vaultAccess(storeRoot, stateDir); print(args, key); return true; }
+    if (action === "list") { const { api } = await vaultAccess(storeRoot, stateDir); print(args, await Effect.runPromise(api.listSecretNames())); return true; }
+    if (action === "set") { if (!name || !/^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(name)) throw new CliArgumentError("vault set requires a valid secret name"); const secret = await Bun.stdin.text(); const { api } = await vaultAccess(storeRoot, stateDir); await Effect.runPromise(api.setSecret(name, secret.replace(/\r?\n$/, ""))); print(args, { name, stored: true }); return true; }
+    if (action === "delete") { if (!name || !/^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(name)) throw new CliArgumentError("vault delete requires a valid secret name"); const { api } = await vaultAccess(storeRoot, stateDir); await Effect.runPromise(api.deleteSecret(name)); print(args, { name, deleted: true }); return true; }
+    throw new CliArgumentError("vault expects status, key, set NAME, delete NAME, or list");
+  }
+  if (args.command === "exec" || args.command === "auth") {
+    const id = args.positional[0]; if (!id || !ID_PATTERN.test(id)) throw new CliArgumentError(`${args.command} requires a valid MCP id`);
+    const scope = await resolveScope(storeRoot, machineId); const item = scope.mcps[id]; if (!item) throw new Error(`MCP not found: ${id}`); const { api } = await vaultAccess(storeRoot, stateDir);
+    if (args.command === "exec") { const payload: VaultPayload = { secrets: Object.fromEntries(await Promise.all((await Effect.runPromise(api.listSecretNames())).map(async name => [name, await Effect.runPromise(api.getSecret(name)) ?? ""]))), oauth: {} }; const code = await execStdioMcp(item.config, payload); if (typeof code === "number") process.exitCode = code; return true; }
+    if (!item.config.url || !item.config.oauth) throw new Error("MCP does not use Trousse-managed OAuth"); const result = await authorizeOAuth(id, item.config.oauth.resource ?? item.config.url, api, { openAuthorizationUrl: browserOpen }); print(args, "status" in result ? result : { connected: true }); return true;
+  }
+  if (args.command === "join") {
+    const hubUrl = args.positional[0]; const inviteToken = value(args, "token", ""); if (!hubUrl || !inviteToken) throw new CliArgumentError("join requires HUB_URL and --token INVITE");
+    const credentials = await joinHub({ hubUrl, inviteToken, machineId: machineId as never, label: typeof args.options.label === "string" ? args.options.label : undefined });
+    const target = path.join(stateDir, "hub-credentials.json"); await fs.mkdir(stateDir, { recursive: true }); await atomicWriteFile(target, canonicalJsonString(credentials), 0o600); await fs.mkdir(storeRoot, { recursive: true }); print(args, { joined: true, hubUrl: credentials.hubUrl, machineId: credentials.machineId }); return true;
+  }
+  if (args.command === "hub") {
+    const hubUrl = typeof args.options["hub-url"] === "string" ? args.options["hub-url"] : undefined;
+    if (hubUrl) {
+      const base = new URL(hubUrl); const passphraseName = "TROUSSE_HUB_PASSPHRASE"; const passphrase = process.env[passphraseName]; if (!passphrase) throw new CliArgumentError(`remote hub administration requires ${passphraseName}`);
+      const login = await fetch(new URL("/api/auth/login", base), { method: "POST", headers: { "content-type": "application/json", origin: base.origin }, body: JSON.stringify({ passphrase }), redirect: "error" });
+      if (!login.ok) throw new Error(`Hub login failed (${login.status})`);
+      const csrf = login.headers.get("x-trousse-csrf") ?? (await login.clone().json() as { csrfToken?: string }).csrfToken ?? ""; const cookie = login.headers.get("set-cookie")?.split(";")[0];
+      if (!cookie || !csrf) throw new Error("Hub login did not create an owner session");
+      const request = async (pathname: string, method = "GET", body?: unknown) => { const response = await fetch(new URL(pathname, base), { method, headers: { cookie, origin: base.origin, "x-csrf-token": csrf, ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), redirect: "error" }); if (!response.ok) throw new Error(`Hub request failed (${response.status})`); return response.status === 204 ? undefined : response.json(); };
+      const [action, machine] = args.positional;
+      if (action === "invite") { if (machine && !ID_PATTERN.test(machine)) throw new CliArgumentError("hub invite MACHINE must be a valid machine id"); print(args, await request("/api/hub/invites", "POST", { ...(machine ? { machineId: machine } : {}) })); return true; }
+      if (action === "peers") { print(args, await request("/api/hub/peers")); return true; }
+      if (action === "revoke") { if (!machine || !ID_PATTERN.test(machine)) throw new CliArgumentError("hub revoke requires MACHINE"); print(args, await request(`/api/hub/peers/${encodeURIComponent(machine)}/revoke`, "POST")); return true; }
+      throw new CliArgumentError("hub expects invite, peers, or revoke MACHINE");
+    }
+    const dbFile = path.resolve(value(args, "db", path.join(homeDir(), ".trousse", "hub.sqlite"))); await fs.mkdir(path.dirname(dbFile), { recursive: true, mode: 0o700 }); const db = new HubDatabase(dbFile);
+    try { const action = args.positional[0]; if (action === "invite") { const id = args.positional[1]; if (id !== undefined && !ID_PATTERN.test(id)) throw new CliArgumentError("hub invite MACHINE must be a valid machine id"); const invite = db.createInvite(id ?? null); print(args, invite); return true; } if (action === "peers") { print(args, db.listPeers()); return true; } if (action === "revoke") { const id = args.positional[1]; if (!id || !ID_PATTERN.test(id)) throw new CliArgumentError("hub revoke requires MACHINE"); db.revokePeer(id); print(args, { machineId: id, revoked: true }); return true; } throw new CliArgumentError("hub expects invite, peers, or revoke MACHINE"); } finally { db.close(); }
+  }
+  if (args.command === "serve") {
+    const dbPath = path.resolve(value(args, "db", path.join(homeDir(), ".trousse", "hub.sqlite"))); const host = value(args, "host", "0.0.0.0"); const envName = value(args, "passphrase-env", ""); const passphrase = envName ? process.env[envName] : undefined;
+    if (!passphrase && !args.options["trust-localhost"]) throw new CliArgumentError("serve requires --passphrase-env ENV or --trust-localhost");
+    const hub = await startHubServer({ storeRoot, dbPath, hostname: host, port: port || 0, ownerPassphrase: passphrase, trustLocalhost: args.options["trust-localhost"] === true, publicOrigin: value(args, "public-origin", "") || undefined, publicUrl: value(args, "public-url", "") || undefined, trustProxy: args.options["trust-proxy"] === true, fallbackHandler: (request, ctx) => createUiHandler({ storeRoot, stateDir, machineId, mode: "hub", hostname: host, hub: ctx })(request) });
+    print(args, { url: `http://${host}:${hub.server.port}`, dbPath }); await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); hub.close(); return true;
+  }
+  return false;
+};
+
+const readJsonIfPresent = async (file: string): Promise<unknown | undefined> => { try { return JSON.parse(await fs.readFile(file, "utf8")) as unknown; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw e; } };
+
 const run = async (args: Args): Promise<void> => {
   if (args.command === "help" || args.options["help"] === true) { print(args, helpText.trimEnd()); return; }
+  if (await runIntegrated(args)) return;
   const ctx = await context(args);
   switch (args.command) {
     case "init": print(args, await init(ctx)); return;
@@ -189,7 +297,7 @@ const run = async (args: Args): Promise<void> => {
 try {
   const args = parseArgs(process.argv.slice(2));
   const count = args.positional.length;
-  const minMax: Record<string, [number, number]> = { help: [0, 0], init: [0, 0], discover: [0, 0], adopt: [0, Number.MAX_SAFE_INTEGER], remap: [1, 1], effective: [0, 0], plan: [0, 0], apply: [0, 0], status: [0, 0], rollback: [1, 1], doctor: [0, 0], verify: [0, 0], export: [1, 1], import: [1, 1], "import-fleet": [1, 1] };
+  const minMax: Record<string, [number, number]> = { help: [0, 0], init: [0, 0], discover: [0, 0], adopt: [0, Number.MAX_SAFE_INTEGER], remap: [1, 1], effective: [0, 0], plan: [0, 0], apply: [0, 0], status: [0, 0], rollback: [1, 1], doctor: [0, 0], verify: [0, 0], export: [1, 1], import: [1, 1], "import-fleet": [1, 1], ui: [0, 0], daemon: [0, 1], auth: [1, 1], exec: [1, 1], vault: [0, 2], serve: [0, 0], join: [1, 1], hub: [1, 2] };
   const range = minMax[args.command];
   if (!range) throw new CliArgumentError(`unknown command: ${args.command}`);
   const allowedOptions: Record<string, readonly string[]> = {
@@ -198,10 +306,19 @@ try {
     effective: ["store", "machine", "json", "help"], plan: ["store", "state-dir", "machine", "json", "help"], apply: ["store", "state-dir", "machine", "digest", "force", "json", "help"],
     status: ["store", "state-dir", "machine", "json", "help"], rollback: ["state-dir", "machine", "json", "help"], doctor: ["store", "state-dir", "machine", "json", "help"], verify: ["state-dir", "machine", "json", "help"],
     export: ["store", "include-machines", "json", "help"], import: ["store", "overwrite", "json", "help"], "import-fleet": ["store", "machine", "private", "json", "help"],
+    ui: ["store", "state-dir", "machine", "port", "host", "open", "json", "help"],
+    daemon: ["store", "state-dir", "machine", "port", "json", "help"],
+    auth: ["store", "state-dir", "machine", "config-dir", "json", "help"],
+    exec: ["store", "state-dir", "machine", "config-dir", "json", "help"],
+    vault: ["store", "state-dir", "config-dir", "json", "help"],
+    serve: ["store", "state-dir", "machine", "port", "host", "db", "passphrase-env", "trust-localhost", "public-origin", "public-url", "trust-proxy", "json", "help"],
+    join: ["store", "state-dir", "machine", "token", "label", "json", "help"],
+    hub: ["db", "hub-url", "json", "help"],
   };
   const allowed = new Set(["store", "config-dir", "state-dir", "machine", ...(allowedOptions[args.command] ?? [])]);
   for (const key of Object.keys(args.options)) if (!allowed.has(key)) throw new CliArgumentError(`option --${key} is not valid for ${args.command}`);
   if (count < range[0] || count > range[1]) throw new CliArgumentError(`unexpected positional argument for ${args.command}`);
+  if (args.command === "ui" && typeof args.options.host === "string" && args.options.host !== "127.0.0.1") throw new CliArgumentError("ui only supports --host 127.0.0.1");
   await run(args);
 } catch (error) {
   const tagged = error as { _tag?: string; message?: string; conflicts?: readonly string[] };

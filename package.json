@@ -11,7 +11,9 @@
     "test": "bun test",
     "lint": "tsc --noEmit",
     "typecheck:web": "bun run --filter @trousse/web typecheck",
-    "build:web": "bun run --filter @trousse/web build"
+    "build:web": "bun run --filter @trousse/web build",
+    "embed:web": "bun run scripts/embed-web.ts",
+    "build:binary": "bun run build:web && bun run embed:web && bun build --compile packages/cli/src/index.ts --outfile dist/trousse"
   },
   "devDependencies": {
     "@types/bun": "^1.3.0",
