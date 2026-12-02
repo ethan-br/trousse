@@ -1,4 +1,6 @@
-import type { AdapterId, AuthMode, McpConfig, ScopeManifest } from "@trousse/core";
+import { Schema } from "effect";
+import { McpConfig as McpConfigSchema } from "../../core/src/schema";
+import type { AdapterId, AuthMode, McpConfig, ScopeManifest, SkillConfig } from "@trousse/core";
 
 export type ScopeId = "shared" | `machine:${string}`;
 export const ADAPTER_IDS = ["claude-code", "codex", "cursor", "opencode", "antigravity"] as const;
@@ -12,12 +14,12 @@ export interface Inventory {
   effective: Readonly<Record<string, EffectiveSummary>>; targets: Readonly<Record<string, unknown>>;
   doctorSummary: DoctorSummary; onboardingNeeded: boolean;
 }
-export interface AuthState { authenticated: boolean; csrfToken?: string }
+export interface AuthState { authenticated: boolean; mode?: "local" | "hub"; csrfToken?: string }
 export interface ApiErrorBody { error?: string; message?: string; code?: string; [key: string]: unknown }
 export class ApiError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string, readonly details?: unknown) { super(message); this.name = "ApiError"; }
 }
-export interface PlanChange { kind: "add" | "update" | "remove" | "conflict" | string; itemId: string; itemType?: "skill" | "mcp"; adapter?: AdapterId; path?: string; reason?: string }
+export interface PlanChange { kind: "add" | "update" | "remove" | "conflict" | string; itemId: string; itemType?: "skill" | "mcp"; adapter?: AdapterId; path?: string; reason?: string; diff?: string; beforePreview?: string; afterPreview?: string; changedFields?: readonly string[] }
 export interface PlanResult { planDigest: string; revision: string; machineId?: string; changes: readonly PlanChange[]; warnings: readonly { message: string; code?: string }[]; conflicts: readonly { itemId: string; message: string }[] }
 export interface ApplicationRecord { id: string; machineId?: string; appliedAt: string; planDigest: string; summary?: string }
 export interface VaultStatus { unlocked: boolean; revision: string; recoveryHint?: string; secrets: readonly { name: string }[]; oauth: readonly { mcpId: string; connected: boolean; mode?: string; expiresAt?: string }[] }
@@ -25,19 +27,29 @@ export interface DiscoveryResult { harnesses: readonly { id: AdapterId; name: st
 
 let csrfToken: string | undefined;
 export const setCsrfToken = (token: string | undefined): void => { csrfToken = token; };
+let authPromise: Promise<AuthState> | undefined;
+export const getAuthState = (): Promise<AuthState> => {
+  if (!authPromise) authPromise = request<AuthState>("/api/auth/me").then(state => { if(state.csrfToken)setCsrfToken(state.csrfToken);else if(!state.authenticated)setCsrfToken(undefined); return state; }).finally(() => { authPromise = undefined; });
+  return authPromise;
+};
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(path: string, init: RequestInit = {}, retryCsrf = true): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body !== undefined && !headers.has("content-type")) headers.set("content-type", "application/json");
   if (init.method && !["GET", "HEAD", "OPTIONS"].includes(init.method.toUpperCase()) && csrfToken) headers.set("x-csrf-token", csrfToken);
   let response: Response;
   try { response = await fetch(path, { ...init, headers, credentials: "same-origin" }); }
   catch (error) { throw new ApiError(error instanceof Error ? error.message : "The server could not be reached.", 0, "network_error"); }
+  const responseCsrf = response.headers.get("x-trousse-csrf");
+  if (responseCsrf) setCsrfToken(responseCsrf);
+  if (response.status === 401) setCsrfToken(undefined);
   const text = await response.text();
   let data: unknown;
   try { data = text ? JSON.parse(text) as unknown : undefined; } catch { data = text; }
   if (!response.ok) {
     const body = typeof data === "object" && data !== null ? data as ApiErrorBody : undefined;
+    if (response.status === 403 && body?.code?.toLowerCase().includes("csrf")) { setCsrfToken(undefined); if(retryCsrf&&path!=="/api/auth/me"){try{await getAuthState();return await request<T>(path,init,false);}catch{}} }
+    if(response.status===401){const browser=globalThis as typeof globalThis&{dispatchEvent?:(event:unknown)=>boolean;Event?:new(type:string)=>unknown};if(browser.dispatchEvent&&browser.Event)browser.dispatchEvent(new browser.Event("trousse:auth-expired"));}
     throw new ApiError(body?.message ?? body?.error ?? `Request failed (${response.status}).`, response.status, body?.code, data);
   }
   return data as T;
@@ -51,18 +63,20 @@ const query = (key: string, value?: string): string => value ? `?${key}=${encode
 
 export const api = {
   auth: {
-    me: async (): Promise<AuthState> => { const state = await get<AuthState>("/api/auth/me"); setCsrfToken(state.csrfToken); return state; },
-    login: async (passphrase: string): Promise<AuthState> => { const state = await post<AuthState>("/api/auth/login", { passphrase }); setCsrfToken(state.csrfToken); return state; },
-    logout: async (): Promise<void> => { await post<void>("/api/auth/logout"); setCsrfToken(undefined); },
+    me: (): Promise<AuthState> => getAuthState(),
+    login: async (passphrase: string): Promise<AuthState> => { const state = await post<AuthState>("/api/auth/login", { passphrase }); if(state.csrfToken)setCsrfToken(state.csrfToken); authPromise = undefined; return state; },
+    logout: async (): Promise<void> => { await post<void>("/api/auth/logout"); setCsrfToken(undefined); authPromise = undefined; },
   },
   inventory: (): Promise<Inventory> => get("/api/inventory"),
   saveScope: (scope: ScopeId, manifest: ScopeManifest, expectedRevision: string): Promise<{ revision: string }> => put(`/api/scopes/${segment(scope)}`, { manifest, expectedRevision }),
   skill: (scope: ScopeId, id: string): Promise<{ skillMd: string; files: readonly string[] }> => get(`/api/skills/${segment(scope)}/${segment(id)}`),
-  saveSkill: (scope: ScopeId, id: string, skillMd: string): Promise<{ revision: string }> => put(`/api/skills/${segment(scope)}/${segment(id)}`, { skillMd }),
+  saveSkill: (scope: ScopeId, id: string, spec: SkillConfig, markdown: string, expectedRevision: string): Promise<{ revision: string }> => put(`/api/scopes/${segment(scope)}/skills/${segment(id)}`, { spec, markdown, expectedRevision }),
+  resetOverride: (scope: ScopeId, kind: "skill" | "mcp", id: string, expectedRevision: string): Promise<{ revision: string }> => put(`/api/scopes/${segment(scope)}/${kind === "skill" ? "skills" : "mcps"}/${segment(id)}/reset`, { expectedRevision }),
   importSkillFolder: (body: { scope: ScopeId; path: string; id?: string }): Promise<unknown> => post("/api/skills/import-folder", body),
   exportBundle: (): Promise<Blob> => fetch("/api/bundle/export", { credentials: "same-origin" }).then(async response => { if (!response.ok) throw new ApiError("Bundle export failed.", response.status); return response.blob(); }),
   importBundle: (body: unknown): Promise<unknown> => post("/api/bundle/import", body),
   plan: (machineId?: string): Promise<PlanResult> => post("/api/plan", machineId ? { machineId } : {}),
+  validateMcp(value: unknown): McpConfig { return Schema.decodeUnknownSync(McpConfigSchema, { onExcessProperty: "error" })(value); },
   apply: (expectedPlanDigest: string, options: { machineId?: string; force?: boolean } = {}): Promise<ApplicationRecord> => post("/api/apply", { ...options, expectedPlanDigest }),
   history: (machineId?: string): Promise<{ applications: readonly ApplicationRecord[] }> => get(`/api/history${query("machineId", machineId)}`),
   rollback: (applicationId: string, machineId?: string): Promise<unknown> => post("/api/rollback", { applicationId, ...(machineId ? { machineId } : {}) }),
