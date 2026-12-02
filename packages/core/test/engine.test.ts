@@ -597,6 +597,17 @@ describe("plan/apply/rollback", () => {
         await fs.chmod(sourceSkill, 0o755).catch(() => undefined);
         await fs.chmod(sourceNested, 0o755).catch(() => undefined);
       }
+
+      // An interrupted prepared journal refuses rollback if a nested directory's POSIX mode changed externally.
+      await fs.chmod(sourceNested, 0o775);
+      const preparedApplied = await applyPlan(ctx);
+      const preparedJournalFile = path.join(state, "backups", `${preparedApplied.applicationId}.json`);
+      const preparedJournal = JSON.parse(await fs.readFile(preparedJournalFile, "utf8")) as { status: string };
+      preparedJournal.status = "prepared";
+      await fs.writeFile(preparedJournalFile, canonicalJsonString(preparedJournal));
+      await fs.chmod(path.join(skillsRoot, "demo", "nested"), 0o755);
+      await expect(rollbackApplication(ctx, preparedApplied.applicationId)).rejects.toThrow("refusing rollback");
+      expect(await fs.readFile(path.join(skillsRoot, "demo", "nested", "info.txt"), "utf8")).toBe("nested\n");
     });
   });
 });

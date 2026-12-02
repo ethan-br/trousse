@@ -592,7 +592,10 @@ export const rollbackApplication = async (ctx: EngineContext, applicationId: str
       const current = await snapshotPath(change.path);
       const matchesBefore = matchesSnapshot(current, change.before);
       const matchesAfter = matchesSnapshot(current, change.after);
-      const treeCompatible = current?.kind === "dir" && ((change.after?.kind === "dir" && snapshotTreeIsSubset(current, change.after)) || (change.before?.kind === "dir" && snapshotTreeIsSubset(current, change.before)));
+      const treeCompatible = current?.kind === "dir" && (
+        (change.after?.kind === "dir" && snapshotTreeIsSubset(current, change.after, journal.status === "rolling-back" && change.before === null)) ||
+        (change.before?.kind === "dir" && snapshotTreeIsSubset(current, change.before, journal.status === "prepared" && change.after === null))
+      );
       const interruptedReplacement = journal.status === "rolling-back" && current === null && change.before !== null && change.after !== null;
       const accepted = journal.status === "applied" ? matchesAfter : matchesBefore || matchesAfter || treeCompatible || interruptedReplacement;
       if (!accepted) {
@@ -609,11 +612,28 @@ export const rollbackApplication = async (ctx: EngineContext, applicationId: str
   });
 };
 
-const snapshotTreeIsSubset = (actual: Extract<PathSnapshot, { kind: "dir" }>, expected: Extract<PathSnapshot, { kind: "dir" }>): boolean => {
+const dirModeMatches = (actualMode: number | undefined, expectedMode: number | undefined, allowRemovalWidening: boolean): boolean => {
+  if (process.platform === "win32" || expectedMode === undefined) return true;
+  if (actualMode === expectedMode) return true;
+  return allowRemovalWidening && (expectedMode & 0o700) !== 0o700 && actualMode === (expectedMode | 0o700);
+};
+
+const snapshotTreeIsSubset = (
+  actual: Extract<PathSnapshot, { kind: "dir" }>,
+  expected: Extract<PathSnapshot, { kind: "dir" }>,
+  allowRemovalWidening = false,
+): boolean => {
+  if (!dirModeMatches(actual.mode, expected.mode, allowRemovalWidening)) return false;
   if (actual.dirs.some((directory) => !expected.dirs.includes(directory))) return false;
+  if (process.platform !== "win32" && expected.dirModes !== undefined) {
+    for (const directory of actual.dirs) {
+      if (!dirModeMatches(actual.dirModes?.[directory], expected.dirModes[directory], allowRemovalWidening)) return false;
+    }
+  }
   for (const [filePath, file] of Object.entries(actual.files)) {
     const expectedFile = expected.files[filePath];
     if (!expectedFile || expectedFile.sha256 !== file.sha256) return false;
+    if (process.platform !== "win32" && expectedFile.mode !== file.mode) return false;
   }
   return true;
 };
