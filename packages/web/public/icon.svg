@@ -1,6 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Trousse">
-  <rect width="64" height="64" rx="16" fill="#1f5eff"/>
-  <path d="M18 18h28v28H18z" fill="none" stroke="#fff" stroke-width="4"/>
-  <path d="M25 25h14v14H25z" fill="#fff"/>
-  <path d="M32 11v7m21 14h-7M32 53v-7M11 32h7" stroke="#bcd0ff" stroke-width="3" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Trousse">
+  <path d="M40.96 0c8.0648 0 12.0971 0 15.1775 1.5695a14.4 14.4 0 0 1 6.293 6.293C64 10.9428 64 14.9752 64 23.04v17.92c0 8.0648 0 12.0971-1.5695 15.1775a14.4 14.4 0 0 1-6.293 6.293C53.0572 64 49.0248 64 40.96 64H23.04c-8.0648 0-12.0971 0-15.1775-1.5695a14.4 14.4 0 0 1-6.293-6.293C0 53.0572 0 49.0248 0 40.96V23.04c0-8.0648 0-12.0971 1.5695-15.1775a14.4 14.4 0 0 1 6.293-6.293C10.9428 0 14.9752 0 23.04 0Z" fill="#2c3038"/>
+  <path d="M20 16H44C52 16 56 20 56 28V34C56 42 52 46 44 46H20C12 46 8 42 8 34V28C8 20 12 16 20 16Z" fill="#ffffff"/>
+  <path d="M28 21H45A3 3 0 0 1 45 27H28Z" fill="#0b0c0f"/>
+  <path d="M28 21V27H19A3 3 0 0 1 19 21Z" fill="#2c3038"/>
+  <path d="M26.5 19H29.5A1.5 1.5 0 0 1 31 20.5V27L32 35A4 4 0 0 1 24 35L25 27V20.5A1.5 1.5 0 0 1 26.5 19Z" fill="#2c3038"/>
 </svg>
