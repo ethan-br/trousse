@@ -4,4 +4,4 @@ dist/
 *.tsbuildinfo
 .DS_Store
 coverage/
-packages/cli/src/embedded-assets.generated.ts
+packages/web/dist/

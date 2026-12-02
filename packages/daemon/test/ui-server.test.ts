@@ -302,4 +302,50 @@ describe("local UI server", () => {
       await rm(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("authenticates an adapter OAuth override under its own token id and proxies that token", async () => {
+    let provider!: ReturnType<typeof Bun.serve>; provider = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request): Response => {
+      const url = new URL(request.url); const issuer = `http://127.0.0.1:${provider.port}`;
+      if (url.pathname === "/base" || url.pathname === "/codex") return new Response("", { status: 401 });
+      if (url.pathname === "/.well-known/oauth-protected-resource/base") return Response.json({ resource: `${issuer}/base`, authorization_servers: [issuer] });
+      if (url.pathname === "/.well-known/oauth-protected-resource/codex") return Response.json({ resource: `${issuer}/codex`, authorization_servers: [issuer] });
+      if (url.pathname === "/.well-known/oauth-authorization-server") return Response.json({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, registration_endpoint: `${issuer}/register`, code_challenge_methods_supported: ["S256"] });
+      if (url.pathname === "/register") return Response.json({ client_id: "test-client" });
+      if (url.pathname === "/token") return Response.json({ access_token: "adapter-access", token_type: "Bearer", expires_in: 3600 });
+      return new Response("not found", { status: 404 });
+    } });
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-adapter-oauth-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
+    await mkdir(path.join(storeRoot, "machines", "test"), { recursive: true });
+    const issuer = `http://127.0.0.1:${provider.port}`;
+    await writeFile(path.join(storeRoot, "machines", "test", "config.json"), JSON.stringify({ mcps: { sample: { url: `${issuer}/base`, oauth: { mode: "proxy" }, overrides: { codex: { url: `${issuer}/codex`, oauth: { mode: "proxy" } } } } } }));
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", localMachine: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const listed = await fetch(`${origin}/api/vault/status`, { headers: { cookie } });
+      expect((await listed.json() as { oauth: { mcpId: string }[] }).oauth.map(item => item.mcpId)).toEqual(expect.arrayContaining(["sample", "sample:codex"]));
+      const fromVaultView = await fetch(`${origin}/api/auth/mcp/${encodeURIComponent("sample:codex")}`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" });
+      expect(fromVaultView.status).toBe(200);
+      expect((await fromVaultView.json() as { url: string }).url).toContain(encodeURIComponent(`${issuer}/codex`));
+      const flow = await fetch(`${origin}/api/auth/mcp/sample`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ adapter: "codex" }) });
+      expect(flow.status).toBe(200);
+      const authFlow = await flow.json() as { url: string };
+      expect(authFlow.url).toContain(encodeURIComponent(`${issuer}/codex`));
+      const authorize = new URL(authFlow.url); const callback = new URL(authorize.searchParams.get("redirect_uri")!); callback.searchParams.set("state", authorize.searchParams.get("state")!); callback.searchParams.set("code", "test-code");
+      expect((await fetch(callback)).status).toBe(200);
+      const { makeLiveKeychain, makeVaultService, startHttpProxy } = await import("@trousse/proxy");
+      const { Effect } = await import("effect");
+      const key = await makeLiveKeychain({ configDir: path.join(stateDir, "keychain") }).getVaultKey();
+      const vault = makeVaultService(path.join(storeRoot, "vault", "vault.enc.json"), key!);
+      let adapterToken: { accessToken?: string } | undefined;
+      for (let attempt = 0; attempt < 50 && adapterToken?.accessToken !== "adapter-access"; attempt += 1) {
+        try { adapterToken = await Effect.runPromise(vault.getOAuthToken("sample:codex")); } catch { adapterToken = undefined; }
+        if (adapterToken?.accessToken !== "adapter-access") await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      expect(adapterToken?.accessToken).toBe("adapter-access");
+      expect(await Effect.runPromise(vault.getOAuthToken("sample"))).toBeUndefined();
+      const proxy = startHttpProxy({ mcps: async () => ({ sample: { url: `${issuer}/base`, oauth: { mode: "proxy" } } }), resolveMcp: (id, adapterId) => adapterId === "codex" && id === "sample" ? { url: `${issuer}/codex`, oauth: { mode: "proxy" } } : undefined, vault, loopbackToken: "local", fetcher: async (_input, init) => new Response(new Headers(init?.headers).get("authorization") ?? "none") });
+      try { expect(await (await fetch(`http://127.0.0.1:${proxy.port}/mcp/codex/sample`, { headers: { authorization: "Bearer local" } })).text()).toBe("Bearer adapter-access"); }
+      finally { proxy.stop(true); }
+    } finally { await server.stop(true); provider.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 20_000);
 });

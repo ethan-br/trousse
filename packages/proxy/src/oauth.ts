@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { Server } from "node:http";
 import { Context, Effect, Layer } from "effect";
-import { AuthRequiredError, VaultLockedError } from "@trousse/core";
+import { AuthRequiredError, VaultLockedError, type McpConfig } from "@trousse/core";
 import type { OAuthTokenRecord } from "./vault";
 import type { VaultApi } from "./vault";
 
@@ -11,6 +11,19 @@ export interface RefreshLease { acquire(mcpId: string): Promise<string | undefin
 export interface OAuthDiscovery { readonly protectedResource: Record<string, unknown>; readonly authorizationServer: Record<string, unknown>; readonly issuer: string; readonly resourceMetadataUrl: string }
 export type OAuthFetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 const safeUrl = (value: unknown): value is string => { if (typeof value !== "string") return false; try { const u = new URL(value); return u.protocol === "https:" || (u.protocol === "http:" && ["localhost", "127.0.0.1", "::1", "[::1]"].includes(u.hostname)); } catch { return false; } };
+const oauthResource = (config?: Pick<McpConfig, "url" | "oauth">): string | undefined => {
+  const value = config?.oauth?.resource ?? config?.url;
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  try { return new URL(value).toString(); } catch { return value; }
+};
+/** Adapter overrides with a different OAuth resource keep a separate vault token. */
+export const oauthTokenId = (id: string, adapterId?: string, spec?: Pick<McpConfig, "url" | "oauth">, base?: Pick<McpConfig, "url" | "oauth">): string => {
+  if (!adapterId) return id;
+  const specResource = oauthResource(spec);
+  const baseResource = oauthResource(base);
+  if (specResource && specResource !== baseResource) return `${id}:${adapterId}`;
+  return id;
+};
 const getJson = async (fetcher: OAuthFetcher, url: string, init?: RequestInit) => { const r = await fetcher(url, init); let body: any = {}; try { body = await r.json(); } catch {} return { response: r, body }; };
 const prmPath = (target: URL) => `${target.origin}/.well-known/oauth-protected-resource${target.pathname === "/" ? "" : target.pathname}`;
 export const discoverOAuth = async (resourceUrl: string, fetcher: OAuthFetcher = fetch): Promise<OAuthDiscovery> => {

@@ -1,0 +1,277 @@
+#!/bin/sh
+# Install Trousse on macOS or Linux.
+# Override with TROUSSE_VERSION, TROUSSE_INSTALL_DIR, TROUSSE_REPO, and GITHUB_TOKEN or GH_TOKEN.
+set -eu
+
+die() {
+  printf 'error: %s\n' "$1" >&2
+  exit 1
+}
+
+checksum_of() {
+  file=$1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{ print $1 }'
+    return 0
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{ print $1 }'
+    return 0
+  fi
+  die "sha256sum or shasum is required to verify the download"
+}
+
+parse_release_jq() {
+  jq -r '
+    (if (.tag_name|type) == "string" and .tag_name != "" then "tag=" + .tag_name else empty end),
+    (if (.message|type) == "string" and .message != "" then "message=" + .message else empty end),
+    ((.assets // [])[] | select((.name|type) == "string" and (.url|type) == "string" and .name != "" and .url != "") | "asset " + .name + " " + .url)
+  ' "$1"
+}
+
+parse_release_python() {
+  python3 -c '
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+tag = doc.get("tag_name") if isinstance(doc, dict) else ""
+message = doc.get("message") if isinstance(doc, dict) else ""
+if isinstance(tag, str) and tag:
+    print("tag=" + tag.replace("\n", " ").replace("\r", " "))
+if isinstance(message, str) and message:
+    print("message=" + message.replace("\n", " ").replace("\r", " "))
+for asset in (doc.get("assets") if isinstance(doc, dict) else None) or []:
+    if not isinstance(asset, dict):
+        continue
+    name, url = asset.get("name"), asset.get("url")
+    if isinstance(name, str) and isinstance(url, str) and name and url and " " not in name and " " not in url and "\n" not in name and "\n" not in url:
+        print("asset " + name + " " + url)
+' "$1"
+}
+
+parse_release_node() {
+  node -e '
+const fs = require("fs");
+const doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const tag = doc && typeof doc.tag_name === "string" ? doc.tag_name : "";
+const message = doc && typeof doc.message === "string" ? doc.message : "";
+if (tag) process.stdout.write("tag=" + tag.replace(/[\r\n]/g, " ") + "\n");
+if (message) process.stdout.write("message=" + message.replace(/[\r\n]/g, " ") + "\n");
+for (const asset of (doc && doc.assets) || []) {
+  if (!asset || typeof asset.name !== "string" || typeof asset.url !== "string") continue;
+  if (!asset.name || !asset.url || /[\s]/.test(asset.name) || /[\s]/.test(asset.url)) continue;
+  process.stdout.write("asset " + asset.name + " " + asset.url + "\n");
+}
+' "$1"
+}
+
+parse_release_bun() {
+  bun -e '
+const fs = require("fs");
+const doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const tag = doc && typeof doc.tag_name === "string" ? doc.tag_name : "";
+const message = doc && typeof doc.message === "string" ? doc.message : "";
+if (tag) process.stdout.write("tag=" + tag.replace(/[\r\n]/g, " ") + "\n");
+if (message) process.stdout.write("message=" + message.replace(/[\r\n]/g, " ") + "\n");
+for (const asset of (doc && doc.assets) || []) {
+  if (!asset || typeof asset.name !== "string" || typeof asset.url !== "string") continue;
+  if (!asset.name || !asset.url || /[\s]/.test(asset.name) || /[\s]/.test(asset.url)) continue;
+  process.stdout.write("asset " + asset.name + " " + asset.url + "\n");
+}
+' "$1"
+}
+
+parse_release_perl() {
+  perl -MJSON::PP -e '
+my $path = $ARGV[0];
+open my $fh, "<:raw", $path or die $!;
+local $/;
+my $doc = decode_json(<$fh>);
+my $tag = ref($doc) eq "HASH" && defined $doc->{tag_name} ? $doc->{tag_name} : "";
+my $message = ref($doc) eq "HASH" && defined $doc->{message} ? $doc->{message} : "";
+$tag =~ s/[\r\n]/ /g if defined $tag;
+$message =~ s/[\r\n]/ /g if defined $message;
+print "tag=$tag\n" if defined $tag && $tag ne "" && !ref($tag);
+print "message=$message\n" if defined $message && $message ne "" && !ref($message);
+my $assets = ref($doc) eq "HASH" ? $doc->{assets} : undef;
+for my $asset (ref($assets) eq "ARRAY" ? @$assets : ()) {
+  next unless ref($asset) eq "HASH";
+  my ($name, $url) = ($asset->{name}, $asset->{url});
+  next unless defined $name && defined $url && !ref($name) && !ref($url) && $name ne "" && $url ne "" && $name !~ /\s/ && $url !~ /\s/;
+  print "asset $name $url\n";
+}
+' "$1"
+}
+
+parse_release() {
+  json_path=$1
+  if command -v jq >/dev/null 2>&1; then
+    parse_release_jq "$json_path"
+  elif command -v python3 >/dev/null 2>&1; then
+    parse_release_python "$json_path"
+  elif command -v node >/dev/null 2>&1; then
+    parse_release_node "$json_path"
+  elif command -v bun >/dev/null 2>&1; then
+    parse_release_bun "$json_path"
+  elif command -v perl >/dev/null 2>&1 && perl -MJSON::PP -e 1 >/dev/null 2>&1; then
+    parse_release_perl "$json_path"
+  else
+    die "a supported JSON parser (jq, python3, node, bun, or perl with JSON::PP) is required"
+  fi
+}
+
+release_value() {
+  key=$1
+  text=$2
+  printf '%s\n' "$text" | sed -n "s/^${key}=//p" | head -n 1
+}
+
+asset_from_release() {
+  name=$1
+  text=$2
+  printf '%s\n' "$text" | awk -v name="$name" '$1 == "asset" && $2 == name { print $3; exit }'
+}
+
+fetch_to() {
+  url=$1
+  dest=$2
+  accept=$3
+  if [ -n "$token" ]; then
+    curl -fsSL --retry 3 --retry-delay 1 \
+      -H "Authorization: Bearer ${token}" \
+      -H "Accept: ${accept}" \
+      -H "User-Agent: trousse-install" \
+      -H "X-GitHub-Api-Version: 2022-11-28" \
+      -o "$dest" \
+      "$url"
+  else
+    curl -fsSL --retry 3 --retry-delay 1 \
+      -H "Accept: ${accept}" \
+      -H "User-Agent: trousse-install" \
+      -H "X-GitHub-Api-Version: 2022-11-28" \
+      -o "$dest" \
+      "$url"
+  fi
+}
+
+command -v curl >/dev/null 2>&1 || die "curl is required to download Trousse"
+command -v tar >/dev/null 2>&1 || die "tar is required to extract Trousse"
+command -v awk >/dev/null 2>&1 || die "awk is required to read the GitHub release"
+
+uname_s=$(uname -s)
+case "$uname_s" in
+  Darwin) os=darwin ;;
+  Linux) os=linux ;;
+  *) die "unsupported operating system: $uname_s" ;;
+esac
+
+uname_m=$(uname -m)
+case "$uname_m" in
+  x86_64|amd64) arch=x64 ;;
+  arm64|aarch64) arch=arm64 ;;
+  *) die "unsupported architecture: $uname_m" ;;
+esac
+
+repo=${TROUSSE_REPO:-ethan-br/trousse}
+case "$repo" in
+  ''|*' '*|*'..'*|*/*/*) die "invalid TROUSSE_REPO: $repo" ;;
+esac
+case "$repo" in
+  */*) ;;
+  *) die "TROUSSE_REPO must be owner/name" ;;
+esac
+
+version=${TROUSSE_VERSION:-latest}
+case "$version" in
+  *[!A-Za-z0-9._+-]*) die "invalid TROUSSE_VERSION: $version" ;;
+esac
+case "$version" in
+  latest) ;;
+  v*) ;;
+  [0-9]*.[0-9]*.[0-9]*) version="v${version}" ;;
+esac
+
+if [ -n "${TROUSSE_INSTALL_DIR:-}" ]; then
+  install_dir=$TROUSSE_INSTALL_DIR
+else
+  if [ -z "${HOME:-}" ]; then
+    die "HOME is not set; set TROUSSE_INSTALL_DIR"
+  fi
+  install_dir="$HOME/.local/bin"
+fi
+case "$install_dir" in
+  /) ;;
+  */) install_dir=${install_dir%/} ;;
+esac
+
+token=${GITHUB_TOKEN:-${GH_TOKEN:-}}
+archive_name="trousse-${os}-${arch}.tar.gz"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/trousse-install.XXXXXX")
+partial=""
+cleanup() {
+  if [ -n "${tmp:-}" ]; then rm -rf "$tmp"; fi
+  if [ -n "${partial:-}" ]; then rm -f "$partial"; fi
+}
+trap cleanup EXIT INT TERM
+
+if [ "$version" = "latest" ]; then
+  api="https://api.github.com/repos/${repo}/releases/latest"
+else
+  api="https://api.github.com/repos/${repo}/releases/tags/${version}"
+fi
+
+fetch_to "$api" "$tmp/release.json" "application/vnd.github+json"
+parsed=$(parse_release "$tmp/release.json") || die "could not parse the GitHub release response"
+tag=$(release_value tag "$parsed")
+message=$(release_value message "$parsed")
+if [ -z "$tag" ]; then
+  if [ -n "$message" ]; then
+    die "could not resolve a Trousse release: $message"
+  fi
+  die "could not resolve a Trousse release from $repo"
+fi
+
+archive_url=$(asset_from_release "$archive_name" "$parsed")
+sums_url=$(asset_from_release "SHA256SUMS.txt" "$parsed")
+if [ -z "$archive_url" ] || [ -z "$sums_url" ]; then
+  die "release $tag does not contain $archive_name and SHA256SUMS.txt"
+fi
+
+printf 'Downloading Trousse %s for %s-%s\n' "$tag" "$os" "$arch"
+fetch_to "$archive_url" "$tmp/$archive_name" "application/octet-stream"
+fetch_to "$sums_url" "$tmp/SHA256SUMS.txt" "application/octet-stream"
+
+expected=$(awk -v name="$archive_name" '{ sub(/\r$/, "") } $2 == name { print $1; exit }' "$tmp/SHA256SUMS.txt" | tr 'ABCDEF' 'abcdef')
+if [ -z "$expected" ]; then
+  die "SHA256SUMS.txt has no entry for $archive_name"
+fi
+actual=$(checksum_of "$tmp/$archive_name" | tr 'ABCDEF' 'abcdef')
+if [ "$expected" != "$actual" ]; then
+  printf 'error: SHA-256 mismatch for %s\nexpected %s\nactual   %s\n' "$archive_name" "$expected" "$actual" >&2
+  exit 1
+fi
+
+mkdir -p "$tmp/root"
+tar -xzf "$tmp/$archive_name" -C "$tmp/root"
+if [ ! -f "$tmp/root/trousse" ]; then
+  die "archive did not contain a trousse binary"
+fi
+
+mkdir -p "$install_dir"
+dest="$install_dir/trousse"
+if [ -d "$dest" ]; then
+  die "install destination is a directory: $dest"
+fi
+partial=$(mktemp "$install_dir/.trousse.XXXXXX")
+cp "$tmp/root/trousse" "$partial"
+chmod 0755 "$partial"
+if [ -d "$dest" ]; then
+  die "install destination is a directory: $dest"
+fi
+mv -f "$partial" "$dest"
+partial=""
+
+printf 'Installed Trousse %s to %s\n' "$tag" "$install_dir/trousse"
+case ":${PATH:-}:" in
+  *":$install_dir:"*) ;;
+  *) printf 'Add Trousse to your PATH:\n  export PATH="%s:$PATH"\n' "$install_dir" ;;
+esac

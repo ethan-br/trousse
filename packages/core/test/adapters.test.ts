@@ -168,6 +168,18 @@ describe("harness adapters", () => {
     });
   });
 
+  test("Antigravity encodes a remote MCP as httpUrl and preserves headers", () => {
+    const encoded = ADAPTER_REGISTRY.antigravity.encodeMcp("demo", { url: "http://127.0.0.1:9/mcp/antigravity/demo", headers: { "x-trousse-proxy-token": "a".repeat(24) } });
+    expect(encoded).toEqual({ httpUrl: "http://127.0.0.1:9/mcp/antigravity/demo", headers: { "x-trousse-proxy-token": "a".repeat(24) } });
+    expect(encoded).not.toHaveProperty("serverUrl");
+  });
+
+  test("OpenCode disables native OAuth when the remote MCP is proxied", () => {
+    const proxied = ADAPTER_REGISTRY.opencode.encodeMcp("demo", { url: "http://127.0.0.1:9/mcp/opencode/demo", headers: { "x-trousse-proxy-token": "a".repeat(24) } });
+    expect(proxied).toMatchObject({ type: "remote", oauth: false });
+    expect(ADAPTER_REGISTRY.opencode.encodeMcp("demo", { url: "https://mcp.example/mcp" })).not.toHaveProperty("oauth");
+  });
+
   test("Antigravity has no native OAuth or env interpolation", () => {
     const adapter = ADAPTER_REGISTRY.antigravity;
     expect(adapter.capabilities.supportsRemoteOAuth).toBe(false);

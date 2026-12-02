@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { StorageError } from "@trousse/core";
 import { generateVaultKey, parseVaultKey, encryptVaultPayload, decryptVaultPayload, saveVault, loadVault, makeVaultService, type VaultPayload } from "../src/vault";
 import { makeLiveKeychain, ensureVaultKey } from "../src/keychain";
 import { resolveStdioEnv } from "../src/exec";
@@ -144,6 +145,134 @@ describe("keychain and stdio", () => {
   });
   test("provisions one key across client instances and never changes a native backend on outage",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-key-race-"));let stored:string|undefined;let down=false;const runner=async(_cmd:string,args:readonly string[],input?:string)=>{if(down)throw new Error("temporary keyring outage");if(args[0]==="lookup")return {code:stored?0:1,stdout:stored??"",stderr:stored?"":"not found"};stored=input;return {code:0,stdout:"",stderr:""};};const a=makeLiveKeychain({configDir:dir,platform:"linux",env:{},commandRunner:runner}),b=makeLiveKeychain({configDir:dir,platform:"linux",env:{},commandRunner:runner});try{const [one,two]=await Promise.all([ensureVaultKey(a),ensureVaultKey(b)]);expect(one).toBe(two);expect(stored).toBe(one);down=true;await expect(ensureVaultKey(makeLiveKeychain({configDir:dir,platform:"linux",env:{},commandRunner:runner}))).rejects.toThrow();}finally{await rm(dir,{recursive:true,force:true});}});
   test("treats empty-output Secret Service exit 1 as missing and scopes account attributes by config dir",async()=>{const first=await mkdtemp(path.join(os.tmpdir(),"trousse-key-scope-a-")),second=await mkdtemp(path.join(os.tmpdir(),"trousse-key-scope-b-"));const accounts:string[]=[];const runner=async(_command:string,args:readonly string[])=>{accounts.push(args.at(-1)!);return {code:1,stdout:"",stderr:""};};try{expect(await makeLiveKeychain({configDir:first,platform:"linux",env:{},commandRunner:runner}).getVaultKey()).toBeUndefined();expect(await makeLiveKeychain({configDir:second,platform:"linux",env:{},commandRunner:runner}).getVaultKey()).toBeUndefined();expect(accounts[0]).not.toBe(accounts[1]);expect(accounts[0]).toMatch(/^trousse-vault-[a-f0-9]{16}$/);}finally{await rm(first,{recursive:true,force:true});await rm(second,{recursive:true,force:true});}});
+  test("falls back to a 0600 keyfile when secret-tool cannot reach Secret Service before a native backend is chosen", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-headless-key-"));
+    const deniedDir = await mkdtemp(path.join(os.tmpdir(), "trousse-key-denied-"));
+    const key = generateVaultKey();
+    const fs = await import("node:fs/promises");
+    const down = async () => ({ code: 1, stdout: "", stderr: "Could not connect: No such file or directory" });
+    const deniedText = "org.freedesktop.DBus.Error.AccessDenied: An AppArmor policy prevents this sender from sending this message";
+    try {
+      const keychain = makeLiveKeychain({ configDir: dir, platform: "linux", env: {}, commandRunner: down });
+      expect(await keychain.getVaultKey()).toBeUndefined();
+      await expect(fs.access(path.join(dir, "vault.key.backend"))).rejects.toThrow();
+      await keychain.setVaultKey(key);
+      expect(await keychain.getVaultKey()).toBe(key);
+      expect((await fs.readFile(path.join(dir, "vault.key.backend"), "utf8")).trim()).toBe("file");
+      if (process.platform !== "win32") expect((await fs.stat(path.join(dir, "vault.key"))).mode & 0o777).toBe(0o600);
+      const denied = makeLiveKeychain({ configDir: deniedDir, platform: "linux", env: {}, commandRunner: async () => ({ code: 1, stdout: "", stderr: deniedText }) });
+      await expect(denied.getVaultKey()).rejects.toBeInstanceOf(StorageError);
+      await expect(denied.setVaultKey(key)).rejects.toBeInstanceOf(StorageError);
+      await expect(fs.access(path.join(deniedDir, "vault.key"))).rejects.toThrow();
+      await expect(fs.access(path.join(deniedDir, "vault.key.backend"))).rejects.toThrow();
+      for (const sample of [
+        { stderr: "org.freedesktop.DBus.Error.InvalidArgs: Object not found", fallback: false },
+        { stderr: "GDBus.Error:org.freedesktop.DBus.Error.Spawn.ChildExited: Process org.freedesktop.secrets exited with status 1", fallback: true },
+        { stderr: "The session does not exist", fallback: true },
+      ]) {
+        const sampleDir = await mkdtemp(path.join(os.tmpdir(), "trousse-secret-class-"));
+        const sampleKeychain = makeLiveKeychain({ configDir: sampleDir, platform: "linux", env: {}, commandRunner: async () => ({ code: 1, stdout: "", stderr: sample.stderr }) });
+        try {
+          if (sample.fallback) {
+            expect(await sampleKeychain.getVaultKey()).toBeUndefined();
+            await expect(fs.access(path.join(sampleDir, "vault.key.backend"))).rejects.toThrow();
+            await sampleKeychain.setVaultKey(key);
+            expect((await fs.readFile(path.join(sampleDir, "vault.key.backend"), "utf8")).trim()).toBe("file");
+            expect(await sampleKeychain.getVaultKey()).toBe(key);
+          } else {
+            await expect(sampleKeychain.getVaultKey()).rejects.toBeInstanceOf(StorageError);
+            await expect(sampleKeychain.setVaultKey(key)).rejects.toBeInstanceOf(StorageError);
+            await expect(fs.access(path.join(sampleDir, "vault.key"))).rejects.toThrow();
+            await expect(fs.access(path.join(sampleDir, "vault.key.backend"))).rejects.toThrow();
+          }
+        } finally { await rm(sampleDir, { recursive: true, force: true }); }
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await rm(deniedDir, { recursive: true, force: true });
+    }
+  });
+  test("wraps a native secret-tool ENOENT as StorageError and does not let a lookup claim the file backend", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-native-enoent-"));
+    const key = generateVaultKey();
+    const fs = await import("node:fs/promises");
+    let stored: string | undefined;
+    let failStore = false;
+    const runner = async (_command: string, args: readonly string[], input?: string) => {
+      if (failStore && args[0] === "store") { const error = Object.assign(new Error("spawn secret-tool ENOENT"), { code: "ENOENT" }); throw error; }
+      if (args[0] === "lookup") return { code: stored ? 0 : 1, stdout: stored ?? "", stderr: stored ? "" : "not found" };
+      stored = input;
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    let releaseLookup!: () => void;
+    const lookupHold = new Promise<void>((resolve) => { releaseLookup = resolve; });
+    let lookupSeen!: () => void;
+    const lookupSeenPromise = new Promise<void>((resolve) => { lookupSeen = resolve; });
+    let releaseStore!: () => void;
+    const storeHold = new Promise<void>((resolve) => { releaseStore = resolve; });
+    let storeSeen!: () => void;
+    const storeSeenPromise = new Promise<void>((resolve) => { storeSeen = resolve; });
+    let raceStored: string | undefined;
+    let holdLookup = true;
+    const raceRunner = async (_command: string, args: readonly string[], input?: string) => {
+      if (args[0] === "lookup") {
+        if (holdLookup) { lookupSeen(); await lookupHold; return { code: 1, stdout: "", stderr: "Could not connect: No such file or directory" }; }
+        return { code: raceStored ? 0 : 1, stdout: raceStored ?? "", stderr: raceStored ? "" : "not found" };
+      }
+      if (args[0] === "store") { storeSeen(); await storeHold; raceStored = input; return { code: 0, stdout: "", stderr: "" }; }
+      return { code: 1, stdout: "", stderr: "not found" };
+    };
+    const raceDir = await mkdtemp(path.join(os.tmpdir(), "trousse-key-race-lookup-"));
+    try {
+      const native = makeLiveKeychain({ configDir: dir, platform: "linux", env: {}, commandRunner: runner });
+      await native.setVaultKey(key);
+      failStore = true;
+      await expect(native.setVaultKey(key)).rejects.toBeInstanceOf(StorageError);
+      expect((await fs.readFile(path.join(dir, "vault.key.backend"), "utf8")).trim()).toBe("native");
+      await expect(fs.access(path.join(dir, "vault.key"))).rejects.toThrow();
+      const reader = makeLiveKeychain({ configDir: raceDir, platform: "linux", env: {}, commandRunner: raceRunner });
+      const writer = makeLiveKeychain({ configDir: raceDir, platform: "linux", env: {}, commandRunner: raceRunner });
+      const lookup = reader.getVaultKey();
+      await lookupSeenPromise;
+      const store = writer.setVaultKey(key);
+      await storeSeenPromise;
+      releaseLookup();
+      expect(await lookup).toBeUndefined();
+      await expect(fs.access(path.join(raceDir, "vault.key.backend"))).rejects.toThrow();
+      releaseStore();
+      await store;
+      holdLookup = false;
+      expect((await fs.readFile(path.join(raceDir, "vault.key.backend"), "utf8")).trim()).toBe("native");
+      expect(await writer.getVaultKey()).toBe(key);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await rm(raceDir, { recursive: true, force: true });
+    }
+  });
+  test("keeps a committed native backend when secret-tool later exits because Secret Service is down", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-native-down-"));
+    const key = generateVaultKey();
+    const fs = await import("node:fs/promises");
+    let stored: string | undefined;
+    let down = false;
+    const runner = async (_command: string, args: readonly string[], input?: string) => {
+      if (down) return { code: 1, stdout: "", stderr: "GDBus.Error: org.freedesktop.DBus.Error.ServiceUnknown: org.freedesktop.secrets was not provided" };
+      if (args[0] === "lookup") return { code: stored ? 0 : 1, stdout: stored ?? "", stderr: stored ? "" : "not found" };
+      stored = input;
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    try {
+      const keychain = makeLiveKeychain({ configDir: dir, platform: "linux", env: {}, commandRunner: runner });
+      await keychain.setVaultKey(key);
+      expect(await keychain.getVaultKey()).toBe(key);
+      expect((await fs.readFile(path.join(dir, "vault.key.backend"), "utf8")).trim()).toBe("native");
+      down = true;
+      await expect(keychain.getVaultKey()).rejects.toBeInstanceOf(StorageError);
+      await expect(keychain.setVaultKey(key)).rejects.toBeInstanceOf(StorageError);
+      await expect(fs.access(path.join(dir, "vault.key"))).rejects.toThrow();
+      expect((await fs.readFile(path.join(dir, "vault.key.backend"), "utf8")).trim()).toBe("native");
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
   test("resolves required MCP refs and fails closed when missing", () => {
     expect(resolveStdioEnv({ command: "x", env_refs: ["TOKEN"] }, { secrets: {} }, { TOKEN: "base" }).TOKEN).toBe("base");
     expect(() => resolveStdioEnv({ command: "x", env_refs: ["TOKEN"] }, { secrets: {} }, {})).toThrow();
@@ -164,7 +293,35 @@ describe("local HTTP proxy", () => {
       expect((await fetch(`${base}/mcp/demo`)).status).toBe(401);
       expect((await fetch(`${base}/mcp/demo`, { headers: { authorization: "Bearer test-token", origin: "https://example.com" } })).status).toBe(403);
       const response = await fetch(`${base}/mcp/demo`, { headers: { authorization: "Bearer test-token" } }); expect(response.status).toBe(200);
+      const overridden = startHttpProxy({ mcps: { demo: { url: "https://base.example/mcp" } }, resolveMcp: (id, adapterId) => adapterId === "codex" && id === "demo" ? { url: "https://codex.example/mcp" } : undefined, vault: svc, loopbackToken: "test-token", fetcher: async (input) => new Response(String(input)) });
+      try {
+        const baseRoute = await fetch(`http://127.0.0.1:${overridden.port}/mcp/demo`, { headers: { authorization: "Bearer test-token" } });
+        const adapterRoute = await fetch(`http://127.0.0.1:${overridden.port}/mcp/codex/demo`, { headers: { authorization: "Bearer test-token" } });
+        expect(await baseRoute.text()).toBe("https://base.example/mcp");
+        expect(await adapterRoute.text()).toBe("https://codex.example/mcp");
+      } finally { overridden.stop(true); }
     } finally { server.stop(true); }
+  });
+  test("forwards the adapter OAuth token when its resource differs from the base MCP", async () => {
+    const file = path.join(os.tmpdir(), `proxy-adapter-oauth-${crypto.randomUUID()}`);
+    const vault = makeVaultService(file, generateVaultKey());
+    const base = "https://base.example/mcp";
+    const baseResource = "https://base.example/resource";
+    const codex = "https://codex.example/mcp";
+    const codexResource = "https://codex.example/resource";
+    const record = (resource: string, accessToken: string) => ({ accessToken, tokenType: "Bearer", resource, tokenEndpoint: "https://auth.example/token", registrationMode: "manual" as const, updatedAt: new Date().toISOString() });
+    await Effect.runPromise(vault.setOAuthToken("demo", record(baseResource, "base-token")));
+    await Effect.runPromise(vault.setOAuthToken("demo:codex", record(codexResource, "codex-token")));
+    const server = startHttpProxy({
+      mcps: { demo: { url: base, oauth: { mode: "proxy", resource: baseResource } } },
+      resolveMcp: (id, adapterId) => adapterId === "codex" && id === "demo" ? { url: codex, oauth: { mode: "proxy", resource: codexResource } } : undefined,
+      vault, loopbackToken: "local",
+      fetcher: async (_input, init) => new Response(new Headers(init?.headers).get("authorization") ?? "none"),
+    });
+    try {
+      expect(await (await fetch(`http://127.0.0.1:${server.port}/mcp/demo`, { headers: { authorization: "Bearer local" } })).text()).toBe("Bearer base-token");
+      expect(await (await fetch(`http://127.0.0.1:${server.port}/mcp/codex/demo`, { headers: { authorization: "Bearer local" } })).text()).toBe("Bearer codex-token");
+    } finally { server.stop(true); await rm(file, { force: true }); }
   });
   test("injects vault header references and preserves event-stream responses", async () => {
     const file = path.join(os.tmpdir(), `proxy-${crypto.randomUUID()}`); const vault = makeVaultService(file, generateVaultKey()); await Effect.runPromise(vault.setSecret("API_TOKEN", "secret-value"));

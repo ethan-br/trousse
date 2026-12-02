@@ -1,0 +1,291 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag or ref to build for a dry run (workflow_dispatch never publishes a release)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            full_verify: true
+            native_target: bun-linux-x64
+            native_archive: trousse-linux-x64.tar.gz
+            cross_target: bun-linux-arm64
+            cross_archive: trousse-linux-arm64.tar.gz
+            binary: trousse
+          - os: macos-latest
+            full_verify: false
+            native_target: bun-darwin-arm64
+            native_archive: trousse-darwin-arm64.tar.gz
+            cross_target: bun-darwin-x64
+            cross_archive: trousse-darwin-x64.tar.gz
+            binary: trousse
+          - os: windows-latest
+            full_verify: false
+            native_target: bun-windows-x64
+            native_archive: trousse-windows-x64.zip
+            cross_target: ""
+            cross_archive: ""
+            binary: trousse.exe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "latest"
+      - run: bun install --frozen-lockfile
+      - name: Verify
+        if: matrix.full_verify
+        shell: bash
+        run: |
+          bun run typecheck
+          bun run typecheck:web
+          bun run build:web
+          bun test
+      - name: Build web
+        if: ${{ !matrix.full_verify }}
+        run: bun run build:web
+      - name: Embed web assets
+        id: embed
+        run: bun run embed:web
+      - name: Compile, smoke, and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          describe() {
+            if command -v file >/dev/null 2>&1; then
+              file "$1"
+            fi
+          }
+          expect_target() {
+            path=$1
+            target=$2
+            if ! command -v file >/dev/null 2>&1; then
+              return 0
+            fi
+            info=$(file "$path")
+            case "$target" in
+              bun-linux-x64|bun-darwin-x64|bun-windows-x64) printf '%s\n' "$info" | grep -Eq 'x86-64|x86_64|PE32\+' ;;
+              bun-linux-arm64) printf '%s\n' "$info" | grep -Eq 'aarch64|ARM aarch64' ;;
+              bun-darwin-arm64) printf '%s\n' "$info" | grep -Eq 'arm64|aarch64' ;;
+              *) return 0 ;;
+            esac
+          }
+          package_binary() {
+            src=$1
+            archive=$2
+            name=$3
+            case "$archive" in
+              *.zip) return 0 ;;
+            esac
+            stage=$(mktemp -d)
+            cp "$src" "$stage/$name"
+            chmod 0755 "$stage/$name"
+            mkdir -p dist/archives
+            tar -czf "dist/archives/$archive" -C "$stage" "$name"
+            rm -rf "$stage"
+          }
+          compile_one() {
+            target=$1
+            outfile=$2
+            mkdir -p "$(dirname "$outfile")"
+            bun build --compile packages/cli/src/index.ts --target="$target" --outfile="$outfile"
+            if [ ! -f "$outfile" ] && [ -f "$outfile.exe" ]; then
+              mv "$outfile.exe" "$outfile"
+            fi
+            if [ ! -f "$outfile" ]; then
+              echo "compiled binary missing: $outfile" >&2
+              exit 1
+            fi
+            describe "$outfile"
+            expect_target "$outfile" "$target"
+          }
+          compile_one "${{ matrix.native_target }}" "dist/native/${{ matrix.binary }}"
+          bun run scripts/smoke-binary.ts "dist/native/${{ matrix.binary }}"
+          package_binary "dist/native/${{ matrix.binary }}" "${{ matrix.native_archive }}" "${{ matrix.binary }}"
+          if [ -n "${{ matrix.cross_target }}" ]; then
+            compile_one "${{ matrix.cross_target }}" "dist/cross/${{ matrix.binary }}"
+            package_binary "dist/cross/${{ matrix.binary }}" "${{ matrix.cross_archive }}" "${{ matrix.binary }}"
+          fi
+      - name: Package Windows zip
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binary = Join-Path (Get-Location) "dist/native/${{ matrix.binary }}"
+          if (-not (Test-Path -LiteralPath $binary)) { throw "compiled binary missing: $binary" }
+          $archives = Join-Path (Get-Location) "dist/archives"
+          New-Item -ItemType Directory -Force -Path $archives | Out-Null
+          $zip = [System.IO.Path]::GetFullPath((Join-Path $archives "${{ matrix.native_archive }}"))
+          if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+          $stage = Join-Path $env:RUNNER_TEMP ("trousse-zip-stage-" + [guid]::NewGuid().ToString("n"))
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath $binary -Destination (Join-Path $stage "trousse.exe")
+          Push-Location $stage
+          try { Compress-Archive -Path "trousse.exe" -DestinationPath $zip -Force }
+          finally { Pop-Location }
+          $header = [System.IO.File]::ReadAllBytes($zip)
+          if ($header.Length -lt 2 -or $header[0] -ne 0x50 -or $header[1] -ne 0x4B) { throw "$zip is not a zip archive" }
+          $extract = Join-Path $env:RUNNER_TEMP ("trousse-zip-check-" + [guid]::NewGuid().ToString("n"))
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract
+          $entries = @(Get-ChildItem -LiteralPath $extract)
+          $exe = Join-Path $extract "trousse.exe"
+          if ($entries.Count -ne 1 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            $found = @(Get-ChildItem -Recurse -LiteralPath $extract | ForEach-Object { $_.FullName.Substring($extract.Length) }) -join ', '
+            throw "Expand-Archive did not extract trousse.exe at the archive root. Found: $found"
+          }
+      - name: Reset embedded web stub
+        if: always() && steps.embed.outcome == 'success'
+        continue-on-error: true
+        run: bun run scripts/embed-web.ts --reset
+      - name: Upload native archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.native_archive }}
+          path: dist/archives/${{ matrix.native_archive }}
+          if-no-files-found: error
+      - name: Upload cross archive
+        if: matrix.cross_target != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.cross_archive }}
+          path: dist/archives/${{ matrix.cross_archive }}
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Write SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          files=(
+            trousse-darwin-arm64.tar.gz
+            trousse-darwin-x64.tar.gz
+            trousse-linux-arm64.tar.gz
+            trousse-linux-x64.tar.gz
+            trousse-windows-x64.zip
+          )
+          : > SHA256SUMS.txt
+          while IFS= read -r file; do
+            if [ ! -f "$file" ]; then
+              echo "missing release archive: $file" >&2
+              ls -la >&2
+              exit 1
+            fi
+            sha256sum "$file" >> SHA256SUMS.txt
+          done < <(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
+          malformed=$(grep -Ev '^[0-9a-f]{64}  [^ ].+$' SHA256SUMS.txt || true)
+          if [ -n "$malformed" ]; then
+            echo "SHA256SUMS.txt has a malformed line" >&2
+            printf '%s\n' "$malformed" >&2
+            exit 1
+          fi
+          test "$(wc -l < SHA256SUMS.txt)" -eq 5
+          sha256sum -c SHA256SUMS.txt
+          echo "SHA256SUMS.txt"
+          cat SHA256SUMS.txt
+      - name: Upload checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS.txt
+          path: release/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          repo="${GH_REPO:?GH_REPO is required}"
+          files=(
+            release/trousse-linux-x64.tar.gz
+            release/trousse-linux-arm64.tar.gz
+            release/trousse-darwin-arm64.tar.gz
+            release/trousse-darwin-x64.tar.gz
+            release/trousse-windows-x64.zip
+            release/SHA256SUMS.txt
+          )
+          view_err=$(mktemp)
+          if gh release view "$tag" --repo "$repo" --json id --jq .id >/dev/null 2>"$view_err"; then
+            echo "error: GitHub Release $tag already exists. Refusing to delete or replace a draft or published release." >&2
+            rm -f "$view_err"
+            exit 1
+          elif ! grep -qi 'release not found' "$view_err"; then
+            echo "error: unable to check GitHub Release $tag" >&2
+            cat "$view_err" >&2
+            rm -f "$view_err"
+            exit 1
+          fi
+          rm -f "$view_err"
+          gh api "repos/${repo}/git/ref/tags/${tag}" >/dev/null
+          created=$(gh api --method POST "repos/${repo}/releases" \
+            -f tag_name="$tag" \
+            -f name="$tag" \
+            -F draft=true \
+            -F generate_release_notes=true)
+          release_id=$(printf '%s' "$created" | jq -r '.id // empty')
+          case "$release_id" in
+            ''|*[!0-9]*) echo "error: could not capture a numeric draft release id for $tag" >&2; exit 1 ;;
+          esac
+          upload_base=$(printf '%s' "$created" | jq -r '.upload_url // empty' | sed 's/{.*$//')
+          case "$upload_base" in
+            https://uploads.github.com/*/assets) ;;
+            *) echo "error: unexpected upload url for release $release_id" >&2; exit 1 ;;
+          esac
+          for file in "${files[@]}"; do
+            name=$(basename "$file")
+            gh api --method POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/octet-stream" \
+              "${upload_base}?name=${name}" \
+              --input "$file" >/dev/null
+          done
+          actual=$(gh api "repos/${repo}/releases/${release_id}" --jq '.assets[].name' | LC_ALL=C sort)
+          expected=$(printf '%s\n' \
+            SHA256SUMS.txt \
+            trousse-darwin-arm64.tar.gz \
+            trousse-darwin-x64.tar.gz \
+            trousse-linux-arm64.tar.gz \
+            trousse-linux-x64.tar.gz \
+            trousse-windows-x64.zip | LC_ALL=C sort)
+          if [ "$actual" != "$expected" ]; then
+            echo "error: release $release_id assets do not match the expected set; leaving it as a draft" >&2
+            printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual" >&2
+            exit 1
+          fi
+          gh api --method PATCH "repos/${repo}/releases/${release_id}" -F draft=false >/dev/null
+          if [ "$(gh api "repos/${repo}/releases/${release_id}" --jq .draft)" != "false" ]; then
+            echo "error: release $release_id is still a draft" >&2
+            exit 1
+          fi
