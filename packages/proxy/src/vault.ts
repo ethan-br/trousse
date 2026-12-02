@@ -88,7 +88,7 @@ export const withVaultLock = async <T>(vaultPath: string, fn: () => Promise<T>):
   const lockPath = `${absolute}.lock`; let lock;
   try {
     await fs.mkdir(path.dirname(absolute), { recursive: true, mode: 0o700 });
-    for (let i = 0; ; i++) { try { lock = await fs.open(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600); await lock.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() })); break; } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST" || i > 200) throw e; try { const info = JSON.parse(await fs.readFile(lockPath, "utf8")) as { pid?: number; createdAt?: number }; let stale = typeof info.createdAt === "number" && Date.now() - info.createdAt > 30_000; if (!stale && Number.isInteger(info.pid) && info.pid! > 0) { try { process.kill(info.pid!, 0); } catch (probe) { stale = (probe as NodeJS.ErrnoException).code === "ESRCH"; } } if (stale) { await fs.rm(lockPath, { force: true }); continue; } } catch (readError) { if ((readError as NodeJS.ErrnoException).code === "ENOENT") continue; } if (i > 200) throw e; await delay(25); } }
+    for (let i = 0; ; i++) { try { lock = await fs.open(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600); await lock.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() })); break; } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; try { const raw = await fs.readFile(lockPath, "utf8"); let stale = false; if (!raw.trim()) { const stat = await fs.stat(lockPath); stale = Date.now() - stat.mtimeMs > 2_000; } else { const info = JSON.parse(raw) as { pid?: number }; if (Number.isInteger(info.pid) && info.pid! > 0) { try { process.kill(info.pid!, 0); } catch (probe) { stale = (probe as NodeJS.ErrnoException).code === "ESRCH"; } } } if (stale) { const reclaim = `${lockPath}.reclaim-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`; try { await fs.rename(lockPath, reclaim); await fs.rm(reclaim, { force: true }); continue; } catch (reclaimError) { if ((reclaimError as NodeJS.ErrnoException).code === "ENOENT") continue; } } } catch (readError) { if ((readError as NodeJS.ErrnoException).code === "ENOENT") continue; } if (i >= 200) throw e; await delay(25); } }
     return await fn();
   } finally { try { await lock?.close(); } finally { try { if (lock) await fs.rm(lockPath, { force: true }); } finally { release(); if (mutexes.get(absolute) === queued) mutexes.delete(absolute); } } }
 };
@@ -117,6 +117,7 @@ export interface VaultApi {
   readonly listSecretNames: () => Effect.Effect<readonly string[], VaultLockedError>;
   readonly getOAuthToken: (id: string) => Effect.Effect<OAuthTokenRecord | undefined, VaultLockedError>;
   readonly setOAuthToken: (id: string, token: OAuthTokenRecord) => Effect.Effect<void, VaultLockedError>;
+  readonly updateOAuthTokenIf: (id: string, expected: Pick<OAuthTokenRecord, "accessToken" | "resource">, token: OAuthTokenRecord) => Effect.Effect<OAuthTokenRecord | undefined, VaultLockedError>;
   readonly deleteOAuthToken: (id: string) => Effect.Effect<void, VaultLockedError>;
   readonly listOAuthMcps: () => Effect.Effect<readonly string[], VaultLockedError>;
 }
@@ -138,6 +139,18 @@ export const makeVaultService = (vaultPath: string, key: Uint8Array | string): V
     listSecretNames: () => read.pipe(Effect.map((v) => Object.keys(v.payload.secrets))),
     getOAuthToken: (n) => read.pipe(Effect.map((v) => v.payload.oauth[n])),
     setOAuthToken: (n, v) => mutate((p) => { p.oauth[n] = v; }),
+    updateOAuthTokenIf: (n, expected, next) => Effect.tryPromise({ try: async () => withVaultLock(vaultPath, async () => {
+      let existing: LoadedVault;
+      try { existing = await loadVaultUnlocked(vaultPath, key); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw e; }
+      const current = existing.payload.oauth[n];
+      if (!current) return undefined;
+      if (current.accessToken !== expected.accessToken || current.resource !== expected.resource) return current;
+      const payload = safePayload(existing.payload) as { secrets: Record<string, string>; oauth: Record<string, OAuthTokenRecord> };
+      payload.oauth[n] = next;
+      await saveVaultUnlocked(vaultPath, key, payload, { expectedRevision: existing.revision, vaultId: existing.vaultId });
+      return next;
+    }), catch: () => new VaultLockedError({ message: "Vault operation failed" }) }),
     deleteOAuthToken: (n) => mutate((p) => { delete p.oauth[n]; }),
     listOAuthMcps: () => read.pipe(Effect.map((v) => Object.keys(v.payload.oauth))),
   };

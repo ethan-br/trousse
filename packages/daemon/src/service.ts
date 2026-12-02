@@ -7,11 +7,11 @@ export type ServicePlatform = "darwin" | "linux" | "win32";
 export interface ServiceManifest { readonly platform: ServicePlatform; readonly path: string; readonly contents: string; readonly installCommands: readonly (readonly string[])[]; readonly uninstallCommands: readonly (readonly string[])[] }
 export interface ServiceOptions { readonly platform?: ServicePlatform; readonly homeDir?: string; readonly command?: readonly string[] }
 const xml = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
-const systemdArg = (s: string): string => {
+const systemdArg = (s: string, escapeDollar = true): string => {
   if (/[\u0000-\u001f\u007f]/.test(s)) throw new ValidationError({ message: "Systemd service arguments cannot contain control characters" });
   if (s.length === 0) return '""';
   if (!/[\s'"\\;%$]/.test(s) && !s.startsWith("'")) return s;
-  return `"${s.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("$", () => "$$")}"`;
+  return `"${s.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("$", () => escapeDollar ? "$$" : "$")}"`;
 };
 const windowsArg = (s: string): string => { if (s && !/[\s"]/.test(s)) return s; let out = '"', slashes = 0; for (const c of s) { if (c === "\\") slashes++; else if (c === '"') { out += "\\".repeat(slashes * 2 + 1) + '"'; slashes = 0; } else { out += "\\".repeat(slashes) + c; slashes = 0; } } return out + "\\".repeat(slashes * 2) + '"'; };
 const windowsArgs = (args: readonly string[]) => args.map(windowsArg).join(" ");
@@ -22,7 +22,7 @@ export const generateServiceManifest = (options: ServiceOptions = {}): ServiceMa
     return { platform, path: target, contents: `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key><string>dev.trousse.daemon</string><key>ProgramArguments</key><array>${arr}</array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>\n`, installCommands: [["launchctl", "load", target]], uninstallCommands: [["launchctl", "unload", target]] };
   }
   if (platform === "linux") {
-    const target = path.join(home, ".config/systemd/user/trousse-daemon.service"); const command = options.command.map(systemdArg).join(" ");
+    const target = path.join(home, ".config/systemd/user/trousse-daemon.service"); const command = [systemdArg(exe!, false), ...args.map((arg) => systemdArg(arg))].join(" ");
     return { platform, path: target, contents: `[Unit]\nDescription=Trousse user daemon\nAfter=default.target\n\n[Service]\nExecStart=${command}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n`, installCommands: [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "trousse-daemon.service"]], uninstallCommands: [["systemctl", "--user", "disable", "--now", "trousse-daemon.service"], ["systemctl", "--user", "daemon-reload"]] };
   }
   const target = path.join(home, "AppData/Roaming/Trousse/TrousseDaemon.xml"); const argsXml = xml(windowsArgs(args));
