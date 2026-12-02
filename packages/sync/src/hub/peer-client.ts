@@ -49,6 +49,9 @@ export class HubPeerClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private revision = "";
   private installTail: Promise<void> = Promise.resolve();
+  private readyResolve!: () => void;
+  private readyPromise: Promise<void> = new Promise(resolve => { this.readyResolve = resolve; });
+  private readonly activeTasks = new Set<Promise<void>>();
   constructor(readonly options: HubPeerClientOptions) {}
 
   private async request(pathname: string, init: RequestInit = {}): Promise<Response> {
@@ -112,6 +115,12 @@ export class HubPeerClient {
     if (!response.ok) throw new Error(`hub vault pull failed (${response.status})`);
     return (await response.json() as { envelope: string | null }).envelope;
   }
+  async pullVaultState(): Promise<{ envelope: string | null; revision: string }> {
+    const response = await this.request(`/api/sync/vault?machine=${encodeURIComponent(this.options.machineId)}`);
+    if (!response.ok) throw new Error(`hub vault pull failed (${response.status})`);
+    const body = await response.json() as { envelope: string | null; vaultRevision: string };
+    return { envelope: body.envelope, revision: body.vaultRevision };
+  }
 
   async acquireOAuthLease(mcpId: string): Promise<string | undefined> {
     const response = await this.request(`/api/sync/oauth-lease/${encodeURIComponent(mcpId)}/acquire?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST" });
@@ -140,19 +149,28 @@ export class HubPeerClient {
         if (!response.ok) controller.abort(new Error("OAuth refresh lease lost"));
       }).catch(() => controller.abort(new Error("OAuth refresh lease renewal failed")));
     }, 15_000);
-    try { return await fn({ leaseToken: lease.leaseToken, signal: controller.signal, commitVault: (envelopeJson, expectedRevision) => this.pushVault(envelopeJson, expectedRevision, { mcpId, leaseToken: lease!.leaseToken }) }); }
+    let failure: unknown;
+    try {
+      const authoritative = await this.pullVaultState();
+      const vaultPath = path.join(this.options.cachePath, "vault", "vault.enc.json"); const guard = await containRoot(this.options.cachePath); await guard.assertContained(vaultPath);
+      if (authoritative.envelope === null) await fs.rm(vaultPath, { force: true }); else await atomicWriteFile(vaultPath, authoritative.envelope, 0o600);
+      if (controller.signal.aborted) throw controller.signal.reason ?? new Error("OAuth refresh lease lost");
+      return await fn({ leaseToken: lease.leaseToken, signal: controller.signal, commitVault: (envelopeJson, expectedRevision = authoritative.revision) => { if (controller.signal.aborted) return Promise.reject(controller.signal.reason ?? new Error("OAuth refresh lease lost")); return this.pushVault(envelopeJson, expectedRevision, { mcpId, leaseToken: lease!.leaseToken }); } });
+    } catch (error) { failure = error; throw error; }
     finally {
       if (renewal) clearInterval(renewal); renewal = null;
-      await this.request(`${leaseUrl}/release?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken: lease.leaseToken }) });
+      try { const response = await this.request(`${leaseUrl}/release?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken: lease.leaseToken }) }); if (!response.ok) throw new Error(`OAuth lease release failed (${response.status})`); }
+      catch (error) { if (failure === undefined) throw error; }
     }
   }
 
   start(): void { this.stopped = false; this.connect(); }
-  stop(): void {
+  async stop(): Promise<void> {
     this.stopped = true;
     if (this.heartbeat) clearInterval(this.heartbeat);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.heartbeat = null; this.reconnectTimer = null; this.socket?.close(); this.socket = null;
+    this.heartbeat = null; this.reconnectTimer = null; this.readyResolve(); this.socket?.close(); this.socket = null;
+    await Promise.allSettled([...this.activeTasks, this.installTail]);
   }
   private connect(): void {
     if (this.stopped) return;
@@ -165,16 +183,17 @@ export class HubPeerClient {
       socket.send(JSON.stringify({ type: "hello", machineId: this.options.machineId, label: this.options.machineId, revision: this.revision }));
       this.heartbeat = setInterval(() => socket.send(JSON.stringify({ type: "heartbeat", revision: this.revision })), this.options.heartbeatMs ?? 15_000);
     };
-    socket.onmessage = (event) => { void this.handleMessage(String(event.data), socket); };
+    socket.onmessage = (event) => { const task = this.handleMessage(String(event.data), socket).finally(() => this.activeTasks.delete(task)); this.activeTasks.add(task); };
     socket.onclose = () => { if (this.heartbeat) clearInterval(this.heartbeat); this.heartbeat = null; this.socket = null; if (!this.stopped) this.reconnectTimer = setTimeout(() => this.connect(), 1_000); };
     socket.onerror = () => socket.close();
   }
   private async handleMessage(raw: string, socket: WebSocket): Promise<void> {
     try {
       const message = decodeHubMessage(JSON.parse(raw));
-      if (message.type === "welcome") { this.revision = message.revision; await this.pullSnapshot(); }
+      if (message.type === "welcome") { this.revision = message.revision; try { await this.pullSnapshot(); } finally { this.readyResolve(); } }
       else if (message.type === "store_updated") { this.options.onStoreUpdated?.(message.revision); await this.pullSnapshot(); }
       else if (message.type === "rpc_request") {
+        await this.readyPromise;
         const handler = this.options.onRpc?.[message.method];
         try {
           if (!handler) throw new Error(`no handler registered for ${message.method}`);

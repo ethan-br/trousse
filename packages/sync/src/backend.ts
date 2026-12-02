@@ -16,10 +16,10 @@ export const StoreBundleSnapshot = Schema.Struct({
 });
 export type StoreBundleSnapshot = Schema.Schema.Type<typeof StoreBundleSnapshot>;
 
-export const VaultEnvelope = Schema.Struct({
-  version: Schema.Literal(1),
-  ciphertext: Schema.String,
-});
+export const VaultEnvelope = Schema.Union(
+  Schema.Struct({ version: Schema.Literal(1), ciphertext: Schema.String }),
+  Schema.Struct({ version: Schema.Literal(1), vaultId: Schema.String, revision: Schema.Number, updatedAt: Schema.String, alg: Schema.Literal("AES-256-GCM"), iv: Schema.String, ciphertext: Schema.String }),
+);
 export type VaultEnvelope = Schema.Schema.Type<typeof VaultEnvelope>;
 
 export interface PullResult {

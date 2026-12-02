@@ -23,7 +23,7 @@ export interface PlanChange { kind: "add" | "update" | "remove" | "conflict" | s
 export interface PlanResult { planDigest: string; revision: string; machineId?: string; changes: readonly PlanChange[]; warnings: readonly { message: string; code?: string }[]; conflicts: readonly { itemId: string; message: string }[] }
 export interface ApplicationRecord { id: string; machineId?: string; appliedAt: string; planDigest: string; summary?: string }
 export interface VaultStatus { unlocked: boolean; revision: string; recoveryHint?: string; secrets: readonly { name: string }[]; oauth: readonly { mcpId: string; connected: boolean; mode?: string; expiresAt?: string }[] }
-export interface DiscoveryResult { harnesses: readonly { id: AdapterId; name: string; path?: string; available: boolean }[]; skills: readonly { id: string; name: string; harness: AdapterId; path: string; adopted?: boolean }[]; mcps: readonly { id: string; name: string; harness: AdapterId; path: string; adopted?: boolean }[] }
+export interface DiscoveryResult { harnesses: readonly { id: AdapterId; name: string; path?: string; available: boolean }[]; skills: readonly { id: string; name: string; harness: AdapterId; targetId?: string; path: string; adopted?: boolean }[]; mcps: readonly { id: string; name: string; harness: AdapterId; targetId?: string; path: string; adopted?: boolean }[] }
 
 let csrfToken: string | undefined;
 export const setCsrfToken = (token: string | undefined): void => { csrfToken = token; };
@@ -82,7 +82,7 @@ export const api = {
   history: (machineId?: string): Promise<{ applications: readonly ApplicationRecord[] }> => get(`/api/history${query("machineId", machineId)}`),
   rollback: (applicationId: string, machineId?: string): Promise<unknown> => post("/api/rollback", { applicationId, ...(machineId ? { machineId } : {}) }),
   discover: (): Promise<DiscoveryResult> => post("/api/discover"),
-  adopt: (items: readonly { id: string; kind: "skill" | "mcp"; harness: AdapterId; scope: ScopeId }[]): Promise<unknown> => post("/api/adopt", { items }),
+  adopt: (items: readonly { id: string; kind: "skill" | "mcp"; harness: AdapterId; targetId?: string; scope: ScopeId }[]): Promise<unknown> => post("/api/adopt", { items }),
   doctor: (machineId?: string): Promise<{ diagnostics: readonly Diagnostic[] }> => get(`/api/doctor${query("machineId", machineId)}`),
   verify: (machineId?: string): Promise<{ ok: boolean; diagnostics: readonly Diagnostic[] }> => post("/api/verify", machineId ? { machineId } : {}),
   vault: {

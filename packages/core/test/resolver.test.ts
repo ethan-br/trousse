@@ -860,6 +860,11 @@ describe("managed path containment", () => {
 });
 
 describe("strict manifest decoding", () => {
+  test("allows optional string sequences but keeps standard fields scalar", () => {
+    const parsed = parseFrontmatter("---\nname: agent-desktop\ndescription: Desktop automation.\nrequirements:\n  - agent-desktop\n---\n");
+    expect(parsed?.requirements).toEqual(["agent-desktop"]);
+    expect(() => parseFrontmatter("---\nname: tool\ndescription: [a, b]\n---\n")).toThrow(ValidationError);
+  });
   test("rejects unknown root and nested keys", async () => {
     await withTempDir(async (directory) => {
       await createStore(directory, {});

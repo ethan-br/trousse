@@ -45,9 +45,12 @@ Create an invite on the Hub host and join a machine with the returned token:
 
 ```sh
 trousse hub invite workstation-1 --db ~/.trousse/hub.sqlite
-trousse join https://hub.example --token INVITE_TOKEN --machine workstation-1 --label "Workstation 1"
+export TROUSSE_JOIN_TOKEN='INVITE_TOKEN'
+trousse join https://hub.example --token-env TROUSSE_JOIN_TOKEN --machine workstation-1 --label "Workstation 1"
 trousse daemon start
 ```
+
+For scripts, `printf '%s' "$TROUSSE_JOIN_TOKEN" | trousse join https://hub.example --token-stdin ...` also reads the invite without putting it in process arguments. The legacy `--token INVITE_TOKEN` option remains supported. Remote Hub URLs require HTTPS; `--allow-insecure-remote` explicitly opts out for trusted networks.
 
 `trousse hub peers` lists registered peers and `trousse hub revoke MACHINE` revokes one. Hub mode mounts the same Web UI and API behind Hub owner-session and CSRF checks. Peer machines keep a local cache and reconnect to synchronize it.
 

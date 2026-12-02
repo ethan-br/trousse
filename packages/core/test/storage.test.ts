@@ -428,17 +428,18 @@ describe("store revision", () => {
     });
   });
 
-  test("changes with content and respects the machine scope", async () => {
+  test("changes with content and includes all configured machines in the global revision", async () => {
     await withTempDir(async (directory) => {
       const storeRoot = path.join(directory, "store");
       await seedStore(storeRoot);
 
-      const sharedOnly = await computeStoreRevision(storeRoot);
+      const globalRevision = await computeStoreRevision(storeRoot);
       const machineOne = await computeStoreRevision(storeRoot, "m1");
-      expect(sharedOnly).not.toBe(machineOne);
+      expect(globalRevision).not.toBe(machineOne);
 
       await writeTextFile(path.join(storeRoot, "machines", "m2", "config.json"), '{"machine":"m2","proxyPort":1}\n');
       expect(await computeStoreRevision(storeRoot, "m1")).toBe(machineOne);
+      expect(await computeStoreRevision(storeRoot)).not.toBe(globalRevision);
 
       await writeTextFile(path.join(storeRoot, "shared", "skills", "writing", "SKILL.md"), "# writing v2\n");
       expect(await computeStoreRevision(storeRoot, "m1")).not.toBe(machineOne);

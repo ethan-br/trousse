@@ -7,6 +7,9 @@ import { TrousseDaemon } from "../src/daemon";
 import { createUiHandler } from "../src/ui-server";
 import { HubDatabase, HubPeerClient, startHubServer } from "@trousse/sync";
 import { makeVaultService, generateVaultKey } from "@trousse/proxy";
+import { ensureFreshToken } from "@trousse/proxy";
+import { Effect } from "effect";
+import { promises as fs } from "node:fs";
 
 describe("Hub mounted UI integration", () => {
   test("restores the same session CSRF after Hub restart and mounts UI under Hub auth", async () => {
@@ -34,6 +37,33 @@ describe("Hub mounted UI integration", () => {
     try { const lease = createHubRefreshLease(client); const token = await lease.acquire("sample-mcp"); expect(typeof token).toBe("string"); await lease.release("sample-mcp", token!); }
     finally { client.stop(); hub.close(); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
+
+  test("commits a rotated OAuth refresh token under the Hub lease before another peer refreshes", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-refresh-")); const storeRoot = path.join(dir, "hub-store"); const hub = await startHubServer({ storeRoot, dbPath: path.join(dir, "hub.sqlite"), hostname: "127.0.0.1", port: 0 });
+    const peerA = hub.db.consumeInvite(hub.db.createInvite().token, "peer-a")!; const peerB = hub.db.consumeInvite(hub.db.createInvite().token, "peer-b")!;
+    const cacheA = path.join(dir, "peer-a-cache"); const cacheB = path.join(dir, "peer-b-cache"); const key = generateVaultKey();
+    const vaultA = makeVaultService(path.join(cacheA, "vault", "vault.enc.json"), key); const vaultB = makeVaultService(path.join(cacheB, "vault", "vault.enc.json"), key);
+    const clientA = new HubPeerClient({ hubUrl: `http://127.0.0.1:${hub.server.port}`, machineId: "peer-a" as never, token: peerA.bearerToken, cachePath: cacheA });
+    const clientB = new HubPeerClient({ hubUrl: `http://127.0.0.1:${hub.server.port}`, machineId: "peer-b" as never, token: peerB.bearerToken, cachePath: cacheB });
+    try {
+      await Effect.runPromise(vaultA.setOAuthToken("sample", { accessToken: "access-old", refreshToken: "refresh-old", tokenType: "Bearer", expiresAt: new Date(Date.now() - 60_000).toISOString(), clientId: "client", tokenEndpoint: "https://issuer.example/token", resource: "https://mcp.example/", registrationMode: "manual", updatedAt: new Date().toISOString() }));
+      await clientA.pushVault(await fs.readFile(path.join(cacheA, "vault", "vault.enc.json"), "utf8"));
+      clientA.start(); clientB.start();
+      let refreshCalls = 0;
+      const fetcher = async (_input: string | URL | Request, init?: RequestInit) => {
+        refreshCalls += 1; const body = String(init?.body ?? "");
+        if (!body.includes("refresh_token=refresh-old")) return new Response("stale refresh token reused", { status: 400 });
+        return Response.json({ access_token: "access-new", refresh_token: "refresh-new", token_type: "Bearer", expires_in: 3600 });
+      };
+      const refreshed = await ensureFreshToken("sample", vaultA, { lease: createHubRefreshLease(clientA), fetcher });
+      expect(refreshed.refreshToken).toBe("refresh-new"); expect(refreshCalls).toBe(1);
+      await clientB.pullSnapshot();
+      const peerToken = await Effect.runPromise(vaultB.getOAuthToken("sample"));
+      expect(peerToken?.accessToken).toBe("access-new"); expect(peerToken?.refreshToken).toBe("refresh-new");
+      const second = await ensureFreshToken("sample", vaultB, { fetcher });
+      expect(second.refreshToken).toBe("refresh-new"); expect(refreshCalls).toBe(1);
+    } finally { await clientA.stop(); await clientB.stop(); hub.close(); await rm(dir, { recursive: true, force: true }); }
+  }, 20_000);
 
   test("daemon peer executes engine RPCs through its Hub connection", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-hub-rpc-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");

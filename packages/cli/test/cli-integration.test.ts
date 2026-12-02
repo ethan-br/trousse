@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { generateVaultKey } from "@trousse/proxy";
 
 const cli = path.resolve(import.meta.dir, "../src/index.ts");
-const run = async (home: string, args: string[], input?: string) => {
-  const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe" });
+const run = async (home: string, args: string[], input?: string, vaultKey?: string) => {
+  const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, HOME: home, USERPROFILE: home, ...(vaultKey ? { TROUSSE_VAULT_KEY: vaultKey } : {}) }, stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 };
@@ -13,10 +14,11 @@ const run = async (home: string, args: string[], input?: string) => {
 describe("integrated CLI commands", () => {
   test("handles vault input, daemon status, Hub invites, and option validation", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-integration-"));
+    const vaultKey = generateVaultKey();
     try {
-      const vault = await run(home, ["vault", "set", "API_KEY", "--store", path.join(home, "store"), "--state-dir", path.join(home, "state")], "secret-value\n");
+      const vault = await run(home, ["vault", "set", "API_KEY", "--store", path.join(home, "store"), "--state-dir", path.join(home, "state")], "secret-value\n", vaultKey);
       expect(vault.exitCode).toBe(0); expect(vault.stdout).not.toContain("secret-value");
-      const listed = await run(home, ["vault", "list", "--store", path.join(home, "store"), "--state-dir", path.join(home, "state")]); expect(listed.stdout).toContain("API_KEY"); expect(listed.stdout).not.toContain("secret-value");
+      const listed = await run(home, ["vault", "list", "--store", path.join(home, "store"), "--state-dir", path.join(home, "state")], undefined, vaultKey); expect(listed.stdout).toContain("API_KEY"); expect(listed.stdout).not.toContain("secret-value");
       const status = await run(home, ["daemon", "status", "--state-dir", path.join(home, "missing-state")]); expect(status.exitCode).toBe(0); expect(status.stdout).toContain("false");
       const invite = await run(home, ["hub", "invite", "peer-a", "--db", path.join(home, "hub.sqlite")]); expect(invite.exitCode).toBe(0); expect(invite.stdout).toContain("token");
       const invalid = await run(home, ["ui", "--port", "70000"]); expect(invalid.exitCode).toBe(2); expect(invalid.stderr).toContain("--port");

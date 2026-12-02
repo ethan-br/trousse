@@ -643,7 +643,7 @@ const validateSnapshot = (snapshot: PathSnapshot | null, filePath: string): void
   }
 };
 
-export interface AdoptOptions { readonly ids?: readonly string[]; readonly scope?: "shared" | "machine"; readonly targets?: readonly string[]; }
+export interface AdoptOptions { readonly ids?: readonly string[]; readonly scope?: "shared" | "machine"; readonly targets?: readonly string[]; readonly kind?: "skill" | "mcp"; }
 
 export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {}): Promise<{ adopted: readonly string[]; skipped: readonly string[] }> => {
   return withStateLock(ctx.stateDir, async () => {
@@ -674,7 +674,7 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
       targetManifests.set(layer, manifest);
     }
     let skillNames: string[] = [];
-    try { skillNames = await fs.readdir(target.skills); } catch { /* No native skills folder. */ }
+    try { if (options.kind !== "mcp") skillNames = await fs.readdir(target.skills); } catch { /* No native skills folder. */ }
     for (const id of skillNames.sort()) {
       if (wanted && !wanted.has(id)) continue;
       if (!ID_PATTERN.test(id)) { skipped.push(`${target.id}/${id}: invalid id`); continue; }
@@ -695,6 +695,7 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
       ownershipEntries.push({ id, targetId: target.id, kind: "skill", adapter: adapter.id, path: source, sha256: skillSnapshotHash(tree), installedAt: now() });
       adopted.push(`${target.id}/${id}`);
     }
+    if (options.kind === "skill") continue;
     let doc;
     try {
       await (await containRoot(path.dirname(target.config))).assertContained(target.config);

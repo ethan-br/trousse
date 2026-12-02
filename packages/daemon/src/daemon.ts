@@ -1,14 +1,16 @@
 import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { applyPlan, atomicWriteFile, planMachine, rollbackApplication, runDoctor, StorageError, type EngineContext } from "@trousse/core";
+import { applyPlan, atomicWriteFile, containRoot, planMachine, rollbackApplication, runDoctor, StorageError, type EngineContext } from "@trousse/core";
 import { acquireFileLock, startHttpProxy, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
 import type { RefreshLease } from "@trousse/proxy";
 import { HubPeerClient, type HubPeerClientOptions } from "@trousse/sync";
+import { Effect } from "effect";
+import type { VaultApi } from "@trousse/proxy";
 
 export interface DaemonOptions extends Omit<HttpProxyOptions, "loopbackToken"> { readonly stateDir: string; readonly proxyToken?: string; readonly hub?: HubPeerClientOptions; readonly engineContext?: EngineContext; readonly beforeStart?: () => Promise<void>; readonly afterStop?: () => Promise<void>; readonly protectStateFile?: (path: string) => Promise<void>; readonly drainTimeoutMs?: number }
 export interface DaemonHandle { readonly port: number; readonly proxyToken: string; readonly statePath: string; stop(): Promise<void> }
-const protectWindowsState = async (dirPath: string) => {
+export const protectWindowsState = async (dirPath: string) => {
   const script = [
     "$ErrorActionPreference = 'Stop'",
     "$p = [Console]::In.ReadLine()",
@@ -50,23 +52,28 @@ export class TrousseDaemon {
       throw error;
     }
     const proxyToken = this.options.proxyToken ?? randomBytes(32).toString("base64url");
-    if (this.options.hub) {
-      const hub = this.options.hub;
-      const context = this.options.engineContext ?? { storeRoot: hub.cachePath, stateDir: this.options.stateDir, machineId: hub.machineId };
-      this.peerClient = new HubPeerClient({ ...hub, onRpc: {
-        plan: async () => planMachine(context),
-        apply: async (input) => applyPlan(context, input as { expectedPlanDigest?: string; force?: boolean }),
-        rollback: async (input) => { const body = input as { applicationId: string }; await rollbackApplication(context, body.applicationId); return { rolledBack: true }; },
-        doctor: async () => runDoctor(context),
-        ...hub.onRpc,
-      } });
-      this.peerClient.start();
-    }
-    let server: ReturnType<typeof startHttpProxy>; try { server=startHttpProxy({ ...this.options, refreshLease: this.peerClient ? createHubRefreshLease(this.peerClient) : this.options.refreshLease, loopbackToken: proxyToken }); } catch(error) { this.peerClient?.stop(); this.peerClient = undefined; await this.releaseStateLock(); throw error; } const statePath = path.join(this.options.stateDir, "daemon.json"); const port = server.port ?? this.options.proxyPort ?? 0;
+    let server: ReturnType<typeof startHttpProxy> | undefined;
     try {
+      if (this.options.hub) {
+        const hub = this.options.hub;
+        const context = this.options.engineContext ?? { storeRoot: hub.cachePath, stateDir: this.options.stateDir, machineId: hub.machineId };
+        this.peerClient = new HubPeerClient({ ...hub, onRpc: {
+          plan: async () => planMachine(context),
+          apply: async (input) => applyPlan(context, input as { expectedPlanDigest?: string; force?: boolean }),
+          rollback: async (input) => { const body = input as { applicationId: string }; await rollbackApplication(context, body.applicationId); return { rolledBack: true }; },
+          doctor: async () => runDoctor(context),
+          ...hub.onRpc,
+        } });
+        this.peerClient.start();
+      }
+      server = startHttpProxy({ ...this.options, refreshLease: this.peerClient ? createHubRefreshLease(this.peerClient, this.options.vault) : this.options.refreshLease, loopbackToken: proxyToken });
+      const statePath = path.join(this.options.stateDir, "daemon.json"); const port = server.port ?? this.options.proxyPort ?? 0;
       await atomicWriteFile(statePath, `${JSON.stringify({ pid: process.pid, port, proxyToken, startedAt: new Date().toISOString() }, null, 2)}\n`, 0o600);
-    } catch (error) { await server.stop(true); this.peerClient?.stop(); this.peerClient = undefined; await this.releaseStateLock(); throw error; }
-    this.activeServer = server; const handle: DaemonHandle = { port, proxyToken, statePath, stop: () => this.stop() }; this.handle = handle; return handle;
+      this.activeServer = server; const handle: DaemonHandle = { port, proxyToken, statePath, stop: () => this.stop() }; this.handle = handle; return handle;
+    } catch (error) {
+      if (server) await server.stop(true).catch(() => undefined);
+      await this.peerClient?.stop(); this.peerClient = undefined; await this.releaseStateLock(); throw error;
+    }
     });
   }
   private async releaseStateLock(){const handle=this.stateLockHandle;this.stateLockHandle=undefined;if(handle)await handle.release();}
@@ -81,14 +88,34 @@ export class TrousseDaemon {
       try { drained = await Promise.race([active.stop(false).then(() => true, () => false), new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), this.options.drainTimeoutMs ?? 5000); })]); } catch { drained = false; }
       if (timer) clearTimeout(timer); if (!drained) { try { await active.stop(true); } catch { /* shutdown still removes persistent state */ } }
     }
-    this.peerClient?.stop(); this.peerClient = undefined;
+    await this.peerClient?.stop(); this.peerClient = undefined;
     try { await fs.rm(handle.statePath, { force: true }); await this.options.afterStop?.(); } finally { await this.releaseStateLock(); }
   }
   private activeServer?: ReturnType<typeof startHttpProxy>;
 }
 export const startTrousseDaemon = (options: DaemonOptions): Promise<DaemonHandle> => new TrousseDaemon(options).start();
 
-export const createHubRefreshLease = (client: HubPeerClient): RefreshLease => ({
+export const createHubRefreshLease = (client: HubPeerClient, vault?: VaultApi): RefreshLease => ({
   acquire: (mcpId) => client.acquireOAuthLease(mcpId),
   release: (mcpId, leaseToken) => client.releaseOAuthLease(mcpId, leaseToken),
+  withLease: (mcpId, fn) => client.withOAuthRefreshLease(mcpId, async lease => fn({
+    signal: lease.signal,
+    beforeRefresh: async () => {},
+    afterCommit: async () => {
+      const vaultPath = path.join(client.options.cachePath, "vault", "vault.enc.json");
+      const contents = await fs.readFile(vaultPath, "utf8");
+      try { await lease.commitVault(contents); }
+      catch (error) {
+        if (!vault || !(error instanceof Error) || !error.message.includes("(409)")) throw error;
+        const refreshed = await Effect.runPromise(vault.getOAuthToken(mcpId));
+        if (!refreshed) throw error;
+        const authoritative = await client.pullVaultState();
+        const guard = await containRoot(client.options.cachePath);
+        await guard.assertContained(vaultPath);
+        if (authoritative.envelope === null) await fs.rm(vaultPath, { force: true }); else await atomicWriteFile(vaultPath, authoritative.envelope, 0o600);
+        await Effect.runPromise(vault.setOAuthToken(mcpId, refreshed));
+        await lease.commitVault(await fs.readFile(vaultPath, "utf8"), authoritative.revision);
+      }
+    },
+  })),
 });

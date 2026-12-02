@@ -658,9 +658,9 @@ const collectFiles = async (
 };
 
 /**
- * Deterministic revision over the shared layer and, optionally, one machine
- * layer. Git metadata and sync conflict copies never influence the result, and
- * hashing is completely independent of the local OS hostname.
+ * Deterministic revision over the shared layer and either every configured
+ * machine layer or one selected machine layer. Git metadata and sync conflict
+ * copies never influence the result.
  */
 export const computeStoreRevision = async (storeRoot: string, machineId?: string): Promise<string> => {
   if (machineId !== undefined && !ID_PATTERN.test(machineId)) {
@@ -669,7 +669,7 @@ export const computeStoreRevision = async (storeRoot: string, machineId?: string
 
   const guard = await containRoot(storeRoot);
   const configuredMachinesLower = await listConfiguredMachines(guard);
-  const scopes = machineId === undefined ? ["shared"] : ["shared", `machines/${machineId}`];
+  const scopes = machineId === undefined ? ["shared", ...[...configuredMachinesLower].sort().map((id) => `machines/${id}`)] : ["shared", `machines/${machineId}`];
   const hash = createHash("sha256");
 
   for (const scope of scopes) {
