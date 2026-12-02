@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { StorageError, ValidationError } from "../src/errors";
 import type { FileSnapshot, PathSnapshot } from "../src/storage";
@@ -82,6 +81,19 @@ describe("atomic writes", () => {
       }
 
       expect(temporaryMode).toBe(0o600);
+      expect((await fs.stat(target)).mode & 0o777).toBe(0o600);
+    });
+  });
+
+  test.skipIf(process.platform === "win32")("enforces 0600 final mode even under a restrictive umask", async () => {
+    await withTempDir(async (directory) => {
+      const target = path.join(directory, "strict.json");
+      const previousUmask = process.umask(0o200);
+      try {
+        await atomicWriteFile(target, "secret", 0o600);
+      } finally {
+        process.umask(previousUmask);
+      }
       expect((await fs.stat(target)).mode & 0o777).toBe(0o600);
     });
   });
@@ -204,6 +216,10 @@ describe("snapshots", () => {
         { kind: "dir", files: { "a/b.txt": file, "A/B.txt": file }, dirs: [] },
         { kind: "dir", files: { "a/b.txt": file }, dirs: ["A/b.txt"] },
         { kind: "dir", files: { a: file, "a/b.txt": file }, dirs: [] },
+        { kind: "dir", files: {}, dirs: ["bad?name"] },
+        { kind: "dir", files: { "NUL.txt": file }, dirs: [] },
+        { kind: "dir", files: { "trailing.": file }, dirs: [] },
+        { kind: "dir", files: { "trailing ": file }, dirs: [] },
       ];
 
       for (const snapshot of malformed) {
@@ -216,12 +232,50 @@ describe("snapshots", () => {
     });
   });
 
+  test("preserves files named __proto__ across snapshot round trips", async () => {
+    await withTempDir(async (directory) => {
+      const target = path.join(directory, "proto-skill");
+      await writeTextFile(path.join(target, "__proto__"), "own entry\n");
+
+      const captured = await snapshotPath(target);
+      expect(captured?.kind).toBe("dir");
+      if (captured?.kind === "dir") {
+        expect(Object.keys(captured.files)).toEqual(["__proto__"]);
+      }
+
+      const restored = path.join(directory, "proto-restored");
+      await restoreSnapshot(restored, captured);
+      expect(await fs.readFile(path.join(restored, "__proto__"), "utf8")).toBe("own entry\n");
+    });
+  });
+
   test("portable relative path rules reject Windows and escaping syntax", () => {
     for (const key of ["a", "a/b", "chapter 2.md", "nested/file.sync-conflict-20260101-120000-X.md"]) {
       expect(isPortableRelativePath(key)).toBe(true);
     }
     const nul = String.fromCharCode(0);
-    for (const key of ["", "/a", "a/", "a//b", ".", "..", "a/../b", "a\\b", "C:/a", "foo:bar", `a${nul}b`]) {
+    for (const key of [
+      "",
+      "/a",
+      "a/",
+      "a//b",
+      ".",
+      "..",
+      "a/../b",
+      "a\\b",
+      "C:/a",
+      "foo:bar",
+      "bad?name",
+      "bad*name",
+      "a<b",
+      "NUL",
+      "NUL.txt",
+      "COM1.md",
+      "dir/LPT9",
+      "trailing.",
+      "trailing ",
+      `a${nul}b`,
+    ]) {
       expect(isPortableRelativePath(key)).toBe(false);
     }
   });
@@ -265,15 +319,30 @@ describe("path safety", () => {
     });
   });
 
-  test.skipIf(!symlinks)("tolerates symlinked parents such as macOS /var", async () => {
+  test.skipIf(!symlinks)("tolerates symlinked parents such as macOS /var while rejecting interior links via both spellings", async () => {
     await withTempDir(async (directory) => {
       const real = path.join(directory, "real");
       const link = path.join(directory, "link");
-      await fs.mkdir(real, { recursive: true });
+      await fs.mkdir(path.join(real, "shared"), { recursive: true });
       await fs.symlink(real, link, "dir");
 
       await expect(assertWithinRoot(real, path.join(link, "nested", "file.txt"))).resolves.toBeUndefined();
       await expect(assertWithinRoot(link, path.join(real, "nested", "file.txt"))).resolves.toBeUndefined();
+
+      // Interior symlink pointing elsewhere inside the same root must be rejected
+      // regardless of whether the caller spells the target through `real` or `link`.
+      await fs.mkdir(path.join(real, "other"), { recursive: true });
+      await fs.symlink(path.join(real, "other"), path.join(real, "shared", "alias"), "dir");
+
+      await expect(
+        assertWithinRoot(real, path.join(real, "shared", "alias", "file.txt")),
+      ).rejects.toBeInstanceOf(StorageError);
+      await expect(
+        assertWithinRoot(real, path.join(link, "shared", "alias", "file.txt")),
+      ).rejects.toBeInstanceOf(StorageError);
+      await expect(
+        assertWithinRoot(link, path.join(real, "shared", "alias", "file.txt")),
+      ).rejects.toBeInstanceOf(StorageError);
     });
   });
 
@@ -430,7 +499,6 @@ describe("store revision", () => {
 
 describe("sync conflicts", () => {
   test("recognises only unambiguous conflict file names", () => {
-    const hostname = os.hostname();
     const conflicts = [
       "notes.sync-conflict-20260101-120000-ABCDEF.md",
       "report (conflicted copy 2026-01-01).md",
@@ -438,7 +506,6 @@ describe("sync conflicts", () => {
       "Copy of notes.md",
       "notes-conflict-20260101.md",
     ];
-    if (hostname !== "") conflicts.push(`notes-${hostname}.md`);
 
     for (const name of conflicts) {
       expect(isSyncConflictName(name)).toBe(true);
@@ -458,21 +525,36 @@ describe("sync conflicts", () => {
     }
   });
 
-  test("lists conflicts relative to the store, ignoring git", async () => {
+  test("lists conflicts relative to the store, detects foreign OneDrive device copies consistently, and ignores git", async () => {
     await withTempDir(async (directory) => {
       const storeRoot = path.join(directory, "store");
+      await writeTextFile(path.join(storeRoot, "shared", "notes.md"), "base\n");
+      await writeTextFile(path.join(storeRoot, "shared", "notes-draft.md"), "draft\n");
+      await writeTextFile(path.join(storeRoot, "machines", "m1", "config.json"), '{"mcps":{}}\n');
+      const before = await computeStoreRevision(storeRoot, "m1");
+
+      await writeTextFile(path.join(storeRoot, "shared", "notes-OFFICE-LAPTOP.md"), "foreign onedrive\n");
+      await writeTextFile(path.join(storeRoot, "shared", "notes-m1.md"), "configured machine onedrive\n");
       await writeTextFile(path.join(storeRoot, "shared", "notes.sync-conflict-20260101-120000-ABCDEF.md"), "x");
       await writeTextFile(path.join(storeRoot, "shared", "report (conflicted copy).md"), "x");
       await writeTextFile(path.join(storeRoot, "machines", "m1", "Copy of plan.md"), "x");
       await writeTextFile(path.join(storeRoot, "machines", "m1", "chapter 2.md"), "x");
-      await writeTextFile(path.join(storeRoot, "shared", "readme.md"), "ok");
       await writeTextFile(path.join(storeRoot, ".git", "ignored.sync-conflict-x.md"), "ignored");
 
       expect(await detectSyncConflicts(storeRoot)).toEqual([
         "machines/m1/Copy of plan.md",
+        "shared/notes-OFFICE-LAPTOP.md",
+        "shared/notes-m1.md",
         "shared/notes.sync-conflict-20260101-120000-ABCDEF.md",
         "shared/report (conflicted copy).md",
       ]);
+
+      // Adding foreign OneDrive copies must not alter the revision, while
+      // ordinary assets (`chapter 2.md`, `notes-draft.md`) DO affect it.
+      const withChapter = await computeStoreRevision(storeRoot, "m1");
+      expect(withChapter).not.toBe(before);
+      await writeTextFile(path.join(storeRoot, "shared", "notes-OFFICE-LAPTOP.md"), "changed conflict\n");
+      expect(await computeStoreRevision(storeRoot, "m1")).toBe(withChapter);
     });
   });
 });

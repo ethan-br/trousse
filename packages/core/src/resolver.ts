@@ -59,22 +59,28 @@ const STDIO_ONLY_FIELDS = ["command", "args", "cwd", "env", "env_refs"] as const
 const isTransportMode = (value: unknown): value is TransportMode =>
   value === "stdio" || value === "streamable-http" || value === "sse";
 
+const transportKind = (mode: TransportMode): "stdio" | "remote" =>
+  mode === "stdio" ? "stdio" : "remote";
+
 /**
- * Infers the transport a config fragment implies. An explicit `transport` wins;
- * otherwise a url means remote and a command means stdio.
+ * Infers the transport a config fragment implies, preserving an inherited
+ * remote protocol (`sse` vs `streamable-http`) when a layer changes only `url`.
  */
-const inferTransport = (config: Readonly<Record<string, unknown>>): TransportMode | undefined => {
+const inferTransport = (
+  config: Readonly<Record<string, unknown>>,
+  inherited?: TransportMode,
+): TransportMode | undefined => {
   if (isTransportMode(config["transport"])) return config["transport"];
-  if (config["url"] !== undefined) return "streamable-http";
+  if (config["url"] !== undefined) {
+    return inherited !== undefined && inherited !== "stdio" ? inherited : "streamable-http";
+  }
   if (config["command"] !== undefined) return "stdio";
   return undefined;
 };
 
-/** Transport-specific fields that must not survive a switch. */
-const incompatibleFields = (from: TransportMode, to: TransportMode): readonly string[] => {
-  if (from === to) return [];
-  return to === "stdio" ? REMOTE_ONLY_FIELDS : STDIO_ONLY_FIELDS;
-};
+/** Transport-specific fields that must not survive a switch between stdio and remote. */
+const incompatibleFieldsForTarget = (to: TransportMode): readonly string[] =>
+  to === "stdio" ? REMOTE_ONLY_FIELDS : STDIO_ONLY_FIELDS;
 
 const mergeFields = <T extends object>(
   layers: readonly Layer<T>[],
@@ -103,29 +109,41 @@ const mergeOverrides = (
 } => {
   const overrides: Partial<Record<AdapterId, McpAdapterOverride>> = {};
   const sources: Record<string, SourceLayer> = {};
-  const transports: Partial<Record<AdapterId, TransportMode>> = {};
+  const adapterTransports: Partial<Record<AdapterId, TransportMode>> = {};
+  let baseTransport: TransportMode | undefined;
   let lastSource: SourceLayer | undefined;
 
   for (const { source, value } of layers) {
+    if (value !== undefined) {
+      const inferredBase = inferTransport(value as unknown as Readonly<Record<string, unknown>>, baseTransport);
+      if (inferredBase !== undefined) baseTransport = inferredBase;
+    }
     if (value?.overrides === undefined) continue;
     for (const adapter of ADAPTER_IDS) {
       const override = value.overrides[adapter];
       if (override === undefined) continue;
       const target = (overrides[adapter] ??= {}) as Record<string, unknown>;
       const overrideRecord = override as Readonly<Record<string, unknown>>;
-      const previousTransport = transports[adapter];
-      const nextTransport = inferTransport(overrideRecord);
+      const inheritedTransport = adapterTransports[adapter] ?? baseTransport;
+      const nextTransport = inferTransport(overrideRecord, inheritedTransport);
 
-      if (nextTransport !== undefined && previousTransport !== undefined && nextTransport !== previousTransport) {
-        for (const field of incompatibleFields(previousTransport, nextTransport)) {
+      if (nextTransport !== undefined) {
+        // Clear any earlier-layer fields belonging to the opposite transport kind,
+        // even when the earlier override only set partial fields (e.g. headers/args).
+        for (const field of incompatibleFieldsForTarget(nextTransport)) {
           const sourceKey = `overrides.${adapter}.${field}`;
           if (sources[sourceKey] !== undefined && sources[sourceKey] !== source) {
             delete target[field];
             delete sources[sourceKey];
           }
         }
-        target["transport"] = nextTransport;
-        sources[`overrides.${adapter}.transport`] = source;
+        if (
+          inheritedTransport !== undefined &&
+          transportKind(inheritedTransport) !== transportKind(nextTransport)
+        ) {
+          target["transport"] = nextTransport;
+          sources[`overrides.${adapter}.transport`] = source;
+        }
       }
 
       for (const [field, fieldValue] of Object.entries(overrideRecord)) {
@@ -134,7 +152,7 @@ const mergeOverrides = (
         sources[`overrides.${adapter}.${field}`] = source;
       }
 
-      if (nextTransport !== undefined) transports[adapter] = nextTransport;
+      if (nextTransport !== undefined) adapterTransports[adapter] = nextTransport;
       sources[`overrides.${adapter}`] = source;
       // Even an empty override object comes from this layer; attribution must
       // not fall back to the shared layer.
@@ -157,11 +175,11 @@ const mergeMcp = (id: string, layers: readonly Layer<McpConfig>[]): MergedMcp =>
   let transport: TransportMode | undefined;
   for (const layer of layers) {
     if (layer.value === undefined) continue;
-    const nextTransport = inferTransport(layer.value as unknown as Record<string, unknown>);
+    const nextTransport = inferTransport(layer.value as unknown as Record<string, unknown>, transport);
     if (nextTransport === undefined) continue;
 
-    if (transport !== undefined && nextTransport !== transport) {
-      for (const field of incompatibleFields(transport, nextTransport)) {
+    if (transport !== undefined && transportKind(transport) !== transportKind(nextTransport)) {
+      for (const field of incompatibleFieldsForTarget(nextTransport)) {
         if (sources[field] !== undefined && sources[field] !== layer.source) {
           delete configRecord[field];
           delete sources[field];
@@ -242,7 +260,7 @@ export const resolveForAdapter = (mcp: McpConfig, adapter: AdapterId): Effective
   const baseRecord = mcp as Readonly<Record<string, unknown>>;
   const overrideRecord = (override ?? {}) as Readonly<Record<string, unknown>>;
   const baseTransport = inferTransport(baseRecord);
-  const overrideTransport = override === undefined ? undefined : inferTransport(overrideRecord);
+  const overrideTransport = override === undefined ? undefined : inferTransport(overrideRecord, baseTransport);
 
   const fields: Record<string, unknown> = {};
   for (const [field, value] of Object.entries(baseRecord)) {
@@ -252,10 +270,9 @@ export const resolveForAdapter = (mcp: McpConfig, adapter: AdapterId): Effective
 
   if (
     overrideTransport !== undefined &&
-    baseTransport !== undefined &&
-    overrideTransport !== baseTransport
+    (baseTransport === undefined || transportKind(baseTransport) !== transportKind(overrideTransport))
   ) {
-    for (const field of incompatibleFields(baseTransport, overrideTransport)) {
+    for (const field of incompatibleFieldsForTarget(overrideTransport)) {
       delete fields[field];
     }
   }
@@ -310,13 +327,16 @@ const validateMcpSpec = (id: string, adapter: AdapterId, spec: EffectiveMcp): vo
 /* Skill files                                                                */
 /* -------------------------------------------------------------------------- */
 
+export type FrontmatterValue = string | Readonly<Record<string, string>>;
+
 /**
- * Parses the YAML frontmatter block used by `SKILL.md`. The block must be a
- * YAML mapping whose values are all scalars; duplicate keys, sequences and
- * non-string scalars are rejected. Returns `null` when no frontmatter block
+ * Parses the YAML frontmatter block used by `SKILL.md` per the Agent Skills
+ * specification. Duplicate keys are rejected; `metadata` may be a mapping of
+ * string keys to string values, while standard fields (including `name` and
+ * `description`) must be strings. Returns `null` when no frontmatter block
  * exists.
  */
-export const parseFrontmatter = (text: string): Record<string, string> | null => {
+export const parseFrontmatter = (text: string): Record<string, FrontmatterValue> | null => {
   const lines = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
   if (!/^---\s*$/.test(lines[0] ?? "")) return null;
 
@@ -338,8 +358,27 @@ export const parseFrontmatter = (text: string): Record<string, string> | null =>
     throw new ValidationError({ message: "SKILL.md frontmatter must be a YAML mapping" });
   }
 
-  const fields: Record<string, string> = {};
+  const fields: Record<string, FrontmatterValue> = {};
   for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (key === "metadata") {
+      if (value === null || typeof value !== "object" || Array.isArray(value)) {
+        throw new ValidationError({
+          message: 'SKILL.md frontmatter field "metadata" must be a mapping of strings',
+        });
+      }
+      const metadata: Record<string, string> = {};
+      for (const [metaKey, metaVal] of Object.entries(value as Record<string, unknown>)) {
+        if (typeof metaVal !== "string") {
+          throw new ValidationError({
+            message: `SKILL.md frontmatter metadata.${metaKey} must be a string`,
+          });
+        }
+        metadata[metaKey] = metaVal.trim();
+      }
+      fields[key] = metadata;
+      continue;
+    }
+
     if (typeof value !== "string") {
       throw new ValidationError({
         message: `SKILL.md frontmatter field "${key}" must be a string`,
@@ -351,8 +390,11 @@ export const parseFrontmatter = (text: string): Record<string, string> | null =>
   return fields;
 };
 
-export const validateSkillFrontmatter = (content: string, skillFile: string): Record<string, string> => {
-  let fields: Record<string, string> | null;
+export const validateSkillFrontmatter = (
+  content: string,
+  skillFile: string,
+): Record<string, FrontmatterValue> => {
+  let fields: Record<string, FrontmatterValue> | null;
   try {
     fields = parseFrontmatter(content);
   } catch (error) {
@@ -366,8 +408,8 @@ export const validateSkillFrontmatter = (content: string, skillFile: string): Re
     throw new ValidationError({ message: "SKILL.md is missing YAML frontmatter", path: skillFile });
   }
 
-  const name = fields["name"]?.trim();
-  const description = fields["description"]?.trim();
+  const name = typeof fields["name"] === "string" ? fields["name"].trim() : undefined;
+  const description = typeof fields["description"] === "string" ? fields["description"].trim() : undefined;
   if (name === undefined || name === "") {
     throw new ValidationError({ message: "SKILL.md frontmatter requires a name", path: skillFile });
   }

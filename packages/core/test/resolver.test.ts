@@ -379,6 +379,91 @@ describe("transport switching", () => {
     expect(toRemote.env_refs).toBeUndefined();
   });
 
+  test("preserves inherited sse transport when machine or adapter override changes only url", async () => {
+    await withTempDir(async (directory) => {
+      await createStore(directory, {
+        shared: {
+          mcps: {
+            stream: {
+              transport: "sse",
+              url: "https://mcp.example.com/v1/sse",
+              overrides: {
+                cursor: { url: "https://cursor.example.com/v1/sse" },
+              },
+            },
+          },
+        },
+        machine: {
+          mcps: {
+            stream: {
+              url: "https://machine.example.com/v1/sse",
+            },
+          },
+        },
+      });
+
+      const resolved = await resolveScope(directory, "m1");
+      const codex = resolved.mcps["stream"]!.specs["codex"]!;
+      const cursor = resolved.mcps["stream"]!.specs["cursor"]!;
+      expect(codex.transport).toBe("sse");
+      expect(codex.url).toBe("https://machine.example.com/v1/sse");
+      expect(cursor.transport).toBe("sse");
+      expect(cursor.url).toBe("https://cursor.example.com/v1/sse");
+    });
+  });
+
+  test("clears incompatible fields inherited through partial shared adapter overrides", async () => {
+    await withTempDir(async (directory) => {
+      await createStore(directory, {
+        shared: {
+          mcps: {
+            remote: {
+              url: "https://mcp.example.com/remote",
+              overrides: {
+                codex: { headers: { "X-Custom": "1" }, bearer_env: "REMOTE_TOKEN" },
+              },
+            },
+            local: {
+              command: "local-base",
+              overrides: {
+                codex: { args: ["--shared"], env_refs: ["LOCAL_TOKEN"] },
+              },
+            },
+          },
+        },
+        machine: {
+          mcps: {
+            remote: {
+              overrides: {
+                codex: { command: "codex-stdio" },
+              },
+            },
+            local: {
+              overrides: {
+                codex: { url: "https://codex.example.com/mcp" },
+              },
+            },
+          },
+        },
+      });
+
+      const resolved = await resolveScope(directory, "m1");
+      const remoteCodex = resolved.mcps["remote"]!.specs["codex"]!;
+      expect(remoteCodex.transport).toBe("stdio");
+      expect(remoteCodex.command).toBe("codex-stdio");
+      expect(remoteCodex.url).toBeUndefined();
+      expect(remoteCodex.headers).toBeUndefined();
+      expect(remoteCodex.bearer_env).toBeUndefined();
+
+      const localCodex = resolved.mcps["local"]!.specs["codex"]!;
+      expect(localCodex.transport).toBe("streamable-http");
+      expect(localCodex.url).toBe("https://codex.example.com/mcp");
+      expect(localCodex.command).toBeUndefined();
+      expect(localCodex.args).toBeUndefined();
+      expect(localCodex.env_refs).toBeUndefined();
+    });
+  });
+
   test("machine-only empty overrides retain machine provenance", async () => {
     await withTempDir(async (directory) => {
       await createStore(directory, {
@@ -580,6 +665,33 @@ describe("skills", () => {
     );
     expect(() => parseFrontmatter("---\n- one\n- two\n---\n")).toThrow(ValidationError);
     expect(() => parseFrontmatter("---\njust a scalar\n---\n")).toThrow(ValidationError);
+  });
+
+  test("accepts Agent Skills metadata mappings in SKILL.md frontmatter", async () => {
+    const parsed = parseFrontmatter(
+      '---\nname: pdf-processing\ndescription: Extract text and tables from PDF files.\nlicense: Apache-2.0\nmetadata:\n  author: example-org\n  version: "1.0"\n---\n# PDF\n',
+    );
+    expect(parsed).toEqual({
+      name: "pdf-processing",
+      description: "Extract text and tables from PDF files.",
+      license: "Apache-2.0",
+      metadata: { author: "example-org", version: "1.0" },
+    });
+
+    await withTempDir(async (directory) => {
+      await createStore(directory, {
+        shared: { skills: { pdf: { enabled: true } } },
+        sharedSkills: {
+          pdf: '---\nname: pdf\ndescription: Process PDFs.\nmetadata:\n  author: trousse\n---\n',
+        },
+      });
+      const resolved = await resolveScope(directory, "m1");
+      expect(resolved.skills["pdf"]!.enabled).toBe(true);
+    });
+
+    expect(() =>
+      parseFrontmatter("---\nname: pdf\ndescription: ok\nmetadata:\n  version: 1\n---\n"),
+    ).toThrow(ValidationError);
   });
 
   test("rejects duplicate keys and malformed YAML", () => {

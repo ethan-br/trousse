@@ -66,7 +66,7 @@ const URL_PREFIX = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//;
  */
 export const isSafeUrl = (value: string): boolean => {
   if (value.length === 0 || UNSAFE_URL_CHARS.test(value)) return false;
-  if (value.includes("#")) return false;
+  if (value.includes("#") || value.includes("\\")) return false;
 
   const prefix = URL_PREFIX.exec(value);
   if (prefix === null) return false;

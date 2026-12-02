@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { StorageError, ValidationError } from "./errors";
 import { ID_PATTERN } from "./schema";
@@ -59,6 +58,44 @@ const linkError = (target: string, linkPath: string): StorageError =>
     path: target,
   });
 
+const splitAlternateRoot = async (
+  canonicalRoot: string,
+  resolvedTarget: string,
+): Promise<string | null> => {
+  const directCanonical = path.relative(canonicalRoot, resolvedTarget);
+  if (!escapesRoot(directCanonical)) return directCanonical;
+
+  // Walk prefixes top-down so we match the outermost alias of `canonicalRoot`
+  // and keep all descendant segments raw for the `lstat` symlink check.
+  const parsed = path.parse(resolvedTarget);
+  const rest = resolvedTarget.slice(parsed.root.length);
+  const segments = rest === "" ? [] : rest.split(path.sep).filter((segment) => segment !== "");
+
+  let prefix = parsed.root;
+  try {
+    if ((await canonicalizePath(prefix)) === canonicalRoot) {
+      return segments.join(path.sep);
+    }
+  } catch {
+    // Continue checking deeper prefixes.
+  }
+
+  for (let index = 0; index < segments.length; index += 1) {
+    prefix = path.join(prefix, segments[index]!);
+    let canonicalPrefix: string;
+    try {
+      canonicalPrefix = await canonicalizePath(prefix);
+    } catch {
+      return null;
+    }
+    if (canonicalPrefix === canonicalRoot) {
+      return segments.slice(index + 1).join(path.sep);
+    }
+  }
+
+  return null;
+};
+
 /**
  * Walks every segment from the canonical root down to `target` with `lstat`,
  * rejecting symlinks and junctions (including dangling ones) before any caller
@@ -75,13 +112,13 @@ const assertDescendant = async (
   let relative = path.relative(configuredRoot, resolvedTarget);
   if (escapesRoot(relative)) {
     // The target may be spelled through an alias of the root itself (macOS
-    // `/var` -> `/private/var`). Canonicalize that spelling and re-check; links
-    // *inside* the configured root are still caught by the walk below.
-    const canonicalTarget = await canonicalizePath(resolvedTarget);
-    relative = path.relative(canonicalRoot, canonicalTarget);
-    if (escapesRoot(relative)) {
+    // `/var` -> `/private/var`). Resolve the alias only at the root boundary so
+    // descendant links inside the store stay intact for the `lstat` walk below.
+    const alternate = await splitAlternateRoot(canonicalRoot, resolvedTarget);
+    if (alternate === null || escapesRoot(alternate)) {
       throw new StorageError({ message: `path escapes managed root: ${target}`, path: target });
     }
+    relative = alternate;
   }
 
   if (relative === "") return;
@@ -238,7 +275,12 @@ const walkDirectory = async (
       continue;
     }
     if (entry.isFile()) {
-      files[entryRelative] = await fileSnapshot(entryPath);
+      Object.defineProperty(files, entryRelative, {
+        value: await fileSnapshot(entryPath),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
       continue;
     }
     throw new StorageError({ message: "unsupported file type in managed tree", path: entryPath });
@@ -266,7 +308,7 @@ export const snapshotPath = async (targetPath: string): Promise<PathSnapshot | n
       return { kind: "file", ...(await fileSnapshot(targetPath)) };
     }
     if (stats.isDirectory()) {
-      const files: Record<string, FileSnapshot> = {};
+      const files = Object.create(null) as Record<string, FileSnapshot>;
       const dirs: string[] = [];
       await walkDirectory(targetPath, "", files, dirs);
       return { kind: "dir", files, dirs };
@@ -280,12 +322,15 @@ export const snapshotPath = async (targetPath: string): Promise<PathSnapshot | n
 };
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const WINDOWS_RESERVED_CHARS = /[<>:"/\\|?*]/;
+const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 
 /**
  * Snapshot keys must be portable relative paths: forward slashes only, no empty
- * or dot segments, no drive letters or colons, and no control characters. This
- * is deliberately stricter than either POSIX or Windows so a snapshot created
- * on one platform cannot escape the destination on another.
+ * or dot segments, no Windows reserved characters/device names/trailing dots or
+ * spaces, and no control characters. This is deliberately stricter than either
+ * POSIX or Windows so a snapshot created on one platform cannot escape or fail
+ * after destination deletion on another.
  */
 export const isPortableRelativePath = (value: string): boolean => {
   if (value.length === 0) return false;
@@ -293,6 +338,9 @@ export const isPortableRelativePath = (value: string): boolean => {
   if (value.startsWith("/") || value.endsWith("/")) return false;
   for (const segment of value.split("/")) {
     if (segment === "" || segment === "." || segment === "..") return false;
+    if (WINDOWS_RESERVED_CHARS.test(segment)) return false;
+    if (segment.endsWith(".") || segment.endsWith(" ")) return false;
+    if (WINDOWS_RESERVED_NAME.test(segment)) return false;
   }
   return true;
 };
@@ -451,7 +499,7 @@ export const atomicWriteFile = async (
     try {
       await handle.writeFile(content);
       await handle.sync();
-      if (process.platform !== "win32" && mode !== 0o600) {
+      if (process.platform !== "win32") {
         await handle.chmod(mode);
       }
     } finally {
@@ -476,14 +524,11 @@ export const atomicWriteFile = async (
 
 const IGNORED_DIRECTORIES = new Set([".git", "node_modules"]);
 
-const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-const HOSTNAME = os.hostname();
-
 /**
- * Only unambiguous sync-engine markers. Ordinary assets such as
- * `chapter 2.md` or `plan - Copy.md` must stay in the revision; only names
- * that a sync engine documents itself are treated as conflicts.
+ * Only unambiguous sync-engine markers that are 100% host-independent.
+ * Ordinary assets such as `chapter 2.md` or `plan - Copy.md` stay in the
+ * revision; device-suffixed OneDrive duplicates (e.g. `notes-OFFICE-LAPTOP.md`)
+ * are corroborated against sibling files and store-configured machine names.
  */
 const SYNC_CONFLICT_PATTERNS: readonly RegExp[] = [
   /\.sync-conflict-\d{8}-\d{6}[^/]*$/i, // Syncthing
@@ -491,20 +536,71 @@ const SYNC_CONFLICT_PATTERNS: readonly RegExp[] = [
   /\(conflicted copy \d{4}-\d{2}-\d{2}/i, // Nextcloud / ownCloud
   /^copy of /i, // OneDrive "Copy of ..." duplicate
   /-conflict-/i, // OneDrive conflict marker
-  ...(HOSTNAME === ""
-    ? []
-    : [new RegExp(`-${escapeRegExp(HOSTNAME)}(?:\\.|$)`, "i")]), // OneDrive hostname suffix
 ];
+
+const ONEDRIVE_UPPERCASE_DEVICE = /^[A-Z0-9][A-Z0-9_-]*$/;
 
 export const isSyncConflictName = (name: string): boolean =>
   SYNC_CONFLICT_PATTERNS.some((pattern) => pattern.test(name));
 
+const isOneDriveSiblingConflict = (
+  name: string,
+  siblingNamesLower: ReadonlySet<string>,
+  configuredMachinesLower: ReadonlySet<string>,
+): boolean => {
+  const ext = path.extname(name);
+  const stem = ext === "" ? name : name.slice(0, -ext.length);
+  const extLower = ext.toLowerCase();
+
+  for (let dash = stem.indexOf("-"); dash !== -1; dash = stem.indexOf("-", dash + 1)) {
+    const baseStem = stem.slice(0, dash);
+    const suffix = stem.slice(dash + 1);
+    if (baseStem === "" || suffix === "") continue;
+    if (!siblingNamesLower.has(`${baseStem}${ext}`.toLowerCase()) && !siblingNamesLower.has(`${baseStem.toLowerCase()}${extLower}`)) {
+      continue;
+    }
+
+    if (configuredMachinesLower.has(suffix.toLowerCase())) {
+      return true;
+    }
+
+    // OneDrive appends `-COMPUTERNAME` (e.g. `notes-OFFICE-LAPTOP.md` or
+    // `notes-DESKTOP-1A2B3C.md`). Require an uppercase device-name token with
+    // at least one ASCII uppercase letter so ordinary lowercase assets such as
+    // `notes-draft.md` or `guide-v2.md` are never misclassified.
+    if (ONEDRIVE_UPPERCASE_DEVICE.test(suffix) && /[A-Z]/.test(suffix)) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
+const listConfiguredMachines = async (guard: ContainedRoot): Promise<ReadonlySet<string>> => {
+  const machinesDir = path.join(guard.root, "machines");
+  const result = new Set<string>();
+  try {
+    await guard.assertContained(machinesDir);
+    const entries = await fs.readdir(machinesDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory() && ID_PATTERN.test(entry.name)) {
+        result.add(entry.name.toLowerCase());
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return result;
+    throw error;
+  }
+  return result;
+};
+
 const collectFiles = async (
   guard: ContainedRoot,
   root: string,
-  options: { readonly skipConflicts: boolean },
-): Promise<string[]> => {
+  options: { readonly skipConflicts: boolean; readonly configuredMachinesLower: ReadonlySet<string> },
+): Promise<{ readonly files: string[]; readonly conflicts: string[] }> => {
   const files: string[] = [];
+  const conflicts: string[] = [];
   await guard.assertContained(root);
 
   const walk = async (directory: string, relative: string): Promise<void> => {
@@ -517,6 +613,10 @@ const collectFiles = async (
     }
     entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
 
+    const siblingFilesLower = new Set(
+      entries.filter((entry) => entry.isFile()).map((entry) => entry.name.toLowerCase()),
+    );
+
     for (const entry of entries) {
       if (IGNORED_DIRECTORIES.has(entry.name)) continue;
       const entryRelative = relative === "" ? entry.name : `${relative}/${entry.name}`;
@@ -528,19 +628,26 @@ const collectFiles = async (
         continue;
       }
       if (!entry.isFile()) continue;
-      if (options.skipConflicts && isSyncConflictName(entry.name)) continue;
+
+      const conflict =
+        isSyncConflictName(entry.name) ||
+        isOneDriveSiblingConflict(entry.name, siblingFilesLower, options.configuredMachinesLower);
+      if (conflict) {
+        conflicts.push(entryRelative);
+        if (options.skipConflicts) continue;
+      }
       files.push(entryRelative);
     }
   };
 
   await walk(root, "");
-  return files;
+  return { files, conflicts };
 };
 
 /**
  * Deterministic revision over the shared layer and, optionally, one machine
- * layer. Git metadata and unambiguous sync conflict copies never influence the
- * result; ordinary assets always do.
+ * layer. Git metadata and sync conflict copies never influence the result, and
+ * hashing is completely independent of the local OS hostname.
  */
 export const computeStoreRevision = async (storeRoot: string, machineId?: string): Promise<string> => {
   if (machineId !== undefined && !ID_PATTERN.test(machineId)) {
@@ -548,12 +655,16 @@ export const computeStoreRevision = async (storeRoot: string, machineId?: string
   }
 
   const guard = await containRoot(storeRoot);
+  const configuredMachinesLower = await listConfiguredMachines(guard);
   const scopes = machineId === undefined ? ["shared"] : ["shared", `machines/${machineId}`];
   const hash = createHash("sha256");
 
   for (const scope of scopes) {
     const scopeRoot = path.join(guard.root, ...scope.split("/"));
-    const files = await collectFiles(guard, scopeRoot, { skipConflicts: true });
+    const { files } = await collectFiles(guard, scopeRoot, {
+      skipConflicts: true,
+      configuredMachinesLower,
+    });
     for (const relative of files) {
       const absolute = path.join(scopeRoot, ...relative.split("/"));
       await guard.assertContained(absolute);
@@ -582,6 +693,10 @@ export const computeStoreRevision = async (storeRoot: string, machineId?: string
  */
 export const detectSyncConflicts = async (storeRoot: string): Promise<readonly string[]> => {
   const guard = await containRoot(storeRoot);
-  const files = await collectFiles(guard, guard.root, { skipConflicts: false });
-  return files.filter((relative) => isSyncConflictName(path.basename(relative))).sort();
+  const configuredMachinesLower = await listConfiguredMachines(guard);
+  const { conflicts } = await collectFiles(guard, guard.root, {
+    skipConflicts: false,
+    configuredMachinesLower,
+  });
+  return conflicts.sort();
 };

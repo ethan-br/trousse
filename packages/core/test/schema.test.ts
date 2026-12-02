@@ -126,7 +126,7 @@ describe("URL validation", () => {
     }
   });
 
-  test("rejects empty userinfo, empty fragments and slashless forms before normalization", () => {
+  test("rejects empty userinfo, empty fragments, raw backslashes and slashless forms before normalization", () => {
     const invalid = [
       "https://@example.com",
       "https://:@example.com",
@@ -134,6 +134,8 @@ describe("URL validation", () => {
       "https:example.com",
       "https:/example.com",
       "https:example.com/mcp",
+      "https://\\example.com/mcp",
+      "https://example.com\\mcp",
       "http://@localhost",
       "https://example.com/mcp?x=1#",
     ];
