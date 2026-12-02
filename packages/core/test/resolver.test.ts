@@ -718,6 +718,13 @@ describe("skills", () => {
     expect(Object.prototype.hasOwnProperty.call(metadata, "__proto__")).toBe(true);
     expect(metadata["__proto__"]).toBe("keep");
 
+    const blockAndAlias = parseFrontmatter(
+      '---\nname: &skillname pdf-processing\ndescription: Extract text.\nmetadata:\n  same: *skillname\n  kept: |+\n    line1\n\n---\n',
+    );
+    const meta2 = blockAndAlias?.["metadata"] as Record<string, string>;
+    expect(meta2["same"]).toBe("pdf-processing");
+    expect(meta2["kept"]).toBe("line1\n\n");
+
     await withTempDir(async (directory) => {
       await createStore(directory, {
         shared: { skills: { pdf: { enabled: true } } },

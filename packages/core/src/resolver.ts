@@ -1,6 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { isMap, isScalar, parseDocument } from "yaml";
+import { isAlias, isMap, isScalar, parseDocument, type Document } from "yaml";
 import { ValidationError } from "./errors";
 import {
   ADAPTER_IDS,
@@ -361,6 +361,19 @@ const setOwn = <T>(record: Record<string, T>, key: string, value: T): void => {
  * and `description`) must be strings. Returns `null` when no frontmatter block
  * exists.
  */
+const resolveYamlNode = (document: Document, node: unknown): unknown => {
+  let current: unknown = node;
+  let depth = 0;
+  while (isAlias(current)) {
+    depth += 1;
+    if (depth > 32) {
+      throw new ValidationError({ message: "YAML alias cycle detected in SKILL.md frontmatter" });
+    }
+    current = current.resolve(document);
+  }
+  return current;
+};
+
 export const parseFrontmatter = (text: string): Record<string, FrontmatterValue> | null => {
   const lines = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
   if (!/^---\s*$/.test(lines[0] ?? "")) return null;
@@ -368,7 +381,8 @@ export const parseFrontmatter = (text: string): Record<string, FrontmatterValue>
   const closing = lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)\s*$/.test(line));
   if (closing === -1) return null;
 
-  const block = lines.slice(1, closing).join("\n");
+  const blockLines = lines.slice(1, closing);
+  const block = blockLines.length === 0 ? "" : `${blockLines.join("\n")}\n`;
   const document = parseDocument(block, { uniqueKeys: true });
   if (document.errors.length > 0) {
     throw new ValidationError({
@@ -376,7 +390,7 @@ export const parseFrontmatter = (text: string): Record<string, FrontmatterValue>
     });
   }
 
-  const root = document.contents;
+  const root = resolveYamlNode(document, document.contents);
   if (root === null || root === undefined) {
     return Object.create(null) as Record<string, FrontmatterValue>;
   }
@@ -386,41 +400,45 @@ export const parseFrontmatter = (text: string): Record<string, FrontmatterValue>
 
   const fields = Object.create(null) as Record<string, FrontmatterValue>;
   for (const pair of root.items) {
-    if (!isScalar(pair.key) || typeof pair.key.value !== "string") {
+    const keyNode = resolveYamlNode(document, pair.key);
+    if (!isScalar(keyNode) || typeof keyNode.value !== "string") {
       throw new ValidationError({ message: "SKILL.md frontmatter keys must be strings" });
     }
-    const key = pair.key.value;
+    const key = keyNode.value;
+    const valueNode = resolveYamlNode(document, pair.value);
 
     if (key === "metadata") {
-      if (!isMap(pair.value)) {
+      if (!isMap(valueNode)) {
         throw new ValidationError({
           message: 'SKILL.md frontmatter field "metadata" must be a mapping of strings',
         });
       }
       const metadata = Object.create(null) as Record<string, string>;
-      for (const metaPair of pair.value.items) {
-        if (!isScalar(metaPair.key) || typeof metaPair.key.value !== "string") {
+      for (const metaPair of valueNode.items) {
+        const metaKeyNode = resolveYamlNode(document, metaPair.key);
+        if (!isScalar(metaKeyNode) || typeof metaKeyNode.value !== "string") {
           throw new ValidationError({
             message: "SKILL.md frontmatter metadata keys must be strings",
           });
         }
-        if (!isScalar(metaPair.value) || typeof metaPair.value.value !== "string") {
+        const metaValNode = resolveYamlNode(document, metaPair.value);
+        if (!isScalar(metaValNode) || typeof metaValNode.value !== "string") {
           throw new ValidationError({
-            message: `SKILL.md frontmatter metadata.${metaPair.key.value} must be a string`,
+            message: `SKILL.md frontmatter metadata.${metaKeyNode.value} must be a string`,
           });
         }
-        setOwn(metadata, metaPair.key.value, metaPair.value.value);
+        setOwn(metadata, metaKeyNode.value, metaValNode.value);
       }
       setOwn(fields, key, metadata);
       continue;
     }
 
-    if (!isScalar(pair.value) || typeof pair.value.value !== "string") {
+    if (!isScalar(valueNode) || typeof valueNode.value !== "string") {
       throw new ValidationError({
         message: `SKILL.md frontmatter field "${key}" must be a string`,
       });
     }
-    setOwn(fields, key, pair.value.value.trim());
+    setOwn(fields, key, valueNode.value.trim());
   }
 
   return fields;
