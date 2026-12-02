@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { adoptItems, applyPlan, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify, type EngineContext } from "../src/engine";
+import { acquireStateLock, adoptItems, applyPlan, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify, type EngineContext } from "../src/engine";
+import { sha256Hex } from "../src/storage";
 import { createStore, withTempDir, writeTextFile } from "./helpers";
 
 describe("plan/apply/rollback", () => {
@@ -35,6 +36,21 @@ describe("plan/apply/rollback", () => {
     });
   });
 
+  test("loads machine targets under the engine lock when a machine config path is supplied", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const stateDir = path.join(directory, "state");
+      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node" } } } });
+      const configuredTarget = { id: "codex", adapter: "codex", config: path.join(directory, "configured.toml"), skills: path.join(directory, "configured-skills") };
+      const staleTarget = { id: "codex", adapter: "codex" as const, config: path.join(directory, "stale.toml"), skills: path.join(directory, "stale-skills") };
+      const machineConfigPath = path.join(stateDir, "machine.json");
+      await writeTextFile(machineConfigPath, JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config: configuredTarget.config, skills: configuredTarget.skills } } }));
+      const plan = await planMachine({ storeRoot: store, stateDir, machineId, targets: [staleTarget], machineConfigPath });
+      expect(plan.actions.some((action) => action.path === configuredTarget.config)).toBe(true);
+      expect(plan.actions.some((action) => action.path === staleTarget.config)).toBe(false);
+    });
+  });
+
   test("preflights interrupted rollback against intervening edits", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
@@ -49,6 +65,79 @@ describe("plan/apply/rollback", () => {
       await fs.writeFile(journalPath, JSON.stringify(journal));
       await fs.appendFile(config, "# intervening edit\n");
       await expect(rollbackApplication(ctx, applied.applicationId)).rejects.toThrow("changed after apply");
+    });
+  });
+
+  test("retries an interrupted rollback after a file replacement left the path missing", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const stateDir = path.join(directory, "state");
+      const config = path.join(directory, "codex", "config.toml");
+      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "new" } } } });
+      await writeTextFile(config, '[mcp_servers.demo]\ncommand = "old"\n');
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [{ id: "codex", adapter: "codex", config, skills: path.join(directory, "skills") }] };
+      const applied = await applyPlan(ctx, { force: true });
+      const journalPath = path.join(stateDir, "backups", `${applied.applicationId}.json`);
+      const journal = JSON.parse(await fs.readFile(journalPath, "utf8")) as { status: string };
+      journal.status = "rolling-back";
+      await fs.writeFile(journalPath, JSON.stringify(journal));
+      await fs.rm(config);
+      await rollbackApplication(ctx, applied.applicationId);
+      expect(await fs.readFile(config, "utf8")).toContain('command = "old"');
+    });
+  });
+
+  test("reclaims a dead lock and an abandoned stale-reclaimer guard", async () => {
+    await withTempDir(async (directory) => {
+      const state = path.join(directory, "state");
+      await fs.mkdir(state, { recursive: true });
+      const raw = JSON.stringify({ pid: 2_147_483_647, token: "dead-owner", createdAt: 0 });
+      const lockPath = path.join(state, ".lock");
+      await fs.writeFile(lockPath, raw);
+      const guardPath = `${lockPath}.r0-${sha256Hex(raw).slice(0, 16)}`;
+      await fs.writeFile(guardPath, raw);
+      const release = await acquireStateLock(state);
+      await release();
+      expect(await fs.readdir(state)).toEqual([]);
+    });
+  });
+
+  test("adopt and remap both block while an earlier journal is interrupted", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const stateDir = path.join(directory, "state");
+      const config = path.join(directory, "config.toml");
+      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node" } } } });
+      const target = { id: "codex", adapter: "codex" as const, config, skills: path.join(directory, "skills") };
+      await fs.mkdir(stateDir, { recursive: true });
+      await writeTextFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config, skills: target.skills } } }));
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [target] };
+      const applied = await applyPlan(ctx);
+      const journalPath = path.join(stateDir, "backups", `${applied.applicationId}.json`);
+      const journal = JSON.parse(await fs.readFile(journalPath, "utf8")) as { status: string };
+      journal.status = "prepared";
+      await fs.writeFile(journalPath, JSON.stringify(journal));
+      await expect(adoptItems(ctx)).rejects.toThrow("interrupted prepared journal");
+      await expect(remapTarget(ctx, "codex", { config: path.join(directory, "next.toml") })).rejects.toThrow("interrupted prepared journal");
+    });
+  });
+
+  test("preserves a user skill that occupies a remap destination", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const stateDir = path.join(directory, "state");
+      const sourceSkills = path.join(directory, "codex-skills");
+      const destinationSkills = path.join(directory, "next-skills");
+      const config = path.join(directory, "config.toml");
+      const machineId = await createStore(store, { shared: { skills: { demo: {} } }, sharedSkills: { demo: "---\nname: demo\ndescription: Demo\n---\n" } });
+      const target = { id: "codex", adapter: "codex" as const, config, skills: sourceSkills };
+      await fs.mkdir(stateDir, { recursive: true });
+      await writeTextFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config, skills: sourceSkills } } }));
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [target] };
+      await applyPlan(ctx);
+      await writeTextFile(path.join(destinationSkills, "demo", "SKILL.md"), "user-owned");
+      await expect(remapTarget(ctx, "codex", { skills: destinationSkills })).rejects.toThrow("remap destination already exists");
+      expect(await fs.readFile(path.join(destinationSkills, "demo", "SKILL.md"), "utf8")).toBe("user-owned");
     });
   });
 
@@ -70,6 +159,19 @@ describe("plan/apply/rollback", () => {
       const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [{ id: "codex", adapter: "codex", config, skills: path.join(directory, "codex", "skills") }] };
       const applied = await applyPlan(ctx);
       await fs.appendFile(config, "# user edit\n");
+      await expect(rollbackApplication(ctx, applied.applicationId)).rejects.toThrow("changed after apply");
+    });
+  });
+
+  test("keeps strict POSIX mode checks for rollback drift", async () => {
+    if (process.platform === "win32") return;
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const config = path.join(directory, "codex", "config.toml");
+      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node" } } } });
+      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [{ id: "codex", adapter: "codex", config, skills: path.join(directory, "skills") }] };
+      const applied = await applyPlan(ctx);
+      await fs.chmod(config, 0o644);
       await expect(rollbackApplication(ctx, applied.applicationId)).rejects.toThrow("changed after apply");
     });
   });
@@ -131,6 +233,31 @@ describe("plan/apply/rollback", () => {
       await rollbackApplication(ctx, path.basename(remapFile!, ".json"));
       expect(await fs.readFile(config, "utf8")).toContain("[mcp_servers.legacy]");
       await expect(fs.access(nextConfig)).rejects.toThrow();
+    });
+  });
+
+  test("applies one physical skills root shared through a symlink and remaps one owner safely", async () => {
+    if (process.platform === "win32") return;
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const stateDir = path.join(directory, "state");
+      const sharedSkills = path.join(directory, "shared-skills");
+      const linkedSkills = path.join(directory, "linked-skills");
+      const machineId = await createStore(store, { shared: { skills: { demo: {} } }, sharedSkills: { demo: "---\nname: demo\ndescription: Demo\n---\n" } });
+      await fs.mkdir(sharedSkills, { recursive: true });
+      await fs.symlink(sharedSkills, linkedSkills, "dir");
+      const targets = [
+        { id: "codex-one", adapter: "codex" as const, config: path.join(directory, "one.toml"), skills: sharedSkills },
+        { id: "codex-two", adapter: "codex" as const, config: path.join(directory, "two.toml"), skills: linkedSkills },
+      ];
+      await fs.mkdir(stateDir, { recursive: true });
+      await writeTextFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: Object.fromEntries(targets.map((target) => [target.id, { adapter: target.adapter, config: target.config, skills: target.skills }])) }));
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets };
+      await applyPlan(ctx);
+      expect(await fs.readFile(path.join(sharedSkills, "demo", "SKILL.md"), "utf8")).toContain("Demo");
+      await remapTarget(ctx, "codex-one", { skills: path.join(directory, "next-skills") });
+      expect(await fs.readFile(path.join(sharedSkills, "demo", "SKILL.md"), "utf8")).toContain("Demo");
+      expect(await fs.readFile(path.join(directory, "next-skills", "demo", "SKILL.md"), "utf8")).toContain("Demo");
     });
   });
 
@@ -223,6 +350,28 @@ describe("plan/apply/rollback", () => {
       ] };
       const result = await runVerify(ctx, { resolveExecutable: async () => "/bin/tool", run: async () => ({ code: 0, output: "ok" }) });
       expect(result.map((item) => item.status)).toEqual(["skipped", "skipped", "skipped", "skipped"]);
+    });
+  });
+
+  test("verify skips custom Claude files and isolates OpenCode from project config shadowing", async () => {
+    await withTempDir(async (directory) => {
+      const customClaude = { id: "claude-custom", adapter: "claude-code" as const, config: path.join(directory, "custom.json"), skills: path.join(directory, "skills") };
+      const opencodeConfig = path.join(directory, ".config", "opencode", "opencode.json");
+      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", targets: [
+        customClaude,
+        { id: "opencode", adapter: "opencode", config: opencodeConfig, skills: path.join(directory, "opencode-skills") },
+      ] };
+      let openCodeCwd = "";
+      const result = await runVerify(ctx, { resolveExecutable: async () => "/bin/tool", run: async (_command, _timeout, _env, cwd) => {
+        openCodeCwd = cwd ?? "";
+        expect(cwd).toBeTruthy();
+        expect(await fs.readdir(cwd!)).toEqual([]);
+        return { code: 0, output: "ok" };
+      } });
+      expect(result[0]).toMatchObject({ status: "skipped", message: expect.stringContaining("Claude Code") });
+      expect(result[1]?.status).toBe("verified");
+      expect(openCodeCwd).not.toBe(directory);
+      await expect(fs.access(openCodeCwd)).rejects.toThrow();
     });
   });
 });

@@ -28,7 +28,6 @@ class CodexTomlDoc implements NativeConfigDoc {
     let escaped = false;
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index]!;
-      let comment = false;
       for (let i = 0; i < line.length; i++) {
         const char = line[i]!;
         if (multiline) {
@@ -37,14 +36,18 @@ class CodexTomlDoc implements NativeConfigDoc {
           escaped = false;
           continue;
         }
-        if (char === "#") { comment = true; break; }
+        if (char === "#") break;
         if (line.startsWith('"""', i) || line.startsWith("'''", i)) { multiline = line.slice(i, i + 3) as '"""' | "'''"; i += 2; }
       }
-      if (!multiline && !comment && /^\s*\[[^\]]+\]\s*(?:#.*)?(?:\r?\n)?$/.test(line)) headers.add(index);
+      if (!multiline) {
+        const uncommented = stripTomlComment(line).trim();
+        if (/^\[\[[^\]]+\]\]$/.test(uncommented) || /^\[[^\]]+\]$/.test(uncommented)) headers.add(index);
+      }
     }
     const belongs = (line: string, lineIndex: number): boolean => {
       if (!headers.has(lineIndex)) return false;
-      const match = /^\s*\[\s*(.*?)\s*\]\s*(?:#.*)?$/.exec(line.trimEnd());
+      const uncommented = stripTomlComment(line).trim();
+      const match = /^\[\s*(.*?)\s*\]$/.exec(uncommented);
       if (!match) return false;
       try { const parsed = parse(`${match[0]}\n`); return Object.hasOwn(tableAt(parsed["mcp_servers"]), id); }
       catch { return false; }
@@ -79,6 +82,21 @@ class CodexTomlDoc implements NativeConfigDoc {
   }
   render(): string { return this.text.endsWith("\n") ? this.text : `${this.text}\n`; }
 }
+
+const stripTomlComment = (line: string): string => {
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let index = 0; index < line.length; index++) {
+    const char = line[index]!;
+    if (quote) {
+      if (quote === '"' && char === "\\" && !escaped) { escaped = true; continue; }
+      if (char === quote && !escaped) quote = null;
+      escaped = false;
+    } else if (char === '"' || char === "'") quote = char;
+    else if (char === "#") return line.slice(0, index);
+  }
+  return line;
+};
 
 
 export const codexAdapter: HarnessAdapter = {

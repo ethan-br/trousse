@@ -408,28 +408,42 @@ export const restoreSnapshot = async (targetPath: string, snapshot: PathSnapshot
     return;
   }
 
-  if (snapshot.kind === "dir") validateSnapshotTree(snapshot);
-
-  await removeIfPresent(targetPath);
-
   if (snapshot.kind === "file") {
+    let currentIsDirectory = false;
+    try { currentIsDirectory = (await fs.lstat(targetPath)).isDirectory(); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    if (currentIsDirectory) await removeIfPresent(targetPath);
     await atomicWriteFile(targetPath, Buffer.from(snapshot.bytes, "base64"), snapshot.mode);
     return;
   }
 
+  validateSnapshotTree(snapshot);
+  const parent = path.dirname(targetPath);
+  const staged = path.join(parent, `.${path.basename(targetPath)}-${randomUUID()}.restore`);
+  const displaced = path.join(parent, `.${path.basename(targetPath)}-${randomUUID()}.old`);
+
   try {
-    await fs.mkdir(targetPath, { recursive: true });
+    await fs.mkdir(staged, { recursive: true });
     for (const dir of snapshot.dirs) {
-      await fs.mkdir(path.join(targetPath, ...dir.split("/")), { recursive: true });
+      await fs.mkdir(path.join(staged, ...dir.split("/")), { recursive: true });
     }
     for (const [relative, file] of Object.entries(snapshot.files)) {
       await atomicWriteFile(
-        path.join(targetPath, ...relative.split("/")),
+        path.join(staged, ...relative.split("/")),
         Buffer.from(file.bytes, "base64"),
         file.mode,
       );
     }
+    try { await fs.rename(targetPath, displaced); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    try { await fs.rename(staged, targetPath); }
+    catch (error) {
+      try { await fs.rename(displaced, targetPath); } catch { /* Preserve the staged recovery data for manual retry. */ }
+      throw error;
+    }
+    await removeIfPresent(displaced);
   } catch (error) {
+    await removeIfPresent(staged).catch(() => undefined);
     throw error instanceof StorageError
       ? error
       : new StorageError({ message: "failed to restore directory snapshot", path: targetPath, cause: error });

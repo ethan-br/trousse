@@ -11,8 +11,9 @@ export class JsonConfigDoc implements NativeConfigDoc {
   private readonly path: string;
   private readonly jsonc: boolean;
   readonly legacyEntries?: readonly string[];
+  private readonly nestedLayout: boolean;
 
-  private constructor(text: string, root: RawObject, slot: readonly string[], hiddenKeys: ReadonlySet<string>, path: string, jsonc: boolean, legacyEntries?: readonly string[]) {
+  private constructor(text: string, root: RawObject, slot: readonly string[], hiddenKeys: ReadonlySet<string>, path: string, jsonc: boolean, legacyEntries?: readonly string[], nestedLayout = false) {
     this.text = text;
     this.root = root;
     this.slot = slot;
@@ -20,6 +21,7 @@ export class JsonConfigDoc implements NativeConfigDoc {
     this.path = path;
     this.jsonc = jsonc;
     this.legacyEntries = legacyEntries;
+    this.nestedLayout = nestedLayout;
   }
 
   static async read(path: string, slot: readonly string[], jsonc: boolean, legacySlot?: readonly string[]): Promise<JsonConfigDoc> {
@@ -39,7 +41,7 @@ export class JsonConfigDoc implements NativeConfigDoc {
       && Object.values(legacy as RawObject).every((item) => item !== null && typeof item === "object" && !Array.isArray(item));
     const legacyEntries = legacyIsContainer ? Object.keys(legacy as RawObject) : [];
     const hiddenKeys = new Set(legacyIsContainer && legacySlot && legacySlot.length > slot.length ? [legacySlot[slot.length]!] : []);
-    return new JsonConfigDoc(text, root, slot, hiddenKeys, path, jsonc, legacyEntries);
+    return new JsonConfigDoc(text, root, slot, hiddenKeys, path, jsonc, legacyEntries, legacyIsContainer);
   }
 
   readEntries(): readonly NativeEntry[] {
@@ -51,7 +53,7 @@ export class JsonConfigDoc implements NativeConfigDoc {
   removeEntry(id: string): void { this.update(id, undefined); }
 
   private update(id: string, value: Readonly<Record<string, unknown>> | undefined): void {
-    if (this.legacyEntries?.length) throw new AdapterParseError({ adapter: "json", path: this.path, message: "legacy mcp.servers layout detected; migrate entries to the top-level mcp map before writing" });
+    if (this.nestedLayout) throw new AdapterParseError({ adapter: "json", path: this.path, message: "legacy mcp.servers layout detected; migrate entries to the top-level mcp map before writing" });
     const edits = modify(this.text, [...this.slot, id], value, {
       formattingOptions: { insertSpaces: true, tabSize: 2, eol: "\n" },
     });

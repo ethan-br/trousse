@@ -44,6 +44,19 @@ test("init validates existing store metadata before creating anything else", asy
   }
 });
 
+test("init preflights all directory destinations before creating shared skills", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-init-dir-preflight-"));
+  try {
+    const store = path.join(directory, "store");
+    const state = path.join(directory, "state");
+    await fs.mkdir(path.join(store, "machines", "default"), { recursive: true });
+    await fs.writeFile(path.join(store, "machines", "default", "skills"), "occupied");
+    const result = await runCli(["--store", store, "--state-dir", state, "init"]);
+    expect(result.code).toBe(2);
+    await expect(fs.access(path.join(store, "shared", "skills"))).rejects.toThrow();
+  } finally { await fs.rm(directory, { recursive: true, force: true }); }
+});
+
 
 test("CLI rejects invalid arguments and formats inline JSON errors", async () => {
   const unknown = await runCli(["--unknown", "init"]);

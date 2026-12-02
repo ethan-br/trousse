@@ -64,7 +64,7 @@ const context = async (args: Args): Promise<EngineContext> => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   if (targets === undefined) targets = (await discoverTargets({ homeDir: configDir })).map((target) => ({ ...target, config: target.config }));
-  return { storeRoot, stateDir, machineId, targets };
+  return { storeRoot, stateDir, machineId, targets, machineConfigPath: machineFile };
 };
 
 const init = async (ctx: EngineContext): Promise<unknown> => {
@@ -88,6 +88,27 @@ const init = async (ctx: EngineContext): Promise<unknown> => {
   try { decodeStoreMeta(JSON.parse(await fs.readFile(metadataPath, "utf8")) as unknown); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; metadataMissing = true; }
   const machinePath = path.join(ctx.stateDir, "machine.json");
+  const directories = [
+    ctx.storeRoot, path.join(ctx.storeRoot, "shared"), path.join(ctx.storeRoot, "shared", "skills"),
+    path.join(ctx.storeRoot, "machines"), path.join(ctx.storeRoot, "machines", ctx.machineId),
+    path.join(ctx.storeRoot, "machines", ctx.machineId, "skills"), ctx.stateDir,
+  ];
+  for (const directory of directories) {
+    const absolute = path.resolve(directory);
+    const parsed = path.parse(absolute);
+    const parts = absolute.slice(parsed.root.length).split(path.sep).filter(Boolean);
+    let current = parsed.root;
+    for (const part of parts) {
+      current = path.join(current, part);
+      try {
+        const stat = await fs.lstat(current);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new CliArgumentError(`init destination is not a directory: ${current}`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
+        throw error;
+      }
+    }
+  }
   let machineMissing = false;
   try { decodeMachineLocalConfig(JSON.parse(await fs.readFile(machinePath, "utf8")) as unknown); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; machineMissing = true; }

@@ -57,28 +57,6 @@ const convertManifest = (raw: unknown, skipped: string[], scopeLabel: string, st
   return decodeScopeManifest({ skills, mcps });
 };
 
-const copySkills = async (sourceRoot: string, source: string, destinationRoot: string, destination: string, migrated: string[], skipped: string[]): Promise<void> => {
-  await (await containRoot(sourceRoot)).assertContained(source);
-  const destinationGuard = await containRoot(destinationRoot);
-  await destinationGuard.assertContained(destination);
-  let names: string[];
-  try { names = await fs.readdir(source); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
-  for (const name of names.sort()) {
-    if (!ID_PATTERN.test(name) || !isPortableRelativePath(name)) { skipped.push(`${source}/${name}: invalid skill id`); continue; }
-    const from = path.join(source, name);
-    const stat = await fs.lstat(from);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) { skipped.push(`${name}: skill is not a directory`); continue; }
-    const sourceGuard = await containRoot(sourceRoot);
-    await sourceGuard.assertContained(from);
-    const skillFile = path.join(from, "SKILL.md");
-    try { await fs.access(skillFile); } catch { skipped.push(`${name}: missing SKILL.md`); continue; }
-    const target = path.join(destination, name);
-    await destinationGuard.assertContained(target);
-    await copyTree(sourceRoot, from, destinationRoot, target);
-    migrated.push(path.join(destination, name));
-  }
-};
-
 const copyTree = async (sourceRoot: string, source: string, destinationRoot: string, destination: string): Promise<void> => {
   const sourceGuard = await containRoot(sourceRoot);
   const destinationGuard = await containRoot(destinationRoot);
@@ -100,20 +78,58 @@ const copyTree = async (sourceRoot: string, source: string, destinationRoot: str
 };
 
 
-const preflightSkillCopy = async (sourceRoot: string, source: string, destinationRoot: string, destination: string): Promise<void> => {
+const preflightSkillCopy = async (sourceRoot: string, source: string, destinationRoot: string, destination: string, required = false): Promise<boolean> => {
   const sourceGuard = await containRoot(sourceRoot);
   const destinationGuard = await containRoot(destinationRoot);
   await sourceGuard.assertContained(source);
   await destinationGuard.assertContained(destination);
+  const destinationRelative = path.relative(path.resolve(destinationRoot), path.dirname(path.resolve(destination)));
+  let destinationParent = path.resolve(destinationRoot);
+  const parentParts = destinationRelative === "" ? [] : destinationRelative.split(path.sep);
+  for (const part of parentParts) {
+    destinationParent = path.join(destinationParent, part);
+    try {
+      const parentStat = await fs.lstat(destinationParent);
+      if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) throw new ValidationError({ message: "Fleet skill destination parent is not a directory", path: destinationParent });
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; break; }
+  }
   let stats;
-  try { stats = await fs.lstat(source); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+  try { stats = await fs.lstat(source); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") { if (required) throw new ValidationError({ message: "enabled Fleet skill source is missing", path: source }); return false; } throw error; }
   if (stats.isSymbolicLink()) throw new ValidationError({ message: "Fleet skills cannot contain symbolic links", path: source });
+  try {
+    const destinationStat = await fs.lstat(destination);
+    if (destinationStat.isSymbolicLink() || (stats.isDirectory() ? !destinationStat.isDirectory() : !destinationStat.isFile())) throw new ValidationError({ message: "Fleet skill destination has an incompatible filesystem type", path: destination });
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   if (stats.isDirectory()) {
     for (const name of (await fs.readdir(source)).sort()) {
       if (!isPortableRelativePath(name)) throw new ValidationError({ message: "Fleet skill contains a non-portable asset path", path: name });
       await preflightSkillCopy(sourceRoot, path.join(source, name), destinationRoot, path.join(destination, name));
     }
   } else if (!stats.isFile()) throw new ValidationError({ message: "Fleet skills contain an unsupported filesystem entry", path: source });
+  return true;
+};
+
+const collectSkillCopies = async (
+  sourceRoot: string,
+  source: string,
+  destinationRoot: string,
+  destination: string,
+  skipped: string[],
+): Promise<{ source: string; destination: string }[]> => {
+  let names: string[];
+  try { names = await fs.readdir(source); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+  const copies: { source: string; destination: string }[] = [];
+  for (const name of names.sort()) {
+    if (!ID_PATTERN.test(name) || !isPortableRelativePath(name)) { skipped.push(`${source}/${name}: invalid skill id`); continue; }
+    const from = path.join(source, name);
+    const stat = await fs.lstat(from);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) { skipped.push(`${name}: skill is not a directory`); continue; }
+    try { await fs.access(path.join(from, "SKILL.md")); } catch { skipped.push(`${name}: missing SKILL.md`); continue; }
+    const target = path.join(destination, name);
+    await preflightSkillCopy(sourceRoot, from, destinationRoot, target, true);
+    copies.push({ source: from, destination: target });
+  }
+  return copies;
 };
 
 export const importFromFleet = async (
@@ -167,6 +183,18 @@ export const importFromFleet = async (
   await preflightSkillCopy(sourceRoot.root, sharedSkillsSource, storeRoot.root, sharedSkillsDestination);
   await preflightSkillCopy(sourceRoot.root, machineSkillsSource, storeRoot.root, machineSkillsDestination);
   if (privateRoot) await preflightSkillCopy(privateRoot.root, path.join(privateRoot.root, "skills"), storeRoot.root, machineSkillsDestination);
+  for (const [scopeRoot, prefix, manifest] of [[sharedBase, "shared", sharedConfig], [machineSource, `machines/${machineId}`, machineFleetConfig]] as const) {
+    for (const [id, skill] of Object.entries(manifest.skills ?? {})) {
+      if (skill.path && path.posix.relative(prefix, skill.path) !== `skills/${id}`) continue;
+      const sourceSkills = path.join(scopeRoot, "skills", id);
+      const destinationSkills = path.join(storeRoot.root, prefix, "skills", id);
+      const present = await preflightSkillCopy(sourceRoot.root, sourceSkills, storeRoot.root, destinationSkills, skill.enabled !== false);
+      if (present && skill.enabled !== false) {
+        try { await fs.access(path.join(sourceSkills, "SKILL.md")); }
+        catch { throw new ValidationError({ message: "enabled Fleet skill is missing SKILL.md", path: sourceSkills }); }
+      }
+    }
+  }
   const customSkillCopies: { source: string; destination: string; private?: boolean }[] = [];
   for (const [scopeRoot, prefix, manifest] of [[sharedBase, "shared", sharedConfig], [machineSource, `machines/${machineId}`, machineFleetConfig]] as const) {
     for (const [id, skill] of Object.entries(manifest.skills ?? {})) {
@@ -176,8 +204,8 @@ export const importFromFleet = async (
       if (!isPortableRelativePath(relative)) throw new ValidationError({ message: "Fleet skill path is outside its scope", path: skill.path });
       const source = path.join(scopeRoot, ...relative.split("/"));
       const destination = path.join(storeRoot.root, ...skill.path.split("/"));
-      await preflightSkillCopy(sourceRoot.root, source, storeRoot.root, destination);
-      customSkillCopies.push({ source, destination });
+      const present = await preflightSkillCopy(sourceRoot.root, source, storeRoot.root, destination, skill.enabled !== false);
+      if (present) customSkillCopies.push({ source, destination });
     }
   }
   if (privateRoot && privateConfig) for (const [id, skill] of Object.entries(privateConfig.skills ?? {})) {
@@ -187,18 +215,25 @@ export const importFromFleet = async (
     if (!isPortableRelativePath(relative)) throw new ValidationError({ message: "private Fleet skill path is outside its scope", path: skill.path });
     const source = path.join(privateRoot.root, ...relative.split("/"));
     const destination = path.join(storeRoot.root, ...skill.path.split("/"));
-    await preflightSkillCopy(privateRoot.root, source, storeRoot.root, destination);
-    customSkillCopies.push({ source, destination, private: true });
+    const present = await preflightSkillCopy(privateRoot.root, source, storeRoot.root, destination, skill.enabled !== false);
+    if (present) customSkillCopies.push({ source, destination, private: true });
   }
+
+  const skillCopies: { source: string; destination: string; private?: boolean }[] = [
+    ...await collectSkillCopies(sourceRoot.root, sharedSkillsSource, storeRoot.root, sharedSkillsDestination, skipped),
+    ...await collectSkillCopies(sourceRoot.root, machineSkillsSource, storeRoot.root, machineSkillsDestination, skipped),
+    ...(privateRoot ? await collectSkillCopies(privateRoot.root, path.join(privateRoot.root, "skills"), storeRoot.root, machineSkillsDestination, skipped) : []),
+    ...customSkillCopies,
+  ];
 
   await fs.mkdir(sharedTarget, { recursive: true });
   await atomicWriteFile(path.join(sharedTarget, "config.json"), canonicalJsonString(sharedConfig), 0o600);
-  await copySkills(sourceRoot.root, sharedSkillsSource, storeRoot.root, sharedSkillsDestination, migrated, skipped);
   await fs.mkdir(machineTarget, { recursive: true });
   await atomicWriteFile(path.join(machineTarget, "config.json"), canonicalJsonString(machineConfig), 0o600);
-  await copySkills(sourceRoot.root, machineSkillsSource, storeRoot.root, machineSkillsDestination, migrated, skipped);
-  for (const copy of customSkillCopies) await copyTree(copy.private ? privateRoot!.root : sourceRoot.root, copy.source, storeRoot.root, copy.destination);
-  if (privateRoot) await copySkills(privateRoot.root, path.join(privateRoot.root, "skills"), storeRoot.root, machineSkillsDestination, migrated, skipped);
+  for (const copy of skillCopies) {
+    await copyTree(copy.private ? privateRoot!.root : sourceRoot.root, copy.source, storeRoot.root, copy.destination);
+    migrated.push(copy.destination);
+  }
 
   const metaPath = path.join(storeRoot.root, "trousse.json");
   await storeRoot.assertContained(metaPath);

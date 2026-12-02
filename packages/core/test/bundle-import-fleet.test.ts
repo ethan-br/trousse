@@ -59,4 +59,17 @@ describe("portable bundles and Fleet migration", () => {
       expect(await fs.readFile(path.join(target, "machines", "m1", "custom", "local", "SKILL.md"), "utf8")).toContain("name: local");
     });
   });
+
+  test("preflights absent custom sources for disabled Fleet skills before writing manifests", async () => {
+    await withTempDir(async (dir) => {
+      const fleet = path.join(dir, "fleet");
+      const target = path.join(dir, "trousse");
+      await writeTextFile(path.join(fleet, "shared", "config.json"), JSON.stringify({ skills: { demo: { enabled: false, path: "old/demo" } } }));
+      await writeTextFile(path.join(fleet, "machines", "m1", "config.json"), JSON.stringify({}));
+      const result = await importFromFleet(fleet, target, { machineId: "m1" });
+      expect(result.storeId).toBeTruthy();
+      expect(JSON.parse(await fs.readFile(path.join(target, "shared", "config.json"), "utf8")).skills.demo.enabled).toBe(false);
+      await expect(fs.access(path.join(target, "shared", "skills"))).rejects.toThrow();
+    });
+  });
 });

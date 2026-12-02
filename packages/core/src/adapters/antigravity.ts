@@ -27,15 +27,31 @@ export const findT3AntigravityTargets = async (homeDir: string, pathModule: type
   let names: string[];
   try { names = await fs.readdir(root); } catch { return []; }
   const targets: AdapterTarget[] = [];
+  const hasSafePath = async (rootPath: string, targetPath: string, expected: "file" | "directory"): Promise<boolean> => {
+    const rootStat = await fs.lstat(rootPath);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return false;
+    const relative = pathModule.relative(rootPath, targetPath);
+    if (relative === ".." || relative.startsWith(`..${pathModule.sep}`) || pathModule.isAbsolute(relative)) return false;
+    let current = rootPath;
+    for (const segment of relative.split(pathModule.sep).filter(Boolean)) {
+      current = pathModule.join(current, segment);
+      let stat;
+      try { stat = await fs.lstat(current); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+      if (stat.isSymbolicLink()) return false;
+      if (current !== targetPath && !stat.isDirectory()) return false;
+    }
+    const stat = await fs.lstat(targetPath);
+    return expected === "file" ? stat.isFile() : stat.isDirectory();
+  };
   for (const hash of names.sort()) {
     const provider = pathModule.join(root, hash);
     const config = pathModule.join(provider, "config", "mcp_config.json");
-    try { if (!(await fs.stat(config)).isFile()) continue; } catch { continue; }
+    try { if (!(await hasSafePath(provider, config, "file"))) continue; } catch { continue; }
     const skills = pathModule.join(root, hash, "config", "skills");
     try {
-      await fs.lstat(skills);
-      const skillsStat = await fs.stat(skills);
-      if (!skillsStat.isDirectory()) continue;
+      if (!(await hasSafePath(provider, skills, "directory"))) {
+        try { await fs.lstat(skills); continue; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue; }
+      }
       const real = await fs.realpath(skills);
       const providerRoot = await fs.realpath(provider);
       const geminiSkills = pathModule.join(homeDir, ".gemini", "config", "skills");

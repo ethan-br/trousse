@@ -86,6 +86,34 @@ describe("harness adapters", () => {
     });
   });
 
+  test("Codex updates and removes server tables before commented table and array headers", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "config.toml");
+      await writeTextFile(file, '[mcp_servers.demo]\ncommand = "old"\n\n[features] # user settings\nfast = true\n\n[[items]] # comment\nname = "kept"\n');
+      const doc = await ADAPTER_REGISTRY.codex.readDocument(file);
+      doc.setEntry("demo", { command: "new" });
+      expect(doc.render()).toContain("[features] # user settings");
+      expect(doc.render()).toContain("[[items]] # comment");
+      expect(doc.render()).toContain('command = "new"');
+      doc.removeEntry("demo");
+      expect(doc.render()).not.toContain("[mcp_servers.demo]");
+      expect(doc.render()).toContain("[features] # user settings");
+      expect(doc.render()).toContain("[[items]] # comment");
+    });
+  });
+
+  test("OpenCode refuses to mix a new MCP into an empty nested servers container", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "opencode.json");
+      await writeTextFile(file, '{"mcp":{"servers":{}}}\n');
+      const doc = await ADAPTER_REGISTRY.opencode.readDocument(file);
+      expect(() => doc.setEntry("demo", { type: "local", command: ["node"] })).toThrow("migrate entries");
+      const parsed = JSON.parse(doc.render()) as { mcp: Record<string, unknown> };
+      expect(parsed.mcp).toHaveProperty("servers", {});
+      expect(parsed.mcp).not.toHaveProperty("demo");
+    });
+  });
+
   test("JSONC trailing comma repair preserves UTF-16 offsets after an emoji comment", async () => {
     await withTempDir(async (dir) => {
       const file = path.join(dir, "mcp.json");
@@ -167,6 +195,20 @@ describe("harness adapters", () => {
       const targets = await discoverTargets({ homeDir: home });
       expect(targets.some((target) => target.id === "antigravity")).toBe(true);
       expect(targets.some((target) => target.id.startsWith("t3-antigravity-"))).toBe(false);
+    });
+  });
+
+  test("a provider config symlink does not suppress standalone Antigravity discovery", async () => {
+    await withTempDir(async (home) => {
+      const standalone = path.join(home, ".gemini", "config", "mcp_config.json");
+      await writeTextFile(standalone, '{"mcpServers":{}}');
+      const provider = path.join(home, ".t3", "userdata", "providers", "antigravity", "hash-link");
+      await fs.mkdir(path.join(provider, "config", "skills"), { recursive: true });
+      await fs.symlink(standalone, path.join(provider, "config", "mcp_config.json"));
+      const { discoverTargets } = await import("../src/adapters/discover");
+      const targets = await discoverTargets({ homeDir: home });
+      expect(targets.some((target) => target.id === "antigravity")).toBe(true);
+      expect(targets.some((target) => target.id === "t3-antigravity-hash-link")).toBe(false);
     });
   });
 });
