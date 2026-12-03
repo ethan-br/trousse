@@ -12,6 +12,7 @@ export function ScopeView({scopeName,scopeId,manifest,sharedManifest,onChange,on
  const rows=useMemo(()=>Object.entries(items).filter(([id,c])=>{const v=c as {targets?:readonly AdapterId[];url?:string;command?:string};return `${id} ${v.url??v.command??""}`.toLowerCase().includes(search.toLowerCase())&&(filter==="all"||v.targets?.includes(filter));}),[items,search,filter]);
  const toggle=(id:string,enabled:boolean)=>{if(tab==="skills")onChange({...manifest,skills:{...manifest.skills,[id]:{...manifest.skills?.[id],enabled}}});else onChange({...manifest,mcps:{...manifest.mcps,[id]:{...manifest.mcps?.[id],enabled}}});};
  const isSkill = tab === "skills";
+ const assetLabel = isSkill ? "skills" : "MCP servers";
  return (
    <section className="workbench">
      <div className="scope-heading">
@@ -32,7 +33,7 @@ export function ScopeView({scopeName,scopeId,manifest,sharedManifest,onChange,on
            <circle cx="8.5" cy="8.5" r="4.5" />
            <path d="m12 12 4 4" strokeLinecap="round" />
          </svg>
-         <input aria-label={`Search ${tab}`} placeholder={`Search ${tab}…`} value={search} onChange={e => setSearch(e.target.value)} />
+         <input aria-label={`Search ${assetLabel}`} placeholder={`Search ${assetLabel}…`} value={search} onChange={e => setSearch(e.target.value)} />
        </label>
        <button className="secondary-button" onClick={() => onAdd(isSkill ? "skill" : "mcp")}>
          Add {isSkill ? "skill" : "MCP"}
@@ -89,7 +90,7 @@ export function ScopeView({scopeName,scopeId,manifest,sharedManifest,onChange,on
            </article>
          );
        })}
-       {rows.length === 0 && <div className="empty-state"><strong>No {tab} found</strong><p>Try another search or add an item.</p></div>}
+       {rows.length === 0 && <div className="empty-state"><strong>No {assetLabel} found</strong><p>Try another search or add an item.</p></div>}
      </div>
    </section>
  );

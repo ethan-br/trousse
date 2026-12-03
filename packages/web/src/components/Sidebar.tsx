@@ -14,7 +14,7 @@ function NavIcon({ name }: { name: NavIconName }) {
     shared: <><path d="M3 5.5h10.5l2 2.5v8H3z" /><path d="M6 9h7M6 12h7" /></>,
     machine: <><rect x="3" y="3.5" width="12" height="9" rx="1.5" /><path d="M1.5 15.5h15M7 12.5l-.8 3M9 12.5l.8 3" /></>,
     vault: <><rect x="3" y="7" width="12" height="9" rx="1.5" /><path d="M5.5 7V5a3.5 3.5 0 0 1 7 0v2M8 11v2" /></>,
-    doctor: <><path d="M8 2 14 4v4c0 3.5-2.3 5.7-6 8-3.7-2.3-6-4.5-6-8V4z" /><path d="m5.5 8 1.7 1.7L10.8 6" /></>,
+    doctor: <><path d="M9 2 15 4v4c0 3.5-2.3 5.7-6 8-3.7-2.3-6-4.5-6-8V4z" /><path d="m6.5 8 1.7 1.7L11.8 6" /></>,
     peers: <><circle cx="5" cy="5" r="2" /><circle cx="11" cy="5" r="2" /><circle cx="8" cy="12" r="2" /><path d="m6.2 6.7 1 3M9.8 6.7l-1 3M7 5h2" /></>,
   };
   return <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>;
