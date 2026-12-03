@@ -15,6 +15,26 @@ export interface Inventory {
   effective: Readonly<Record<string, EffectiveSummary>>; targets: Readonly<Record<string, TargetMapping>>;
   doctorSummary: DoctorSummary; onboardingNeeded: boolean; onboardingWorkspace?: string; adoptionMachine?: string;
 }
+export interface SyncOverview {
+  role?: "local" | "hub";
+  mode: "folder" | "hub";
+  machineId?: string;
+  storePath?: string;
+  cachePath?: string;
+  folderPath?: string;
+  hubUrl?: string;
+  credentialsStored?: boolean;
+  credentialsFilePresent?: boolean;
+  allowInsecureRemote?: boolean;
+  daemonRunning?: boolean;
+  restartRequired?: boolean;
+  uiRestartRequired?: boolean;
+  connectionState?: "connected" | "connecting" | "disconnected" | "active" | "stopped" | "unknown";
+  runtimeMode?: "folder" | "hub";
+  configurable?: boolean;
+  settingsSaved?: boolean;
+  staleCredentials?: boolean;
+}
 export interface AuthState { authenticated: boolean; mode?: "local" | "hub"; csrfToken?: string }
 export interface ApiErrorBody { error?: string; message?: string; code?: string; [key: string]: unknown }
 export class ApiError extends Error {
@@ -113,6 +133,11 @@ export const api = {
     invite: (machineId: string): Promise<{ token: string; expiresAt: string; hubUrl: string }> => post("/api/hub/invites", { machineId, preventExisting: true }),
     renamePeer: (machineId: string, displayName: string, expectedName: string): Promise<{ machineId: string; displayName: string }> => put(`/api/hub/peers/${segment(machineId)}/name`, { displayName, expectedName }),
     revoke: (machineId: string): Promise<void> => post(`/api/hub/peers/${segment(machineId)}/revoke`),
+  },
+  sync: {
+    overview: (): Promise<SyncOverview> => get("/api/sync/settings"),
+    folder: (storePath?: string): Promise<SyncOverview> => post("/api/sync/settings", { action: "folder", ...(storePath ? { storePath } : {}) }),
+    joinHub: (body: { hubUrl: string; inviteToken: string; machineId: string; label?: string; allowInsecureRemote?: boolean }): Promise<SyncOverview> => post("/api/sync/settings", { action: "joinHub", ...body }),
   },
   events(onEvent: (event: MessageEvent<string>) => void, onError?: (event: Event) => void): EventSource {
     const EventSourceConstructor = EventSource as unknown as new (url: string, options: { withCredentials: boolean }) => EventSource;

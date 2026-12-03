@@ -29,6 +29,25 @@ test("CLI initializes a store and emits JSON plan output", async () => {
   }
 });
 
+test("CLI init rejects Folder stores that contain or sit inside local state before writing", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-sync-paths-"));
+  const state = path.join(directory, ".trousse", "state");
+  try {
+    await fs.mkdir(state, { recursive: true });
+    const containingStore = path.join(directory, ".trousse");
+    const ancestor = await runCli(["--store", containingStore, "--state-dir", state, "init"]);
+    expect(ancestor.code).not.toBe(0); expect(ancestor.stderr).toContain("separate from the local state directory");
+    expect(await fs.stat(state).then(info => info.isDirectory())).toBe(true);
+    await expect(fs.access(path.join(containingStore, "shared"))).rejects.toThrow();
+    const nestedStore = path.join(state, "folder-store");
+    const nested = await runCli(["--store", nestedStore, "--state-dir", state, "init"]);
+    expect(nested.code).not.toBe(0); expect(nested.stderr).toContain("separate from the local state directory");
+    await expect(fs.access(nestedStore)).rejects.toThrow();
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("init validates existing store metadata before creating anything else", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-init-preflight-"));
   try {
@@ -67,6 +86,13 @@ test("daemon install defaults to the persisted proxy port or 3142", async () => 
     expect(fresh.code).toBe(0);
     const freshCommand = (JSON.parse(fresh.stdout) as { command: string[] }).command;
     expect(freshCommand.includes("--port")).toBe(false);
+    expect(freshCommand[freshCommand.indexOf("--store") + 1]).toBe(store);
+    expect(freshCommand.includes("--machine")).toBe(false);
+    const followingSettings = await runCli(["--state-dir", state, "--json", "daemon", "install", "--dry-run"]);
+    expect(followingSettings.code).toBe(0);
+    const defaultCommand = (JSON.parse(followingSettings.stdout) as { command: string[] }).command;
+    expect(defaultCommand.includes("--store")).toBe(false);
+    expect(defaultCommand.includes("--machine")).toBe(false);
     await fs.mkdir(state, { recursive: true });
     await fs.writeFile(path.join(state, "proxy.json"), `${JSON.stringify({ port: 32111, proxyToken: "persisted-token-value" })}\n`);
     const persisted = await runCli(["--store", store, "--state-dir", state, "--json", "daemon", "install", "--dry-run"]);

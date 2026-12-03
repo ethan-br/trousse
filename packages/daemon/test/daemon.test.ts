@@ -6,6 +6,7 @@ import path from "node:path";
 import { generateServiceManifest } from "../src/service";
 import { acquireStateLock, readProxyEndpoint, runDoctor, writeProxyEndpoint } from "@trousse/core";
 import { TrousseDaemon } from "../src/daemon";
+import { getSyncRuntimeStatus } from "@trousse/sync";
 import { makeVaultService, generateVaultKey, startHttpProxy } from "@trousse/proxy";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 
@@ -31,9 +32,10 @@ describe("user service manifests", () => {
   test.skipIf(process.platform !== "linux" || !Bun.which("systemd-analyze"))("accepts generated systemd unit with a dollar-sign executable path",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-systemd-"));const executable=path.join(dir,"trousse$daemon");const unit=path.join(dir,"trousse.service");try{await writeFile(executable,"#!/bin/sh\nexit 0\n");await chmod(executable,0o755);const manifest=generateServiceManifest({platform:"linux",homeDir:dir,command:[executable,"$HOME"]});await writeFile(unit,manifest.contents);const proc=Bun.spawn(["systemd-analyze","verify","--user",unit],{stdout:"pipe",stderr:"pipe"});const [stdout,stderr,code]=await Promise.all([proc.stdout.text(),proc.stderr.text(),proc.exited]);expect(code,`${stdout}${stderr}`).toBe(0);}finally{await rm(dir,{recursive:true,force:true});}});
 describe("daemon lifecycle", () => {
   test("writes state, serves health and removes state on stop", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-")); const vault = makeVaultService(path.join(dir, "vault.json"), generateVaultKey()); const daemon = new TrousseDaemon({ stateDir: dir, mcps: {}, vault });
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-")); const vault = makeVaultService(path.join(dir, "vault.json"), generateVaultKey()); const syncConfig = { mode: "folder" as const, storePath: path.join(dir, "store") }; const daemon = new TrousseDaemon({ stateDir: dir, machineId: "daemon-test", syncConfig, mcps: {}, vault });
     try {
-      const [handle, concurrent] = await Promise.all([daemon.start(), daemon.start()]); expect(concurrent).toBe(handle); const state = JSON.parse(await readFile(handle.statePath, "utf8")); expect(state.port).toBe(handle.port); expect(state.proxyToken).toBe(handle.proxyToken);
+      const [handle, concurrent] = await Promise.all([daemon.start(), daemon.start()]); expect(concurrent).toBe(handle); const state = JSON.parse(await readFile(handle.statePath, "utf8")); expect(state.port).toBe(handle.port); expect(state.proxyToken).toBe(handle.proxyToken); expect(state.mode).toBe("folder");
+      const syncStatus = await getSyncRuntimeStatus(dir, "daemon-test", syncConfig); expect(syncStatus.daemonRunning).toBe(true); expect(syncStatus.restartRequired).toBe(false); expect(syncStatus.connectionState).toBe("active");
       const response = await fetch(`http://127.0.0.1:${handle.port}/health`); expect(await response.json()).toEqual({ status: "ok", mcps: [] });
       await handle.stop(); await expect(readFile(handle.statePath, "utf8")).rejects.toThrow();
     } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }

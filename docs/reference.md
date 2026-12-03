@@ -185,6 +185,14 @@ trousse daemon install
 
 The vault key is stored in the macOS Keychain, Linux Secret Service, or Windows DPAPI. During initial provisioning, if Linux Secret Service is unavailable or the macOS `security` executable is missing, Trousse writes a mode `0600` key file under `~/.trousse/state/keychain`. Once a native backend is selected, a later outage returns an error instead of switching to the file backend. `TROUSSE_VAULT_KEY`, when set, is used instead of the stored key. `trousse vault key` prints the key. Store that output safely; it decrypts `vault/vault.enc.json`.
 
+## Sync settings
+
+Open **Sync** in the local `trousse ui` to see the saved mode and daemon status. In Folder mode, choose the store directory and use your own file sync tool if you want to share it. Keep the Trousse state directory outside that shared folder.
+
+To join a Hub from the browser, enter the Hub URL, invite token, and machine ID from the Hub owner. The peer uses a separate cache. Switching back to Folder restores the previous machine ID and store path by default, and both directories stay in place. Restart the local UI and daemon to use the saved settings. If an older login service pins the store or machine, reinstall it without those overrides.
+
+`trousse sync status` lists the saved settings and daemon status. `trousse sync folder` switches to Folder mode and accepts `--store PATH` to select a directory.
+
 ## Multi-machine Hub sync
 
 Run a Hub on a trusted host. The owner passphrase comes from an environment variable:

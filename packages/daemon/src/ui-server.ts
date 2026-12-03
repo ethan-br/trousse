@@ -11,7 +11,7 @@ import {
 import type { AdapterId, EngineContext, McpConfig, ScopeManifest, PathSnapshot } from "@trousse/core";
 import { authorizeOAuth, ensureVaultKey, makeLiveKeychain, makeVaultService, oauthTokenId, withFileLock, type VaultApi } from "@trousse/proxy";
 import { serveEmbeddedAsset } from "./embedded-web";
-import { isValidPeerRpcResult, type PeerRpcMethod } from "@trousse/sync";
+import { configureFolderSync, configureHubSync, defaultFolderStorePath, getSyncOverview, isValidPeerRpcResult, validateHubUrl, type PeerRpcMethod } from "@trousse/sync";
 
 export interface UiHubContext {
   readonly ownerAuthorized: (request: Request, modifying?: boolean) => boolean;
@@ -35,6 +35,7 @@ export interface UiServerOptions {
 }
 type LocalSession = { token: string; csrf: string; expires: number };
 class AdoptionInlineCredentialsError extends Error {}
+class SyncRestartRequiredError extends Error {}
 const json = (body: unknown, status = 200, headers?: Record<string, string>) => Response.json(body, { status, headers });
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const validScope = (scope: string): boolean => scope === "shared" || /^machine:[a-z0-9][a-z0-9_-]{0,63}$/.test(scope);
@@ -338,6 +339,14 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
   const invalidMachine = () => json({ code: "invalid_machine", message: "This machine is unavailable in this workspace." }, 400);
   const localTargetsOnly = () => json({ code: "local_targets_only", message: "Open the local workbench on the machine that owns these paths." }, 403);
   const sessions = new Map<string, LocalSession>();
+  let syncSettingsChanged = false;
+  const syncRestartRequired = () => json({ code: "sync_restart_required", message: "Restart the local Trousse UI before editing this workspace. The sync settings now point to a different store or machine." }, 409);
+  const localSyncOverview = async () => {
+    const overview = await getSyncOverview(options.stateDir, { machineId, storePath: options.storeRoot });
+    const configuredPath = overview.mode === "hub" ? overview.cachePath : overview.storePath;
+    const uiRestartRequired = overview.machineId !== machineId || (configuredPath !== undefined && path.resolve(configuredPath) !== path.resolve(options.storeRoot));
+    return { role: "local", configurable: true, ...overview, uiRestartRequired };
+  };
   const oauthFlows = new Map<string, { flow: Promise<unknown>; controller: AbortController }>();
   const eventListeners = new Set<(event: unknown) => void>();
   const broadcast = async () => {
@@ -347,6 +356,15 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
   };
   const queueStoreOperation = <T>(fn: () => Promise<T>): Promise<T> =>
     options.hub?.runWriteLock ? options.hub.runWriteLock(fn) : withLocalOperationQueue(options.stateDir, fn);
+  const changeSyncSettings = <T>(change: () => Promise<T>) => queueStoreOperation(async () => {
+    const result = await change();
+    const overview = await localSyncOverview();
+    syncSettingsChanged = overview.uiRestartRequired;
+    return { result, overview };
+  });
+  const assertWorkspaceCurrent = () => {
+    if (syncSettingsChanged) throw new SyncRestartRequiredError();
+  };
   const withRecoveredUi = <T>(fn: () => Promise<T>, requireStateLock: boolean): Promise<T> => {
     const run = () => withUiTransactionLock(options.stateDir, async () => {
       await recoverPendingUiTransactionsUnlocked(options.stateDir, options.storeRoot);
@@ -355,10 +373,14 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     return requireStateLock ? withStateLock(options.stateDir, run) : run();
   };
   const withWriteLock = <T>(fn: () => Promise<T>, requireStateLock = !options.hub?.runWriteLock): Promise<T> =>
-    queueStoreOperation(() => withRecoveredUi(fn, requireStateLock));
+    queueStoreOperation(() => {
+      assertWorkspaceCurrent();
+      return withRecoveredUi(fn, requireStateLock);
+    });
   // Engine entry points acquire their own state lock. Keep the UI queue across
   // recovery and the operation while letting the engine take that lock itself.
   const withEngineOperation = <T>(fn: () => Promise<T>): Promise<T> => queueStoreOperation(async () => {
+    assertWorkspaceCurrent();
     await withRecoveredUi(async () => {}, !options.hub?.runWriteLock);
     return fn();
   });
@@ -413,6 +435,52 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const session = csrfByCookie(request); if (session) sessions.delete(session.token);
       return json({ ok: true }, 200, { "set-cookie": "trousse_ui=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" });
     }
+    if (pathname === "/api/sync/settings") {
+      if (request.method === "GET") {
+        // Hub-hosted UI is reachable remotely. Report only its role and mode;
+        // never expose host-local paths or peer credentials to remote owners.
+        if (options.mode === "hub") return json({ role: "hub", mode: "hub", configurable: false });
+        return json(await localSyncOverview());
+      }
+      if (request.method !== "POST") return json({ code: "method_not_allowed", message: "Use GET or POST for sync settings" }, 405);
+      if (options.mode === "hub") return json({ code: "sync_settings_local_only", message: "Sync settings can only be changed in the local Trousse UI." }, 403);
+      let body: Record<string, unknown>;
+      try { const parsed = await request.json() as unknown; if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return json({ code: "invalid_sync_settings", message: "Sync settings must be a JSON object." }, 400); body = parsed as Record<string, unknown>; }
+      catch { return json({ code: "invalid_sync_settings", message: "Sync settings must be valid JSON." }, 400); }
+      if (body.action === "folder") {
+        if (Object.keys(body).some(key => !["action", "storePath"].includes(key)) || (body.storePath !== undefined && typeof body.storePath !== "string")) return json({ code: "invalid_sync_settings", message: "Folder settings accept only an optional store path." }, 400);
+        try {
+          const { result, overview } = await changeSyncSettings(() => configureFolderSync({
+            stateDir: options.stateDir, machineId, ...(typeof body.storePath === "string" ? { storePath: body.storePath } : {}), defaultStorePath: defaultFolderStorePath(),
+          }));
+          return json({ ...overview, settingsSaved: true, staleCredentials: result.staleCredentials });
+        } catch (error) { return json({ code: "invalid_sync_settings", message: error instanceof Error ? error.message : "Folder settings could not be saved." }, 400); }
+      }
+      if (body.action === "joinHub") {
+        if (Object.keys(body).some(key => !["action", "hubUrl", "inviteToken", "allowInsecureRemote", "machineId", "label"].includes(key)) || typeof body.hubUrl !== "string" || typeof body.inviteToken !== "string" || (body.allowInsecureRemote !== undefined && typeof body.allowInsecureRemote !== "boolean") || (body.machineId !== undefined && typeof body.machineId !== "string") || (body.label !== undefined && typeof body.label !== "string")) return json({ code: "invalid_sync_settings", message: "Hub setup requires a URL and invite token." }, 400);
+        try { validateHubUrl(body.hubUrl, body.allowInsecureRemote === true); }
+        catch (error) { return json({ code: "invalid_hub_url", message: error instanceof Error ? error.message : "Enter a valid Hub URL." }, 400); }
+        const requestedMachineId = typeof body.machineId === "string" ? body.machineId : machineId;
+        if (!ID_PATTERN.test(requestedMachineId)) return json({ code: "invalid_machine_id", message: "Machine ID must start with a lowercase letter or number and use only lowercase letters, numbers, hyphens, or underscores (64 characters maximum)." }, 400);
+        if (typeof body.label === "string" && (body.label.trim().length > 128 || /[\u0000-\u001f\u007f]/.test(body.label))) return json({ code: "invalid_machine_name", message: "Display name must be 128 characters or fewer and contain no control characters." }, 400);
+        const { hubUrl, inviteToken } = body;
+        if (inviteToken.trim() === "" || body.inviteToken.length > 1024 || /[\u0000-\u0020\u007f]/.test(body.inviteToken)) return json({ code: "invalid_invite_token", message: "Enter the full invite token without spaces (1024 characters maximum)." }, 400);
+        try {
+          const { overview } = await changeSyncSettings(() => configureHubSync({
+            stateDir: options.stateDir, machineId: requestedMachineId, machineIdExplicit: typeof body.machineId === "string",
+            label: typeof body.label === "string" ? body.label : undefined, hubUrl, inviteToken,
+            allowInsecureRemote: body.allowInsecureRemote === true, defaultStorePath: options.storeRoot,
+          }));
+          return json({ ...overview, settingsSaved: true });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "Hub setup could not be completed.";
+          const isJoinFailure = message.startsWith("hub join failed") || message.includes("fetch failed") || message.includes("network");
+          return json({ code: isJoinFailure ? "sync_join_failed" : "invalid_sync_settings", message: isJoinFailure ? `Could not join the Hub: ${message}. Check the URL and invite; expired or already-used invites need to be replaced.` : message }, isJoinFailure ? 502 : 400);
+        }
+      }
+      return json({ code: "invalid_sync_action", message: "Choose Folder settings or join a Hub." }, 400);
+    }
+    if (syncSettingsChanged && mutating) return syncRestartRequired();
     const revision = () => computeStoreRevision(options.storeRoot);
     const conditionalWrite = async <T>(expected: string | undefined, operation: () => Promise<T>): Promise<{ conflict?: string; value?: T }> => withWriteLock(async () => {
       const current = await revision(); if (expected !== current) return { conflict: current };
@@ -951,7 +1019,14 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
   };
   return async (request) => {
     const url = new URL(request.url);
-    if (url.pathname.startsWith("/api/")) { try { return await apiGate(request); } catch (error) { if (error instanceof AggregateError && error.message.includes("rollback was incomplete")) return json({ code: "rollback_failed", message: "The write failed and rollback was incomplete" }, 500); return json({ code: "request_failed", message: "Request failed" }, 400); } }
+    if (url.pathname.startsWith("/api/")) {
+      try { return await apiGate(request); }
+      catch (error) {
+        if (error instanceof SyncRestartRequiredError) return syncRestartRequired();
+        if (error instanceof AggregateError && error.message.includes("rollback was incomplete")) return json({ code: "rollback_failed", message: "The write failed and rollback was incomplete" }, 500);
+        return json({ code: "request_failed", message: "Request failed" }, 400);
+      }
+    }
     if (request.method === "GET") {
       const asset = await serveEmbeddedAsset(url.pathname, options); if (asset) return asset;
       if (!url.pathname.includes(".")) return await serveEmbeddedAsset("/index.html", options) ?? new Response("Not found", { status: 404 });

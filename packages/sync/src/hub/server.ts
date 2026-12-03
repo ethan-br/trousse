@@ -263,7 +263,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         let body: { inviteToken?: unknown; machineId?: unknown; label?: unknown };
         try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
         if (typeof body.inviteToken !== "string" || typeof body.machineId !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(body.machineId)) return json({ error: "invalid request" }, 400);
-        const joined = db.consumeInvite(body.inviteToken, body.machineId, normalizeMachineDisplayName(body.label) ?? body.machineId);
+        const joined = db.consumeInvite(body.inviteToken, body.machineId, normalizeMachineDisplayName(body.label) ?? db.peer(body.machineId)?.label ?? body.machineId);
         if (!joined) return json({ error: "invalid or expired invite" }, 401);
         const oldSocket = peers.get(joined.machineId); if (oldSocket) { peers.delete(joined.machineId); oldSocket.close(4001, "peer re-paired"); rejectSocketRpcs(oldSocket, "peer re-paired"); }
         publishEvent({ type: "peer_updated", machineId: joined.machineId, online: false });

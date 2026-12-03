@@ -213,8 +213,13 @@ export type FolderSyncConfig = Schema.Schema.Type<typeof FolderSyncConfig>;
 export const HubSyncConfig = Schema.Struct({
   mode: Schema.Literal("hub"),
   hubUrl: Schema.String,
+  allowInsecureRemote: Schema.optional(Schema.Boolean),
+  pairingId: Schema.optional(Schema.String),
   machineToken: Schema.optional(Schema.String),
   cachePath: Schema.String,
+  /** Last Folder store path, retained locally so switching back is reversible. */
+  folderPath: Schema.optional(Schema.String),
+  folderMachineId: Schema.optional(MachineId),
 });
 export type HubSyncConfig = Schema.Schema.Type<typeof HubSyncConfig>;
 

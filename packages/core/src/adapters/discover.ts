@@ -1,9 +1,9 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { ADAPTER_IDS, type AdapterId } from "../schema";
+import { ADAPTER_IDS, type AdapterId, type MachineLocalConfig } from "../schema";
 import { ADAPTER_REGISTRY } from "./index";
 import { findT3AntigravityTargets } from "./antigravity";
-import { findGrokTargets } from "./grok";
+import { findGrokTargets, grokPathIdentity } from "./grok";
 import { detectInstalledAdapters } from "./installed";
 import type { AdapterTarget, NativeEntry } from "./types";
 import { containRoot } from "../storage";
@@ -60,6 +60,27 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
     if (target) existing.push(target);
   }
   return existing;
+};
+
+export const newTargetMappings = async (
+  saved: MachineLocalConfig["targets"],
+  discovered: readonly AdapterTarget[],
+  homeDir?: string,
+): Promise<MachineLocalConfig["targets"]> => {
+  const additions: Record<string, MachineLocalConfig["targets"][string]> = {};
+  const grokConfigs = new Set(await Promise.all(Object.values(saved)
+    .filter((target) => target.adapter === "grok")
+    .map((target) => grokPathIdentity(target.config, homeDir))));
+  for (const target of discovered) {
+    if (!target.adapter || Object.hasOwn(saved, target.id)) continue;
+    if (target.adapter === "grok") {
+      const identity = await grokPathIdentity(target.config, homeDir);
+      if (grokConfigs.has(identity)) continue;
+      grokConfigs.add(identity);
+    }
+    additions[target.id] = { adapter: target.adapter, config: target.config, skills: target.skills };
+  }
+  return additions;
 };
 
 export const isProviderDefaultMcp = (

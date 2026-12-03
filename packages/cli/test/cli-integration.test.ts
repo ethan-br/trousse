@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import os from "node:os";
 import path from "node:path";
 import { generateVaultKey } from "@trousse/proxy";
+import { startHubServer } from "@trousse/sync";
 
 const cli = path.resolve(import.meta.dir, "../src/index.ts");
 const run = async (home: string, args: string[], input?: string, vaultKey?: string, extraEnv: Record<string, string> = {}) => {
@@ -28,9 +29,16 @@ describe("integrated CLI commands", () => {
 
   test("joins a Hub using the invite token and persists only the peer credentials", async () => {
     let joinLabel: unknown;
-    const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-join-")); const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-join-"));
+    const folderStore = path.join(home, ".trousse", "store"); const stateDir = path.join(home, ".trousse", "state");
+    await mkdir(path.join(folderStore, "shared"), { recursive: true }); await mkdir(path.join(folderStore, "machines", "old-box"), { recursive: true }); await mkdir(stateDir, { recursive: true });
+    const folderManifest = '{"skills":{"original":{"enabled":true}}}';
+    await writeFile(path.join(folderStore, "shared", "config.json"), folderManifest); await writeFile(path.join(folderStore, "machines", "old-box", "config.json"), folderManifest);
+    await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "old-box", sync: { mode: "folder", storePath: folderStore }, targets: {} }));
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
       if (new URL(request.url).pathname !== "/api/hub/join") return new Response("no", { status: 404 });
-      joinLabel = (await request.json() as { label?: unknown }).label;
+      const body = await request.json() as { inviteToken: string; machineId: string; label?: string };
+      expect(body.inviteToken).toBe("invite-value"); expect(body.machineId).toBe("joined"); joinLabel = body.label;
       return Response.json({ hubUrl: "http://127.0.0.1", machineId: "joined", token: "peer-secret-token" });
     } });
     try {
@@ -39,6 +47,14 @@ describe("integrated CLI commands", () => {
       expect(joinLabel).toBe("--Travel laptop");
       const legacy = await run(home, ["join", `http://127.0.0.1:${server.port}`, "--token", "invite-value", "--machine", "joined"]); expect(legacy.exitCode).toBe(2); expect(legacy.stderr).toContain("option --token is not valid");
       const stored = await Bun.file(path.join(home, ".trousse", "state", "hub-credentials.json")).text(); expect(stored).toContain("peer-secret-token");
+      const machinePath = path.join(home, ".trousse", "state", "machine.json"); const joinedConfig = JSON.parse(await readFile(machinePath, "utf8")) as { machine: string; sync: { mode: string; cachePath: string; folderPath: string } };
+      expect(joinedConfig.machine).toBe("joined"); expect(joinedConfig.sync.mode).toBe("hub"); expect(joinedConfig.sync.cachePath).toContain("hub-cache"); expect(joinedConfig.sync.folderPath).toBe(folderStore); expect(await readFile(machinePath, "utf8")).not.toContain("peer-secret-token");
+      expect(await readFile(path.join(folderStore, "shared", "config.json"), "utf8")).toBe(folderManifest); expect(await readFile(path.join(folderStore, "machines", "old-box", "config.json"), "utf8")).toBe(folderManifest); await expect(readFile(path.join(folderStore, "machines", "joined", "config.json"), "utf8")).rejects.toThrow();
+      const status = await run(home, ["sync", "status", "--json"]); expect(status.exitCode).toBe(0); expect(status.stdout).toContain("\"credentialsStored\":true"); expect(status.stdout).not.toContain("peer-secret-token");
+      const folder = await run(home, ["sync", "folder", "--json"]); expect(folder.exitCode).toBe(0); expect(folder.stdout).toContain("\"mode\":\"folder\"");
+      const restored = JSON.parse(await readFile(machinePath, "utf8"));
+      expect(restored.machine).toBe("old-box"); expect(restored.sync).toEqual({ mode: "folder", storePath: folderStore });
+      await expect(readFile(path.join(home, ".trousse", "state", "hub-credentials.json"), "utf8")).rejects.toThrow();
     } finally { server.stop(true); await rm(home, { recursive: true, force: true }); }
   }, 30_000);
 
@@ -158,7 +174,7 @@ describe("integrated CLI commands", () => {
   test("ui uses the saved machine and store unless flags override them", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-ui-saved-"));
     const state = path.join(home, "state");
-    const cache = path.join(home, "hub-cache");
+    const cache = path.join(state, "hub-cache");
     const folderStore = path.join(home, "folder-store");
     const explicitStore = path.join(home, "explicit-store");
     const machinePath = path.join(state, "machine.json");
@@ -269,4 +285,74 @@ describe("integrated CLI commands", () => {
       await rm(home, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("daemon start refuses a credential file without Hub mode before snapshot sync", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-hub-cache-"));
+    const folderStore = path.join(home, ".trousse", "store"); const stateDir = path.join(home, ".trousse", "state");
+    const configPath = path.join(folderStore, "shared", "config.json"); const folderManifest = '{"skills":{"keep-local":{"enabled":true}}}';
+    const daemonState = path.join(stateDir, "daemon.json"); const machinePath = path.join(stateDir, "machine.json"); const credentialsPath = path.join(stateDir, "hub-credentials.json");
+    await mkdir(path.join(folderStore, "shared"), { recursive: true }); await mkdir(stateDir, { recursive: true });
+    await writeFile(configPath, folderManifest);
+    const hub = await startHubServer({ storeRoot: path.join(home, "hub-store"), dbPath: path.join(home, "hub.sqlite"), hostname: "127.0.0.1", port: 0 });
+    const hubUrl = `http://127.0.0.1:${hub.server.port}`;
+    const runBounded = async (args: string[]) => {
+      const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; proc.kill("SIGTERM"); }, 8_000);
+      const exitCode = await proc.exited;
+      clearTimeout(timer);
+      if (timedOut) proc.kill("SIGKILL");
+      const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      return { stdout, stderr, exitCode, timedOut };
+    };
+    const expectStoreKept = async () => {
+      expect(await readFile(configPath, "utf8")).toBe(folderManifest);
+      await expect(readFile(daemonState, "utf8")).rejects.toThrow();
+    };
+    try {
+      const invite = hub.db.createInvite("peer-box");
+      const joined = await fetch(`${hubUrl}/api/hub/join`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ inviteToken: invite.token, machineId: "peer-box" }) });
+      const credentials = await joined.json() as { token: string; machineId: string };
+      expect(joined.ok).toBe(true); expect(credentials.token.length).toBeGreaterThanOrEqual(16);
+      await writeFile(credentialsPath, JSON.stringify({ hubUrl, machineId: credentials.machineId, token: credentials.token }));
+      await expect(readFile(machinePath, "utf8")).rejects.toThrow();
+      for (const args of [["daemon", "start"], ["daemon", "start", "--store", folderStore], ["daemon", "install", "--dry-run"]]) {
+        const result = await runBounded(args);
+        expect(result.timedOut).toBe(false); expect(result.exitCode).toBe(2);
+        expect(result.stderr).toContain("Local Hub settings are incomplete"); expect(result.stderr).toContain("Join the Hub again");
+        expect(result.stderr).not.toContain(credentials.token);
+        await expectStoreKept();
+      }
+      expect(hub.db.peer("peer-box")?.online).toBe(0);
+      const unit = process.platform === "darwin" ? path.join(home, "Library/LaunchAgents/dev.trousse.daemon.plist") : process.platform === "win32" ? path.join(home, "AppData/Roaming/Trousse/TrousseDaemon.xml") : path.join(home, ".config/systemd/user/trousse-daemon.service");
+      await expect(readFile(unit, "utf8")).rejects.toThrow();
+      await writeFile(machinePath, JSON.stringify({ machine: "peer-box", sync: { mode: "folder", storePath: folderStore }, targets: {} }));
+      const folderMode = await runBounded(["daemon", "start"]);
+      expect(folderMode.timedOut).toBe(false); expect(folderMode.exitCode).toBe(2); expect(folderMode.stderr).toContain("Local Hub settings are incomplete");
+      await expectStoreKept();
+      await writeFile(machinePath, JSON.stringify({ machine: "peer-box", sync: { mode: "hub", hubUrl, cachePath: folderStore, folderPath: folderStore }, targets: {} }));
+      const overlapping = await runBounded(["daemon", "start"]);
+      expect(overlapping.timedOut).toBe(false); expect(overlapping.exitCode).toBe(2); expect(overlapping.stderr).toContain("separate from the Folder store");
+      await expectStoreKept();
+      await writeFile(machinePath, JSON.stringify({ machine: "peer-box", sync: { mode: "hub", hubUrl, cachePath: stateDir, folderPath: folderStore }, targets: {} }));
+      const overlappingState = await runBounded(["daemon", "start"]);
+      expect(overlappingState.exitCode).toBe(2);
+      expect(overlappingState.stderr).toContain("local state");
+      await expectStoreKept();
+      const cache = path.join(stateDir, "hub-cache");
+      await writeFile(machinePath, JSON.stringify({ machine: "peer-box", sync: { mode: "hub", hubUrl, cachePath: cache, folderPath: folderStore }, targets: {} }));
+      await rm(credentialsPath);
+      for (const args of [["daemon", "start"], ["daemon", "install", "--dry-run"]]) {
+        const missingCredentials = await runBounded(args);
+        expect(missingCredentials.timedOut).toBe(false);
+        expect(missingCredentials.exitCode).toBe(2);
+        expect(missingCredentials.stderr).toContain("Hub mode has no valid saved peer credentials");
+      }
+      await expectStoreKept();
+      await writeFile(credentialsPath, JSON.stringify({ hubUrl, machineId: "peer-box", token: credentials.token }));
+      const mismatchedStore = await runBounded(["daemon", "start", "--store", folderStore]);
+      expect(mismatchedStore.timedOut).toBe(false); expect(mismatchedStore.exitCode).toBe(2); expect(mismatchedStore.stderr).toContain("without --store or --machine");
+      await expectStoreKept();
+    } finally { hub.close(); await rm(home, { recursive: true, force: true }); }
+  }, 40_000);
 });

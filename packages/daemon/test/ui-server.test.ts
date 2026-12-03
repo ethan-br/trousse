@@ -812,6 +812,95 @@ describe("local UI server", () => {
     } finally { await server.stop(true); provider.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 20_000);
 
+  test("joins a Hub through the local sync API without returning credentials or moving Folder data", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-sync-settings-"));
+    const storeRoot = path.join(dir, "folder-store"); const stateDir = path.join(dir, "state");
+    await mkdir(path.join(storeRoot, "shared"), { recursive: true }); await mkdir(path.join(storeRoot, "machines", "test"), { recursive: true }); await mkdir(stateDir, { recursive: true });
+    const folderManifest = '{"skills":{"original":{"enabled":true}}}';
+    await writeFile(path.join(storeRoot, "shared", "config.json"), folderManifest); await writeFile(path.join(storeRoot, "machines", "test", "config.json"), folderManifest);
+    const machinePath = path.join(stateDir, "machine.json");
+    await writeFile(machinePath, JSON.stringify({ machine: "test", sync: { mode: "folder", storePath: storeRoot }, targets: { codex: { adapter: "codex", config: path.join(dir, "codex.toml"), skills: path.join(dir, "skills"), label: "Codex" } } }));
+    const credential = "private-peer-credential-123456";
+    const hub = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
+      if (new URL(request.url).pathname !== "/api/hub/join") return new Response("no", { status: 404 });
+      const body = await request.json() as { machineId: string; label?: string; inviteToken: string };
+      expect(body.machineId).toBe("bound-machine"); expect(body.label).toBe("Office laptop"); expect(body.inviteToken).toBe("one-use-invite");
+      return Response.json({ machineId: body.machineId, token: credential });
+    } });
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const auth = await fetch(`${origin}/api/auth/me`); const authState = await auth.json() as { csrfToken: string }; const cookie = auth.headers.get("set-cookie")!.split(";")[0]!;
+      const before = await fetch(`${origin}/api/sync/settings`, { headers: { cookie } });
+      expect(before.status).toBe(200); const beforeSettings = await before.json() as { mode: string; role: string; uiRestartRequired: boolean }; expect(beforeSettings.mode).toBe("folder"); expect(beforeSettings.uiRestartRequired).toBe(false);
+      const invalid = await fetch(`${origin}/api/sync/settings`, { method: "POST", headers: { cookie, origin, "x-csrf-token": authState.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ action: "joinHub", hubUrl: "http://remote.example", inviteToken: "should-not-leave" }) });
+      expect(invalid.status).toBe(400); expect(await readFile(path.join(storeRoot, "shared", "config.json"), "utf8")).toBe(folderManifest);
+      const invalidFolder = path.join(dir, "invalid-store");
+      await mkdir(invalidFolder); await writeFile(path.join(invalidFolder, "trousse.json"), "invalid metadata");
+      const badFolder = await fetch(`${origin}/api/sync/settings`, { method: "POST", headers: { cookie, origin, "x-csrf-token": authState.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ action: "folder", storePath: invalidFolder }) });
+      expect(badFolder.status).toBe(400); expect(await badFolder.text()).toContain("trousse.json");
+      expect(JSON.parse(await readFile(machinePath, "utf8")).sync.storePath).toBe(storeRoot);
+      const invalidMachine = await fetch(`${origin}/api/sync/settings`, { method: "POST", headers: { cookie, origin, "x-csrf-token": authState.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ action: "joinHub", hubUrl: `http://127.0.0.1:${hub.port}`, inviteToken: "one-use-invite", machineId: "Bad ID" }) });
+      expect(invalidMachine.status).toBe(400);
+      const joined = await fetch(`${origin}/api/sync/settings`, { method: "POST", headers: { cookie, origin, "x-csrf-token": authState.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ action: "joinHub", hubUrl: `http://127.0.0.1:${hub.port}`, inviteToken: "one-use-invite", machineId: "bound-machine", label: "Office laptop" }) });
+      expect(joined.status).toBe(200); const joinedText = await joined.text(); expect(joinedText).not.toContain(credential); expect(joinedText).not.toContain("one-use-invite");
+      const settings = JSON.parse(joinedText) as { mode: string; machineId?: string; cachePath?: string; folderPath?: string; credentialsStored?: boolean; uiRestartRequired?: boolean };
+      expect(settings.mode).toBe("hub"); expect(settings.machineId).toBe("bound-machine"); expect(settings.credentialsStored).toBe(true); expect(settings.cachePath).not.toBe(storeRoot); expect(settings.folderPath).toBe(storeRoot); expect(settings.uiRestartRequired).toBe(true);
+      const machine = JSON.parse(await readFile(machinePath, "utf8")) as { machine: string; targets: Record<string, { label?: string }> };
+      expect(machine.machine).toBe("bound-machine"); expect(machine.targets.codex?.label).toBe("Codex");
+      expect(await readFile(path.join(storeRoot, "shared", "config.json"), "utf8")).toBe(folderManifest);
+      expect(await readFile(path.join(storeRoot, "machines", "test", "config.json"), "utf8")).toBe(folderManifest);
+      await expect(readFile(path.join(storeRoot, "machines", "bound-machine", "config.json"), "utf8")).rejects.toThrow();
+      const staleEdit = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": authState.csrfToken, "content-type": "application/json" }, body: "{}" });
+      expect(staleEdit.status).toBe(409); expect(await staleEdit.text()).toContain("sync_restart_required");
+      const switched = await fetch(`${origin}/api/sync/settings`, { method: "POST", headers: { cookie, origin, "x-csrf-token": authState.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ action: "folder" }) });
+      expect(switched.status).toBe(200); expect((await switched.json() as { mode: string; storePath: string }).mode).toBe("folder");
+      expect(await readFile(path.join(storeRoot, "shared", "config.json"), "utf8")).toBe(folderManifest);
+      expect(await readFile(machinePath, "utf8")).not.toContain(credential);
+      await expect(readFile(path.join(stateDir, "hub-credentials.json"), "utf8")).rejects.toThrow();
+    } finally { await server.stop(true); hub.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
+  test("rejoin overview includes the saved allowInsecureRemote flag and keeps it without a new choice", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-rejoin-flag-"));
+    const storeRoot = path.join(dir, "folder-store"); const stateDir = path.join(dir, "state"); const machinePath = path.join(stateDir, "machine.json");
+    await mkdir(storeRoot, { recursive: true }); await mkdir(stateDir, { recursive: true });
+    await writeFile(machinePath, JSON.stringify({ machine: "test", sync: { mode: "folder", storePath: storeRoot }, targets: {} }));
+    const tokens = ["private-peer-credential-123456", "rejoin-peer-credential-654321"];
+    const hub = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
+      const body = await request.json() as { machineId?: string };
+      return Response.json({ machineId: body.machineId, token: tokens.shift() });
+    } });
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const auth = await fetch(`${origin}/api/auth/me`); const authState = await auth.json() as { csrfToken: string }; const cookie = auth.headers.get("set-cookie")!.split(";")[0]!;
+      const headers = { cookie, origin, "x-csrf-token": authState.csrfToken, "content-type": "application/json" };
+      const joined = await fetch(`${origin}/api/sync/settings`, { method: "POST", headers, body: JSON.stringify({ action: "joinHub", hubUrl: `http://127.0.0.1:${hub.port}`, inviteToken: "one-use-invite", machineId: "test", allowInsecureRemote: true }) });
+      expect(joined.status).toBe(200); expect(await joined.text()).not.toContain("private-peer-credential-123456");
+      const overviewResponse = await fetch(`${origin}/api/sync/settings`, { headers: { cookie } });
+      const overviewText = await overviewResponse.text(); const overview = JSON.parse(overviewText) as { mode?: string; hubUrl?: string; machineId?: string; allowInsecureRemote?: boolean };
+      expect(overviewResponse.status).toBe(200); expect(overview.mode).toBe("hub"); expect(overview.allowInsecureRemote).toBe(true); expect(overviewText).not.toContain("private-peer-credential"); expect(overviewText).not.toContain("\"token\"");
+      const rejoined = await fetch(`${origin}/api/sync/settings`, { method: "POST", headers, body: JSON.stringify({ action: "joinHub", hubUrl: overview.hubUrl, inviteToken: "rejoin-invite", machineId: overview.machineId, allowInsecureRemote: overview.allowInsecureRemote }) });
+      const rejoinedText = await rejoined.text(); const rejoinedBody = JSON.parse(rejoinedText) as { allowInsecureRemote?: boolean };
+      expect(rejoined.status).toBe(200); expect(rejoinedBody.allowInsecureRemote).toBe(true); expect(rejoinedText).not.toContain("rejoin-peer-credential"); expect(rejoinedText).not.toContain("private-peer-credential");
+      const saved = JSON.parse(await readFile(machinePath, "utf8")) as { sync: { allowInsecureRemote?: boolean; mode?: string; cachePath?: string } };
+      expect(saved.sync.mode).toBe("hub"); expect(saved.sync.allowInsecureRemote).toBe(true); expect(saved.sync.cachePath).not.toBe(storeRoot);
+    } finally { await server.stop(true); hub.stop(true); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("keeps Hub-host sync settings read-only and omits local paths and credentials", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-host-sync-settings-")); const stateDir = path.join(dir, "state");
+    await mkdir(stateDir, { recursive: true }); await writeFile(path.join(stateDir, "hub-credentials.json"), JSON.stringify({ token: "server-peer-secret" }));
+    const hubContext = { ownerAuthorized: () => true, invokePeerRpc: async () => ({}), broadcastStoreUpdated: async () => {}, subscribeEvents: () => () => {} };
+    const server = await startLocalUiServer({ storeRoot: path.join(dir, "host-store"), stateDir, machineId: "host", mode: "hub", hostname: "127.0.0.1", port: 0, hub: hubContext }); const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const status = await fetch(`${origin}/api/sync/settings`); const body = await status.text();
+      expect(status.status).toBe(200); expect(JSON.parse(body)).toEqual({ role: "hub", mode: "hub", configurable: false }); expect(body).not.toContain(stateDir); expect(body).not.toContain("server-peer-secret"); expect(body).not.toContain("allowInsecureRemote"); expect(body).not.toContain("storePath");
+      const denied = await fetch(`${origin}/api/sync/settings`, { method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify({ action: "folder", storePath: "/tmp/remote-write" }) });
+      expect(denied.status).toBe(403); expect(await readFile(path.join(stateDir, "hub-credentials.json"), "utf8")).toContain("server-peer-secret");
+      await expect(readFile(path.join(stateDir, "machine.json"), "utf8")).rejects.toThrow();
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  });
+
   test("discover reports the actual existing path and marks missing targets unavailable", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-discover-paths-"));
     const storeRoot = path.join(dir, "store");
