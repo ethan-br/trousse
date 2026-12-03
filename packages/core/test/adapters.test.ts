@@ -223,4 +223,15 @@ describe("harness adapters", () => {
       expect(targets.some((target) => target.id === "t3-antigravity-hash-link")).toBe(false);
     });
   });
+
+  test("discoverTargets requires config files to be files and skills paths to be directories", async () => {
+    await withTempDir(async (home) => {
+      await fs.mkdir(path.join(home, ".claude.json"), { recursive: true });
+      await writeTextFile(path.join(home, ".claude", "skills"), "not a directory\n");
+      await fs.mkdir(path.join(home, ".codex", "skills"), { recursive: true });
+      const { discoverTargets } = await import("../src/adapters/discover");
+      const targets = await discoverTargets({ homeDir: home });
+      expect(targets.map((target) => target.id)).toEqual(["codex"]);
+    });
+  });
 });
