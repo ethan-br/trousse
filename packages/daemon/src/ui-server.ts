@@ -4,7 +4,7 @@ import path from "node:path";
 import { Effect } from "effect";
 import {
   ID_PATTERN, TARGET_ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, canonicalizePath, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
-  ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, importBundle, isProviderDefaultMcp, isTrousseManagedNative, planMachine, applyPlan, rollbackApplication, remapTarget, runDoctor, runVerify, VaultLockedError,
+  ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, importBundle, isProviderDefaultMcp, isTrousseManagedNative, listAdoptionTargets, planMachine, applyPlan, rollbackApplication, remapTarget, runDoctor, runVerify, VaultLockedError,
   assertNoInterruptedJournals, ConflictError, listApplications, localDaemonStatus,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath, normalizeMachineDisplayName,
 } from "@trousse/core";
@@ -26,7 +26,8 @@ export interface UiHubContext {
 }
 export interface UiServerOptions {
   readonly storeRoot: string; readonly stateDir: string; readonly machineId?: string; readonly mode?: "local" | "hub";
-  readonly configDir?: string;
+  readonly homeDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
   readonly port?: number; readonly hostname?: string; readonly hub?: UiHubContext; readonly vault?: VaultApi;
   readonly publicOrigin?: string; readonly localMachine?: string;
   readonly staticDir?: string; readonly webAssets?: Readonly<Record<string, { readonly contentType: string; readonly base64: string; readonly cacheControl: string }>>;
@@ -381,13 +382,13 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     try { await fs.access(vaultPath); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return { api: options.vault ?? makeVaultService(vaultPath, key), revision: "empty", unlocked: true }; throw e; }
     return { api: options.vault ?? makeVaultService(vaultPath, key), revision: hash(await fs.readFile(vaultPath)), unlocked: true };
   };
-  const getContext = async (): Promise<EngineContext> => {
+  const getContext = async (discoverWhenUnsaved = false): Promise<EngineContext> => {
     const machineConfigPath = path.join(options.stateDir, "machine.json");
     await (await containRoot(options.stateDir)).assertContained(machineConfigPath);
     const rawConfig = await readJson(machineConfigPath, null);
     const config = rawConfig === null ? undefined : decodeMachineLocalConfig(rawConfig);
-    const targets = config ? Object.entries(config.targets).map(([id, t]) => ({ id, ...t })) : await discoverTargets({ homeDir: options.configDir });
-    return { storeRoot: options.storeRoot, stateDir: options.stateDir, machineId, targets, machineConfigPath };
+    const targets = config ? Object.entries(config.targets).map(([id, t]) => ({ id, ...t })) : discoverWhenUnsaved ? await discoverTargets({ homeDir: options.homeDir, env: options.env }) : undefined;
+    return { storeRoot: options.storeRoot, stateDir: options.stateDir, machineId, homeDir: options.homeDir, env: options.env, targets, machineConfigPath };
   };
   const apiGate = async (request: Request): Promise<Response | undefined> => {
     const url = new URL(request.url); let pathname: string;
@@ -412,7 +413,6 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const session = csrfByCookie(request); if (session) sessions.delete(session.token);
       return json({ ok: true }, 200, { "set-cookie": "trousse_ui=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" });
     }
-    const context = await getContext();
     const revision = () => computeStoreRevision(options.storeRoot);
     const conditionalWrite = async <T>(expected: string | undefined, operation: () => Promise<T>): Promise<{ conflict?: string; value?: T }> => withWriteLock(async () => {
       const current = await revision(); if (expected !== current) return { conflict: current };
@@ -465,8 +465,11 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       await broadcast(); return json({ revision: write.value });
     }
     if (pathname === "/api/inventory" && request.method === "GET") {
+      const context = await getContext();
+      const { findings: diagnostics } = await runDoctor(context).catch(() => ({ findings: [] }));
+      const targets = context.targets ?? await listAdoptionTargets(context);
       return withWriteLock(async () => {
-      const [scope, rev, targets, vault] = await Promise.all([resolveScope(options.storeRoot, machineId), revision(), context.targets ?? [], getVault()]);
+      const [scope, rev, vault] = await Promise.all([resolveScope(options.storeRoot, machineId), revision(), getVault()]);
       const sharedManifest = await readJson(path.join(options.storeRoot, "shared", "config.json")) as ScopeManifest;
       const peers = options.mode === "hub" ? options.hub?.listPeers?.() ?? [] : [];
       const peerIds = peers.map(peer => peer.machine_id);
@@ -480,8 +483,6 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         effective[peerId] = { skills: Object.fromEntries(Object.entries(peerScope.skills).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }>, mcps: Object.fromEntries(Object.entries(peerScope.mcps).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }> };
       }
       if (options.mode !== "hub" || peerIds.length === 0) effective[machineId] = { skills: Object.fromEntries(Object.entries(scope.skills).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }>, mcps: Object.fromEntries(Object.entries(scope.mcps).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }> };
-      const doctor = await runDoctor(context).catch(() => ({ findings: [] }));
-      const diagnostics = doctor.findings;
       const machines = options.mode === "hub" ? peers.filter(peer => peer.revoked_at === null).map(peer => ({ id: peer.machine_id, name: normalizeMachineDisplayName(peer.label) ?? peer.machine_id, kind: "peer" as const, online: peer.online === 1, drifted: Boolean(peer.drift_summary_json), ...(peer.last_seen_at ? { lastSeen: peer.last_seen_at } : {}) })) : folderScopes.map(({ id, name }) => ({ id, name, kind: id === machineId ? "local" as const : "scope" as const, online: id === machineId, drifted: false }));
       const localMachine = options.mode === "hub" ? peerIds[0] ?? machineId : machineId;
       const adoptionManifest = Object.hasOwn(machineManifests, machineId)
@@ -505,14 +506,14 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       if (options.mode === "hub") return localTargetsOnly();
       const machinePath = path.join(options.stateDir, "machine.json");
       const added = await withWriteLock(async () => {
-        await assertNoInterruptedJournals(context);
+        await assertNoInterruptedJournals(await getContext());
         const stateGuard = await containRoot(options.stateDir);
         await stateGuard.assertContained(machinePath);
         const raw = await readJson(machinePath, null);
         if (raw === null) throw new Error("machine config is missing");
         const current = decodeMachineLocalConfig(raw);
         const nextTargets = { ...current.targets };
-        const discovered = await discoverTargets({ homeDir: options.configDir });
+        const discovered = await discoverTargets({ homeDir: options.homeDir, env: options.env });
         const configIdentity = async (target: { adapter: AdapterId; config: string }) => {
           const config = await canonicalizePath(target.config).catch(() => path.resolve(target.config));
           return `${target.adapter}:${process.platform === "win32" ? config.toLowerCase() : config}`;
@@ -555,7 +556,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const paths = { ...(typeof body.config === "string" ? { config: body.config } : {}), ...(typeof body.skills === "string" ? { skills: body.skills } : {}) };
       try {
         const expectedMapping = { config: expected.config, skills: expected.skills, adapter: expected.adapter as AdapterId };
-        await withEngineOperation(() => remapTarget(context, targetId, paths, expectedMapping));
+        await withEngineOperation(async () => remapTarget(await getContext(), targetId, paths, expectedMapping));
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : "Target remap failed";
         return json({ code: cause instanceof ConflictError && cause.code ? cause.code : "target_remap_failed", message }, 409);
@@ -715,7 +716,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         if (!isValidPeerRpcResult("plan", envelope.result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid plan" }, 502);
         return json(uiPlan(envelope.result, body.machineId, await revision()));
       }
-      return json(uiPlan(await withEngineOperation(() => planMachine(context)), machineId, await revision()));
+      return json(uiPlan(await withEngineOperation(async () => planMachine(await getContext(true))), machineId, await revision()));
     }
     if (pathname === "/api/apply" && request.method === "POST") {
       const body = await request.json() as { machineId?: string; expectedPlanDigest?: string; force?: unknown };
@@ -736,7 +737,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         return json({ id: envelope.result.applicationId, appliedAt: new Date().toISOString(), planDigest: plan.planDigest, summary: `${plan.actions.length} changes` });
       }
       let result: Awaited<ReturnType<typeof applyPlan>>;
-      try { result = await withEngineOperation(() => applyPlan(context, { expectedPlanDigest, force })); }
+      try { result = await withEngineOperation(async () => applyPlan(await getContext(true), { expectedPlanDigest, force })); }
       catch (error) {
         if (!(error instanceof ConflictError)) throw error;
         const message = error.code === "interrupted_application"
@@ -762,7 +763,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         const rows = envelope.result.applications as Awaited<ReturnType<typeof listApplications>>;
         return json({ applications: rows.map(({ id, appliedAt, status }) => ({ id, appliedAt, status, machineId: requestedMachine, canRollback: status !== "rolled-back" })) });
       }
-      return json({ applications: (await listApplications(context)).map(row => ({ ...row, machineId })) });
+      return json({ applications: (await listApplications(await getContext())).map(row => ({ ...row, machineId })) });
     }
     if (pathname === "/api/rollback" && request.method === "POST") {
       const body = await request.json() as { applicationId?: string; machineId?: string };
@@ -780,7 +781,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         if (!isValidPeerRpcResult("rollback", envelope.result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid rollback result" }, 502);
       } else {
         const applicationId = body.applicationId;
-        try { await withEngineOperation(() => rollbackApplication(context, applicationId)); }
+        try { await withEngineOperation(async () => rollbackApplication(await getContext(), applicationId)); }
         catch (error) {
           if ((error as { _tag?: string })._tag === "ConflictError") return json({ code: "rollback_conflict", message: "Rollback stopped because the target files changed." }, 409);
           throw error;
@@ -790,10 +791,10 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       return json({ applicationId: body.applicationId, rolledBack: true });
     }
     if (pathname === "/api/discover" && request.method === "POST") {
-      const { targets, scope } = await withWriteLock(async () => {
-        const [currentContext, scope] = await Promise.all([getContext(), resolveScope(options.storeRoot, machineId)]);
-        return { targets: currentContext.targets ?? [], scope };
-      });
+      const [context, scope] = await withWriteLock(() => Promise.all([
+        getContext(), resolveScope(options.storeRoot, machineId),
+      ]));
+      const targets = await listAdoptionTargets(context);
       const pathIsFile = async (filePath: string): Promise<boolean> => { try { return (await fs.stat(filePath)).isFile(); } catch { return false; } };
       const pathIsDirectory = async (dirPath: string): Promise<boolean> => { try { return (await fs.stat(dirPath)).isDirectory(); } catch { return false; } };
       const targetStates = await Promise.all(targets.map(async target => {
@@ -843,7 +844,8 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       }
       if (groups.size === 0) return json({ adopted: [], skipped: [] });
       try {
-        const result = await withWriteLock(() => adoptItemsWithStateLockHeld(context, {
+        const result = await withWriteLock(async () => adoptItemsWithStateLockHeld(await getContext(), {
+          discoverSources: true,
           groups: [...groups.values()].map(group => ({ ids: group.ids, scope: group.scope, targets: [group.targetId], kind: group.kind })),
           validateManifest: manifest => { if (manifestHasInlineCredentials(manifest)) throw new AdoptionInlineCredentialsError("inline credentials"); },
         }), true);
@@ -857,14 +859,14 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const requestedMachine = url.searchParams.get("machineId") ?? undefined;
       const selectionError = machineSelectionError(requestedMachine); if (selectionError) return selectionError;
       if (requestedMachine && isPeerMachine(requestedMachine)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(requestedMachine, "doctor"); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (!isValidPeerRpcResult("doctor", envelope.result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid doctor result" }, 502); const result = envelope.result as { findings: readonly { level: string; message: string }[] }; return json({ diagnostics: result.findings.map(item => ({ severity: item.level, message: item.message })) }); }
-      const [result, proxy] = await Promise.all([runDoctor(context), localDaemonStatus(options.stateDir)]);
+      const [result, proxy] = await Promise.all([getContext().then(context => runDoctor(context)), localDaemonStatus(options.stateDir)]);
       return json({ diagnostics: result.findings.map(x => ({ severity: x.level, message: x.message })), proxy: { running: proxy.running, port: proxy.port } });
     }
     if (pathname === "/api/verify" && request.method === "POST") {
       const body = await request.json().catch(() => ({})) as { machineId?: string };
       const selectionError = machineSelectionError(body.machineId); if (selectionError) return selectionError;
       if (options.mode === "hub") return json({ code: "local_verify_only", message: "Run native verification from the local workbench on the target machine." }, 403);
-      const results = await runVerify(context); const diagnostics = results.map(x => ({ severity: x.status === "failed" ? "error" : "notice", message: `${x.targetId}: ${x.message}` })); return json({ ok: results.every(x => x.status !== "failed"), diagnostics, results });
+      const results = await runVerify(await getContext()); const checked = results.filter(x => x.status !== "skipped").length; const diagnostics = results.map(x => ({ severity: x.status === "failed" ? "error" : "notice", message: `${x.targetId}: ${x.message}` })); return json({ ok: results.every(x => x.status !== "failed"), checked, diagnostics, results });
     }
     if (pathname === "/api/vault/status" && request.method === "GET") {
       const [vault, scope] = await Promise.all([getVault(), resolveScope(options.storeRoot, options.localMachine ?? machineId)]);

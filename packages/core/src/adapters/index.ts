@@ -7,6 +7,7 @@ import { opencodeAdapter } from "./opencode";
 
 export * from "./types";
 export * from "./discover";
+export * from "./installed";
 export * from "./claude-code";
 export * from "./codex";
 export * from "./cursor";

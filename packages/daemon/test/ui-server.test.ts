@@ -318,7 +318,7 @@ describe("local UI server", () => {
     await mkdir(stateDir, { recursive: true }); await mkdir(configDir, { recursive: true }); await writeFile(path.join(configDir, ".claude.json"), "{}");
     await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "test", sync: { mode: "folder", storePath: storeRoot }, targets: { [targetId]: { adapter: "antigravity", config: oldConfig, skills: oldSkills } } }));
     await mkdir(path.join(storeRoot, "shared"), { recursive: true }); await writeFile(path.join(storeRoot, "shared", "config.json"), JSON.stringify({ skills: { example: { enabled: true } } }));
-    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", configDir, port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", homeDir: configDir, env: { PATH: "" }, port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
     try {
       const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
       const expectedMapping = { adapter: "antigravity", config: oldConfig, skills: oldSkills };
@@ -355,7 +355,7 @@ describe("local UI server", () => {
     const stateDir = path.join(dir, "state");
     const configDir = path.join(dir, "home");
     await mkdir(configDir);
-    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", configDir, port: 0 });
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", homeDir: configDir, env: { PATH: "" }, port: 0 });
     const origin = `http://127.0.0.1:${server.port}`;
     try {
       const authResponse = await fetch(`${origin}/api/auth/me`);
@@ -394,6 +394,55 @@ describe("local UI server", () => {
       expect(await verify.json()).toMatchObject({ ok: true, results: [] });
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   });
+
+  test("doctor and verify web routes omit notices for a stale target whose CLI is unavailable", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-stale-target-"));
+    const stateDir = path.join(dir, "state");
+    const storeRoot = path.join(dir, "store");
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({
+      machine: "test", sync: { mode: "folder", storePath: storeRoot },
+      targets: { codex: { adapter: "codex", config: path.join(dir, "stale", "config.toml"), skills: path.join(dir, "stale", "skills") } },
+    }));
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", homeDir: path.join(dir, "machine-home"), env: { HOME: path.join(dir, "daemon-home"), PATH: "" }, port: 0 });
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`);
+      const auth = await authResponse.json() as { csrfToken: string };
+      const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const doctor = await fetch(`${origin}/api/doctor`, { headers: { cookie } });
+      expect(await doctor.json()).toMatchObject({ diagnostics: [] });
+      const verify = await fetch(`${origin}/api/verify`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" });
+      expect(await verify.json()).toEqual({ ok: true, checked: 0, diagnostics: [], results: [] });
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
+  test("discovers sources that appeared after the machine was initialized", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-late-target-"));
+    const storeRoot = path.join(dir, "store");
+    const stateDir = path.join(dir, "state");
+    const homeDir = path.join(dir, "home");
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "test", sync: { mode: "folder", storePath: storeRoot }, targets: {} }));
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", homeDir, env: { PATH: "" }, port: 0 });
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`);
+      const auth = await authResponse.json() as { csrfToken: string };
+      const headers = { cookie: authResponse.headers.get("set-cookie")!.split(";")[0]!, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" };
+      const mcp = path.join(homeDir, ".cursor", "mcp.json");
+      await mkdir(path.dirname(mcp), { recursive: true });
+      await writeFile(mcp, JSON.stringify({ mcpServers: { example: { command: "example", args: [] } } }));
+      const discover = await fetch(`${origin}/api/discover`, { method: "POST", headers, body: "{}" });
+      const discovery = await discover.json() as { mcps: { id: string; targetId: string }[] };
+      expect(discovery.mcps).toContainEqual(expect.objectContaining({ id: "example", targetId: "cursor" }));
+      const adopted = await fetch(`${origin}/api/adopt`, { method: "POST", headers, body: JSON.stringify({
+        items: [{ id: "example", kind: "mcp", harness: "cursor", scope: "shared" }],
+      }) });
+      expect(adopted.status).toBe(200);
+      expect(await adopted.json()).toMatchObject({ adopted: ["cursor/example"] });
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
 
   test("saves and reloads a skill from its configured custom path", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-custom-skill-")); const storeRoot = path.join(dir, "store");

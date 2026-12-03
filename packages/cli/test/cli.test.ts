@@ -188,11 +188,31 @@ test("CLI prints the package version and treats -h as help", async () => {
   expect(commandHelp.stdout).toContain("--help");
 });
 
+test("keeps implicit state in HOME when Windows has a different native profile", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-home-"));
+  const home = path.join(directory, "workspace-home");
+  const profile = path.join(directory, "native-profile");
+  const nativeHome = process.platform === "win32" ? profile : home;
+  const nativeConfig = path.join(nativeHome, ".codex", "config.toml");
+  try {
+    await fs.mkdir(path.dirname(nativeConfig), { recursive: true });
+    await fs.writeFile(nativeConfig, "\n");
+    const init = await runCli(["--json", "init"], { HOME: home, USERPROFILE: profile, PATH: "" });
+    expect(init.code).toBe(0);
+    const saved = await Bun.file(path.join(home, ".trousse", "state", "machine.json")).json();
+    expect(saved.targets.codex.config).toBe(nativeConfig);
+    expect(await Bun.file(path.join(home, ".trousse", "store", "trousse.json")).exists()).toBe(true);
+    expect(await Bun.file(path.join(profile, ".trousse", "state", "machine.json")).exists()).toBe(false);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("discover scans harnesses installed after init instead of the saved machine config", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-discover-"));
   const home = path.join(directory, "home");
   const store = path.join(home, ".trousse", "store");
-  const env = { HOME: home, USERPROFILE: home };
+  const env = { HOME: home, USERPROFILE: home, PATH: "" };
   try {
     await fs.mkdir(path.join(home, ".codex", "skills"), { recursive: true });
     await fs.writeFile(path.join(home, ".codex", "config.toml"), "\n");
@@ -216,12 +236,33 @@ test("discover scans harnesses installed after init instead of the saved machine
   }
 });
 
+test("init records an installed harness even when its config and skills paths do not exist", async () => {
+  if (process.platform === "win32") return;
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-installed-"));
+  const home = path.join(directory, "machine-home");
+  const bin = path.join(directory, "bin");
+  try {
+    await fs.mkdir(bin, { recursive: true });
+    const codex = path.join(bin, "codex");
+    await fs.writeFile(codex, "placeholder");
+    await fs.chmod(codex, 0o755);
+    const init = await runCli(["--store", path.join(directory, "store"), "--state-dir", path.join(directory, "state"), "--config-dir", home, "--json", "init"], { HOME: path.join(directory, "daemon-home"), USERPROFILE: path.join(directory, "daemon-home"), PATH: bin });
+    expect(init.code).toBe(0);
+    expect(JSON.parse(init.stdout).targets).toBe(1);
+    const machine = JSON.parse(await fs.readFile(path.join(directory, "state", "machine.json"), "utf8")) as { targets: Record<string, { adapter?: string; config: string; skills: string }> };
+    expect(machine.targets.codex).toEqual({ adapter: "codex", config: path.join(home, ".codex", "config.toml"), skills: path.join(home, ".codex", "skills") });
+    await expect(fs.access(machine.targets.codex!.config)).rejects.toThrow();
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("discover ignores a non-directory state dir and scans config-dir", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-discover-state-"));
   const home = path.join(directory, "home");
   const config = path.join(directory, "config");
   const stateFile = path.join(directory, "state-file");
-  const env = { HOME: home, USERPROFILE: home };
+  const env = { HOME: home, USERPROFILE: home, PATH: "" };
   try {
     await fs.mkdir(home, { recursive: true });
     await fs.writeFile(stateFile, "not-a-directory\n");
@@ -242,7 +283,7 @@ test("init reports a held state lock without corrupting machine.json, then merge
   const store = path.join(directory, "store");
   const homeA = path.join(directory, "a");
   const homeB = path.join(directory, "b");
-  const env = { HOME: directory, USERPROFILE: directory };
+  const env = { HOME: directory, USERPROFILE: directory, PATH: "" };
   const release = await acquireStateLock(state);
   try {
     await fs.mkdir(path.join(homeA, ".cursor"), { recursive: true });
@@ -269,7 +310,7 @@ test("init reports a held state lock without corrupting machine.json, then merge
     expect(codex.code).toBe(0);
     const merged = JSON.parse(await fs.readFile(machinePath, "utf8")) as {
       sync: { mode: string; storePath: string };
-      targets: Record<string, { config?: string; skills?: string; label?: string }>;
+      targets: Record<string, { adapter?: string; config?: string; skills?: string; label?: string }>;
     };
     expect(merged.sync).toEqual({ mode: "folder", storePath: store });
     expect(merged.targets.spare).toMatchObject({ config: spareConfig, skills: spareSkills, label: "Spare" });
@@ -288,7 +329,7 @@ test("init and ui reject a machine.json symlink that escapes the state directory
   const store = path.join(directory, "store");
   const state = path.join(directory, "state");
   const outside = path.join(directory, "outside.json");
-  const env = { HOME: home, USERPROFILE: home };
+  const env = { HOME: home, USERPROFILE: home, PATH: "" };
   try {
     await fs.mkdir(state, { recursive: true });
     await fs.writeFile(outside, "{not json");
@@ -342,7 +383,7 @@ test("init merges newly discovered targets and preserves remapped targets and sy
   const home = path.join(directory, "home");
   const store = path.join(directory, "store");
   const state = path.join(directory, "state");
-  const env = { HOME: home, USERPROFILE: home };
+  const env = { HOME: home, USERPROFILE: home, PATH: "" };
   try {
     await fs.mkdir(path.join(home, ".codex", "skills"), { recursive: true });
     await fs.writeFile(path.join(home, ".codex", "config.toml"), "\n");
