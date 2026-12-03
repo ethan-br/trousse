@@ -25,6 +25,7 @@ export class StorageError extends Data.TaggedError("StorageError")<{
 export class ConflictError extends Data.TaggedError("ConflictError")<{
   readonly message: string;
   readonly conflicts: readonly string[];
+  readonly code?: "interrupted_application" | "plan_digest_mismatch" | "plan_conflict" | "destination_changed" | "target_mapping_changed";
 }> {}
 
 /**

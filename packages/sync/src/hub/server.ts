@@ -7,12 +7,12 @@ import {
 } from "@trousse/core";
 import { decodeVaultEnvelope } from "../backend";
 import { HubDatabase } from "./db";
-import { decodePeerMessage } from "./protocol";
+import { decodePeerMessage, type PeerRpcMethod } from "./protocol";
 import type { ServerWebSocket } from "bun";
 
 interface PeerSocketData { machineId: string; }
 type HubServerRef = { port?: number; requestIP: (request: Request) => { address: string } | null };
-interface PendingRpc { resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout>; ws: ServerWebSocket<PeerSocketData>; method: "plan" | "apply" | "rollback" | "doctor"; }
+interface PendingRpc { resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout>; ws: ServerWebSocket<PeerSocketData>; method: PeerRpcMethod; }
 class AsyncMutex {
   private tail: Promise<void> = Promise.resolve();
   async run<A>(fn: () => Promise<A>): Promise<A> {
@@ -39,7 +39,7 @@ export interface HubServerOptions {
 }
 export interface HubFallbackContext {
   readonly ownerAuthorized: (request: Request, modifying?: boolean) => boolean;
-  readonly invokePeerRpc: (machineId: string, method: "plan" | "apply" | "rollback" | "doctor", input?: unknown) => Promise<unknown>;
+  readonly invokePeerRpc: (machineId: string, method: PeerRpcMethod, input?: unknown) => Promise<unknown>;
   readonly broadcastStoreUpdated: () => Promise<void>;
   readonly broadcastVaultUpdated: () => Promise<void>;
   readonly subscribeEvents: (listener: (event: unknown) => void) => () => void;
@@ -65,11 +65,17 @@ const bearer = (request: Request): string | null => {
   const header = request.headers.get("authorization");
   return header?.startsWith("Bearer ") ? header.slice(7) : null;
 };
-export const isValidPeerRpcResult = (method: "plan" | "apply" | "rollback" | "doctor", result: unknown): boolean => {
+export const isValidPeerRpcResult = (method: PeerRpcMethod, result: unknown): boolean => {
   if (!result || typeof result !== "object" || Array.isArray(result)) return false;
   const value = result as Record<string, unknown>;
   if (method === "plan") return typeof value.planDigest === "string" && Array.isArray(value.actions);
-  if (method === "apply") return typeof value.applicationId === "string" && value.applicationId.trim().length > 0 && isValidPeerRpcResult("plan", value.plan);
+  if (method === "apply" || method === "apply-reviewed") return typeof value.applicationId === "string" && value.applicationId.trim().length > 0 && isValidPeerRpcResult("plan", value.plan);
+  if (method === "history") return Array.isArray(value.applications) && value.applications.every((entry: unknown) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+    const row = entry as Record<string, unknown>;
+    return typeof row.id === "string" && /^[a-f0-9-]{8,64}$/.test(row.id) && typeof row.appliedAt === "string"
+      && (row.appliedAt === "" || Number.isFinite(Date.parse(row.appliedAt))) && ["prepared", "applied", "rolling-back", "rolled-back"].includes(String(row.status));
+  });
   if (method === "rollback") return value.rolledBack === true;
   return typeof value.ok === "boolean" && Array.isArray(value.findings);
 };
@@ -92,6 +98,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
   const db = new HubDatabase(options.dbPath);
   if (options.ownerPassphrase !== undefined && !db.hasOwner()) db.setOwnerPassphrase(options.ownerPassphrase);
   const peers = new Map<string, ServerWebSocket<PeerSocketData>>();
+  const reviewedOperationsPeers = new WeakSet<ServerWebSocket<PeerSocketData>>();
   const eventListeners = new Set<(event: unknown) => void>();
   const publishEvent = (event: unknown): void => { for (const listener of eventListeners) { try { listener(event); } catch { /* A disconnected event consumer must not affect Hub requests. */ } } };
   const rpc = new Map<string, PendingRpc>();
@@ -175,6 +182,11 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
     if (!db.peer(machineId) || db.peer(machineId)?.revoked_at !== null) { const stale = peers.get(machineId); if (stale) { peers.delete(machineId); stale.close(4001, "revoked"); rejectSocketRpcs(stale, "peer revoked"); } throw new Error("peer offline"); }
     const socket = peers.get(machineId);
     if (!socket || socket.readyState !== 1) throw new Error("peer offline");
+    if ((method === "history" || method === "apply-reviewed") && !reviewedOperationsPeers.has(socket)) {
+      await invokePeerRpc(machineId, "plan", { checkReviewedOperations: true });
+      if (peers.get(machineId) !== socket || socket.readyState !== 1) throw new Error("peer disconnected");
+      if (!reviewedOperationsPeers.has(socket)) throw Object.assign(new Error("peer needs an update"), { code: "peer_upgrade_required" });
+    }
     const requestId = randomUUID();
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => { rpc.delete(requestId); reject(new Error("rpc timeout")); }, options.rpcTimeoutMs ?? 30_000);
@@ -469,7 +481,13 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
           }
           else if (parsed.type === "heartbeat") { db.setPeerState(socket.data.machineId, { online: true, appliedRevision: parsed.revision, driftSummary: parsed.driftSummary }); publishEvent({ type: "peer_updated", machineId: socket.data.machineId, online: true, revision: parsed.revision }); socket.send(JSON.stringify({ type: "pong", at: new Date().toISOString() })); }
           else {
-            const pending = rpc.get(parsed.requestId); if (pending?.ws === socket) { clearTimeout(pending.timer); rpc.delete(parsed.requestId); pending.resolve(parsed.ok && isValidPeerRpcResult(pending.method, parsed.result) ? { ok: true, result: parsed.result } : parsed.ok ? { ok: false, error: "invalid_peer_response" } : { ok: false, error: parsed.error }); }
+            const pending = rpc.get(parsed.requestId);
+            if (pending?.ws !== socket) return;
+            clearTimeout(pending.timer);
+            rpc.delete(parsed.requestId);
+            const valid = parsed.ok && isValidPeerRpcResult(pending.method, parsed.result);
+            if (valid && pending.method === "plan" && (parsed.result as { reviewedOperations?: unknown }).reviewedOperations === true) reviewedOperationsPeers.add(socket);
+            pending.resolve(valid ? { ok: true, result: parsed.result } : parsed.ok ? { ok: false, error: "invalid_peer_response" } : { ok: false, error: parsed.error });
           }
         } catch { socket.close(1008, "invalid message"); }
       },
