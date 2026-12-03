@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/ethan-br/trousse/main/scripts/insta
 
 2. **Choose what to adopt.** In a new workspace, **Discover & adopt** opens automatically. Select the skills and MCP servers you want Trousse to manage. Items already managed by Trousse are shown for reference.
 
-   Choose **This machine** to keep the settings local, or **Shared** to let the workspace’s machines inherit them. Click **Adopt** to save your selection in Trousse. Your existing Trousse settings stay in place.
+   Choose **This machine** to keep the settings local, or **Shared** to let the workspace’s machines inherit them. Hub workspaces save discovered items to **Shared**. Click **Adopt** to save your selection in Trousse. Your existing Trousse settings stay in place.
 
    Choose **Skip for now** to go straight to the workspace. Your browser remembers that choice for this workspace. Workspaces that already have saved skills or MCP servers open directly. To check for new items, open **Discover & adopt** from the toolbar.
 

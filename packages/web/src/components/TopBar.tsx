@@ -1,5 +1,29 @@
 import type { Inventory } from "../api";
-interface Props { inventory: Inventory | null; title: string; onApply: () => void; onExport: () => void; onImport: () => void; onDiscover: () => void }
+
+interface Props {
+  inventory: Inventory | null;
+  title: string;
+  onApply: () => void;
+  onExport: () => void;
+  onImport: () => void;
+  onDiscover: () => void;
+}
+
 export function TopBar({ inventory, title, onApply, onExport, onImport, onDiscover }: Props) {
-  return <header className="topbar"><div className="breadcrumbs"><span>Workspace</span><span className="crumb-sep">/</span><strong>{title}</strong>{inventory && <span className="revision">Revision {inventory.revision.slice(0, 8)}</span>}</div><div className="top-actions"><button className="secondary-button discover-button" onClick={onDiscover}>Discover & adopt</button><button className="quiet-button" onClick={onExport}>Export</button><button className="quiet-button" onClick={onImport}>Import</button><button className="primary-button" onClick={onApply}><span>Review & apply</span><span aria-hidden="true">↗</span></button></div></header>;
+  return (
+    <header className="topbar">
+      <div className="breadcrumbs">
+        <span>Workspace</span>
+        <span className="crumb-sep" aria-hidden="true">/</span>
+        <strong>{title}</strong>
+        {inventory && <span className="revision">Revision {inventory.revision.slice(0, 8)}</span>}
+      </div>
+      <div className="top-actions">
+        <button className="quiet-button" onClick={onDiscover}>Discover & adopt</button>
+        <button className="quiet-button" onClick={onExport}>Export</button>
+        <button className="quiet-button" onClick={onImport}>Import</button>
+        <button className="primary-button" onClick={onApply}>Review & apply</button>
+      </div>
+    </header>
+  );
 }
