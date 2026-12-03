@@ -220,9 +220,27 @@ const isInstalledTarget = async (target: AdapterTarget, installed: ReadonlySet<A
 const inspectionTargets = async (ctx: EngineContext, configured: readonly AdapterTarget[], options: { installedAdapters?: ReadonlySet<AdapterId>; sourcesOnly?: boolean } = {}): Promise<readonly AdapterTarget[]> => {
   const env = ctx.env ?? process.env;
   const homeDir = machineHome(ctx, configured);
-  const configuredAdapters = new Set(configured.map((target) => target.adapter ?? target.id));
+  const configuredIds = new Set(configured.map(target => target.id));
+  const configuredAdapters = new Set(configured.map(target => target.adapter ?? target.id));
   const discovered = await discoverTargets({ homeDir, env, ...options });
-  return [...configured, ...discovered.filter((target) => !configuredAdapters.has(target.adapter ?? target.id))];
+  const profilePath = async (target: AdapterTarget) => {
+    const config = await canonicalizePath(target.config).catch(() => path.resolve(target.config));
+    return process.platform === "win32" ? config.toLowerCase() : config;
+  };
+  const antigravityMappings = configured.filter(target => (target.adapter ?? target.id) === "antigravity");
+  const additions: AdapterTarget[] = [];
+  let mappedAntigravityPaths: ReadonlySet<string> | undefined;
+  for (const target of discovered) {
+    if (configuredIds.has(target.id)) continue;
+    const adapter = target.adapter ?? target.id;
+    if (!configuredAdapters.has(adapter)) {
+      additions.push(target);
+    } else if (adapter === "antigravity" && target.id.startsWith("t3-antigravity-")) {
+      mappedAntigravityPaths ??= new Set(await Promise.all(antigravityMappings.map(profilePath)));
+      if (!mappedAntigravityPaths.has(await profilePath(target))) additions.push(target);
+    }
+  }
+  return [...configured, ...additions];
 };
 
 export const listAdoptionTargets = async (ctx: EngineContext): Promise<readonly AdapterTarget[]> =>

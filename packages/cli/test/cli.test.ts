@@ -188,6 +188,26 @@ test("CLI prints the package version and treats -h as help", async () => {
   expect(commandHelp.stdout).toContain("--help");
 });
 
+test("keeps implicit state in HOME when Windows has a different native profile", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-home-"));
+  const home = path.join(directory, "workspace-home");
+  const profile = path.join(directory, "native-profile");
+  const nativeHome = process.platform === "win32" ? profile : home;
+  const nativeConfig = path.join(nativeHome, ".codex", "config.toml");
+  try {
+    await fs.mkdir(path.dirname(nativeConfig), { recursive: true });
+    await fs.writeFile(nativeConfig, "\n");
+    const init = await runCli(["--json", "init"], { HOME: home, USERPROFILE: profile, PATH: "" });
+    expect(init.code).toBe(0);
+    const saved = await Bun.file(path.join(home, ".trousse", "state", "machine.json")).json();
+    expect(saved.targets.codex.config).toBe(nativeConfig);
+    expect(await Bun.file(path.join(home, ".trousse", "store", "trousse.json")).exists()).toBe(true);
+    expect(await Bun.file(path.join(profile, ".trousse", "state", "machine.json")).exists()).toBe(false);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("discover scans harnesses installed after init instead of the saved machine config", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-discover-"));
   const home = path.join(directory, "home");

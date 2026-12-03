@@ -62,7 +62,7 @@ const context = async (args: Args): Promise<EngineContext> => {
   const stateDir = path.resolve(value(args, "state-dir", path.join(home, ".trousse", "state")));
   const machineId = value(args, "machine", "default");
   if (!ID_PATTERN.test(machineId)) throw new CliArgumentError("invalid machine id");
-  const configDir = path.resolve(value(args, "config-dir", home));
+  const configDir = path.resolve(value(args, "config-dir", nativeHomeDir()));
   const machineHome = typeof args.options["config-dir"] === "string" || ["init", "discover", "adopt"].includes(args.command) ? configDir : undefined;
   const machineFile = path.join(stateDir, "machine.json");
   const discovered = async () => (await discoverTargets({ homeDir: configDir })).map((target) => ({ ...target, config: target.config }));
@@ -164,7 +164,8 @@ const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => 
   });
 };
 
-const homeDir = (): string => process.env[process.platform === "win32" ? "USERPROFILE" : "HOME"] ?? process.env[process.platform === "win32" ? "HOME" : "USERPROFILE"] ?? process.cwd();
+const homeDir = (): string => process.env.HOME ?? process.env.USERPROFILE ?? process.cwd();
+const nativeHomeDir = (): string => process.platform === "win32" ? process.env.USERPROFILE ?? homeDir() : homeDir();
 const defaults = (args: Args) => ({
   storeRoot: path.resolve(value(args, "store", path.join(homeDir(), ".trousse", "store"))),
   stateDir: path.resolve(value(args, "state-dir", path.join(homeDir(), ".trousse", "state"))),
@@ -231,11 +232,11 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     try { decodeStoreMeta(JSON.parse(await fs.readFile(metadataPath, "utf8")) as unknown); metadataExists = true; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     if (!metadataExists || savedRaw === undefined) {
-      const configDir = path.resolve(value(args, "config-dir", homeDir()));
+      const configDir = path.resolve(value(args, "config-dir", nativeHomeDir()));
       const uiArgs: Args = { ...args, options: { ...args.options, store: storeRoot, machine: machineId, "state-dir": stateDir } };
       await init(await context(uiArgs), configDir);
     }
-    const server = await startLocalUiServer({ storeRoot, stateDir, machineId, ...(typeof args.options["config-dir"] === "string" ? { homeDir: path.resolve(value(args, "config-dir", homeDir())) } : {}), port });
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId, ...(typeof args.options["config-dir"] === "string" ? { homeDir: path.resolve(value(args, "config-dir", nativeHomeDir())) } : {}), port });
     const url = `http://127.0.0.1:${server.port}`; process.stdout.write(`${url}\n`); if (args.options.open) await browserOpen(url);
     await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await server.stop(true); return true;
   }
@@ -363,11 +364,11 @@ const printVersion = (args: Args): void => {
 const run = async (args: Args): Promise<void> => {
   if (args.command === "help" || args.options["help"] === true) { print(args, helpText.trimEnd()); return; }
   if (args.command === "version" || args.options["version"] === true) { printVersion(args); return; }
-  if (args.command === "discover") { print(args, await discoverTargets({ homeDir: path.resolve(value(args, "config-dir", homeDir())) })); return; }
+  if (args.command === "discover") { print(args, await discoverTargets({ homeDir: path.resolve(value(args, "config-dir", nativeHomeDir())) })); return; }
   if (await runIntegrated(args)) return;
   const ctx = await context(args);
   switch (args.command) {
-    case "init": print(args, await init(ctx, path.resolve(value(args, "config-dir", homeDir())))); return;
+    case "init": print(args, await init(ctx, path.resolve(value(args, "config-dir", nativeHomeDir())))); return;
     case "discover": print(args, ctx.targets ?? []); return;
     case "adopt": print(args, await adoptItems(ctx, { ids: args.positional, scope: args.options["shared"] ? "shared" : "machine" })); return;
     case "remap": {

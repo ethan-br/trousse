@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { acquireStateLock, adoptItems, applyPlan, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify, type EngineContext } from "../src/engine";
+import { acquireStateLock, adoptItems, applyPlan, listAdoptionTargets, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify, type EngineContext } from "../src/engine";
 import { canonicalJsonString, sha256Hex } from "../src/storage";
 import { createStore, withTempDir, writeTextFile } from "./helpers";
 
@@ -338,6 +338,26 @@ describe("plan/apply/rollback", () => {
       const cursor = { ...ctx, targets: [{ id: "cursor", adapter: "cursor" as const, config: path.join(directory, "cursor.json"), skills: path.join(directory, "skills") }] };
       const cursorVerify = await runVerify(cursor, { resolveExecutable: async (name) => name === "agent" ? path.join(directory, "Cursor", "agent") : null, run: async (command) => command[1] === "--version" ? ({ code: 0, output: "Grok agent 1.0" }) : ({ code: 0, output: "should not run" }) });
       expect(cursorVerify).toEqual([]);
+    });
+  });
+
+  test("keeps saved Antigravity targets and includes other discovered profiles", async () => {
+    await withTempDir(async (directory) => {
+      const providers = path.join(directory, ".t3", "userdata", "providers", "antigravity");
+      const config = (name: string) => path.join(providers, name, "config", "mcp_config.json");
+      const saved = (id: string, name: string) => ({
+        id, adapter: "antigravity" as const, config: config(name), skills: path.join(path.dirname(config(name)), "skills"),
+      });
+      await writeTextFile(config("fresh"), "{}");
+      await writeTextFile(config("existing"), "{}");
+      const ctx: EngineContext = {
+        storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"),
+        machineId: "test", homeDir: directory, env: { PATH: "" },
+        targets: [saved("t3-antigravity-retired", "retired"), saved("mapped-existing", "existing")],
+      };
+      expect((await listAdoptionTargets(ctx)).map(target => target.id)).toEqual([
+        "t3-antigravity-retired", "mapped-existing", "t3-antigravity-fresh",
+      ]);
     });
   });
 
