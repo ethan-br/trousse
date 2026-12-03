@@ -2532,3 +2532,69 @@ input[type="checkbox"] {
     transition-duration: .01ms !important;
   }
 }
+
+.machine-panel { margin-bottom: 15px; }
+.machine-panel .panel-heading { align-items: flex-start; }
+.machine-panel .panel-heading > div { min-width: 0; }
+.machine-panel .panel-heading p { max-width: 640px; font-size: .8125rem; line-height: 1.5; }
+.machine-scope-form {
+  display: grid;
+  grid-template-columns: minmax(0, .8fr) minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+  padding: 7px 15px 13px;
+}
+.machine-scope-form .field-label { min-width: 0; margin: 7px 0; }
+.machine-scope-form .secondary-button { min-height: 38px; margin-bottom: 7px; }
+.machine-list { border-top: 1px solid var(--line); }
+.machine-name-row {
+  display: grid;
+  grid-template-columns: minmax(130px, .75fr) minmax(0, 1.4fr);
+  align-items: center;
+  gap: 15px;
+  padding: 10px 15px;
+  border-bottom: 1px solid var(--line);
+}
+.machine-name-row:last-child { border-bottom: 0; }
+.machine-id-block { display: grid; gap: 5px; min-width: 0; }
+.machine-id-block strong { font-size: .8125rem; }
+.machine-id-block code { font: .8125rem var(--mono); overflow-wrap: anywhere; }
+.machine-row-error { color: var(--danger); font-size: .8125rem; }
+.machine-name-form { display: flex; align-items: end; gap: 8px; min-width: 0; }
+.machine-name-form .field-label { flex: 1; min-width: 100px; margin: 0; }
+.machine-management .field-label, .machine-management .field-label input { font-size: .875rem; }
+.machine-management .field-label input { min-height: 38px; }
+.machine-name-form .secondary-button, .machine-name-form .remove-button { flex: none; min-height: 32px; }
+.pairing-instructions { padding: 11px 15px 15px; border-top: 1px solid var(--line); background: var(--surface-subtle); }
+.pairing-instructions p { font-size: .875rem; line-height: 1.5; margin: 0 0 9px; }
+.pairing-instructions p:last-child { margin: 12px 0 0; }
+.pairing-command {
+  display: block;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--canvas);
+  font: .875rem/1.5 var(--mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.invite-token-label { max-width: 520px; margin-bottom: 0; }
+.invite-token-label input { font-family: var(--mono); }
+.pairing-powershell { margin-top: 10px; font-size: .875rem; }
+.pairing-powershell summary { cursor: pointer; }
+.pairing-powershell p { margin-top: 8px; }
+
+@media (max-width: 860px) {
+  .machine-scope-form { grid-template-columns: 1fr 1fr; }
+  .machine-scope-form > .secondary-button { grid-column: 1 / -1; justify-self: start; }
+  .machine-name-row { grid-template-columns: 1fr; gap: 7px; }
+  .machine-name-form { flex-wrap: wrap; }
+  .machine-name-form .field-label { flex-basis: 100%; }
+}
+@media (max-width: 420px) {
+  .machine-scope-form { grid-template-columns: 1fr; gap: 2px; padding: 4px 11px 12px; }
+  .machine-scope-form > .secondary-button { grid-column: auto; margin: 4px 0 0; }
+  .machine-name-row { padding-inline: 11px; }
+  .machine-name-form .remove-button { margin-left: auto; }
+  .machine-panel .panel-heading { padding: 12px 11px; }
+}

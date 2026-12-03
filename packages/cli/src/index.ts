@@ -38,7 +38,7 @@ const parseArgs = (argv: readonly string[]): Args => {
       options[key] = inline === undefined ? true : inline === "true";
     } else {
       const next = inline ?? argv[++i];
-      if (next === undefined || next.startsWith("--")) throw new CliArgumentError(`missing value for --${key}`);
+      if (next === undefined || (inline === undefined && next.startsWith("--"))) throw new CliArgumentError(`missing value for --${key}`);
       options[key] = next;
     }
   }

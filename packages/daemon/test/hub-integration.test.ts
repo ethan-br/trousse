@@ -24,9 +24,9 @@ describe("Hub mounted UI integration", () => {
   }, 10_000);
 
   test("UI peer RPC routes accept daemon doctor results and reject malformed results for every method", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-ui-rpc-validation-")); const storeRoot = path.join(dir, "store"); let malformed = false;
-    const hub = { ownerAuthorized: () => true, invokePeerRpc: async (_id: string, method: "plan" | "apply" | "rollback" | "doctor") => ({ ok: true, result: malformed ? { ok: true } : method === "plan" ? { planDigest: "a".repeat(64), actions: [] } : method === "apply" ? { applicationId: "application", plan: { planDigest: "a".repeat(64), actions: [] } } : method === "rollback" ? { rolledBack: true } : { ok: true, findings: [] } }), broadcastStoreUpdated: async () => {}, subscribeEvents: () => () => {}, listPeers: () => [{ machine_id: "peer-one", label: "peer", revoked_at: null, last_seen_at: null, applied_revision: null, drift_summary_json: null, online: 1 }] };
-    const handler = createUiHandler({ storeRoot, stateDir: path.join(dir, "state"), mode: "hub", machineId: "host", hub }); const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => handler(request) ?? new Response("Not found"), websocket: { open() {}, message() {}, close() {} } }); const origin = `http://127.0.0.1:${server.port}`;
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-ui-rpc-validation-")); const storeRoot = path.join(dir, "store"); let malformed = false; let revokedAt: string | null = null;
+    const hub = { ownerAuthorized: () => true, invokePeerRpc: async (_id: string, method: "plan" | "apply" | "rollback" | "doctor") => ({ ok: true, result: malformed ? { ok: true } : method === "plan" ? { planDigest: "a".repeat(64), actions: [] } : method === "apply" ? { applicationId: "application", plan: { planDigest: "a".repeat(64), actions: [] } } : method === "rollback" ? { rolledBack: true } : { ok: true, findings: [] } }), broadcastStoreUpdated: async () => {}, subscribeEvents: () => () => {}, listPeers: () => [{ machine_id: "peer-one", label: "peer", revoked_at: revokedAt, last_seen_at: null, applied_revision: null, drift_summary_json: null, online: 1 }] };
+    const handler = createUiHandler({ storeRoot, stateDir: path.join(dir, "state"), mode: "hub", machineId: "peer-one", hub }); const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => handler(request) ?? new Response("Not found"), websocket: { open() {}, message() {}, close() {} } }); const origin = `http://127.0.0.1:${server.port}`;
     try {
       const doctor = await fetch(`${origin}/api/doctor?machineId=peer-one`); expect(doctor.status).toBe(200); expect(await doctor.json()).toEqual({ diagnostics: [] });
       const requests = [
@@ -36,6 +36,8 @@ describe("Hub mounted UI integration", () => {
         () => fetch(`${origin}/api/doctor?machineId=peer-one`),
       ];
       malformed = true; for (const request of requests) expect((await request()).status).toBe(502);
+      revokedAt = new Date().toISOString();
+      for (const request of requests) expect((await request()).status).toBe(404);
     } finally { server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 10_000);
 
