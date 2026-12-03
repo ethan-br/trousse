@@ -3,8 +3,8 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { Effect } from "effect";
 import {
-  ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
-  ADAPTER_REGISTRY, adoptItems, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
+  ID_PATTERN, TARGET_ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
+  ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath,
 } from "@trousse/core";
 import type { AdapterId, EngineContext, McpConfig, ScopeManifest, PathSnapshot } from "@trousse/core";
@@ -31,6 +31,7 @@ export interface UiServerOptions {
   readonly writeSkillFile?: (file: string, data: string | Uint8Array, mode?: number) => Promise<void>;
 }
 type LocalSession = { token: string; csrf: string; expires: number };
+class AdoptionInlineCredentialsError extends Error {}
 const json = (body: unknown, status = 200, headers?: Record<string, string>) => Response.json(body, { status, headers });
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const validScope = (scope: string): boolean => scope === "shared" || /^machine:[a-z0-9][a-z0-9_-]{0,63}$/.test(scope);
@@ -160,22 +161,27 @@ const preserveRedacted = (next: unknown, previous: unknown): unknown => {
 const scopePath = (store: string, scope: string) => path.join(store, scope === "shared" ? "shared" : `machines/${scope.slice(8)}`);
 const readJson = async (file: string, fallback: unknown = {}) => { try { return JSON.parse(await fs.readFile(file, "utf8")) as unknown; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return fallback; throw e; } };
 const uiTransactionTails = new Map<string, Promise<void>>();
-const withKeyedTail = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
-  const previous = uiTransactionTails.get(key) ?? Promise.resolve();
+const localOperationTails = new Map<string, Promise<void>>();
+const withKeyedTail = async <T>(tails: Map<string, Promise<void>>, key: string, fn: () => Promise<T>): Promise<T> => {
+  const previous = tails.get(key) ?? Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const queued = previous.then(() => gate);
-  uiTransactionTails.set(key, queued);
+  tails.set(key, queued);
   await previous;
   try { return await fn(); }
-  finally { release(); if (uiTransactionTails.get(key) === queued) uiTransactionTails.delete(key); }
+  finally { release(); if (tails.get(key) === queued) tails.delete(key); }
+};
+const withLocalOperationQueue = async <T>(stateDir: string, fn: () => Promise<T>): Promise<T> => {
+  await fs.mkdir(stateDir, { recursive: true });
+  return withKeyedTail(localOperationTails, await fs.realpath(stateDir), fn);
 };
 const UI_TX_LOCK_OPTIONS = { maxAttempts: 2400, retryDelayMs: 25 } as const;
-const withUiTransactionLock = async <T>(stateDir: string, fn: () => Promise<T>): Promise<T> => withKeyedTail(path.resolve(stateDir), async () => {
+const withUiTransactionLock = async <T>(stateDir: string, fn: () => Promise<T>): Promise<T> => withKeyedTail(uiTransactionTails, path.resolve(stateDir), async () => {
   await fs.mkdir(stateDir, { recursive: true });
   const canonical = await fs.realpath(stateDir);
   const run = () => withFileLock(path.join(canonical, "ui-tx.lock"), fn, UI_TX_LOCK_OPTIONS);
-  return canonical === path.resolve(stateDir) ? run() : withKeyedTail(canonical, run);
+  return canonical === path.resolve(stateDir) ? run() : withKeyedTail(uiTransactionTails, canonical, run);
 });
 type UiTransaction = { treePath: string; tree: PathSnapshot | null; manifestPath: string; manifest: PathSnapshot | null };
 type LegacyUiTransaction = { treePath: string; treeExisted: boolean; files: { relative: string; data: string }[]; manifestPath: string; manifest: string | null };
@@ -276,6 +282,23 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     if (options.hub) await options.hub.broadcastStoreUpdated();
     else for (const listener of eventListeners) listener(event);
   };
+  const queueStoreOperation = <T>(fn: () => Promise<T>): Promise<T> =>
+    options.hub?.runWriteLock ? options.hub.runWriteLock(fn) : withLocalOperationQueue(options.stateDir, fn);
+  const withRecoveredUi = <T>(fn: () => Promise<T>, requireStateLock: boolean): Promise<T> => {
+    const run = () => withUiTransactionLock(options.stateDir, async () => {
+      await recoverPendingUiTransactionsUnlocked(options.stateDir, options.storeRoot);
+      return fn();
+    });
+    return requireStateLock ? withStateLock(options.stateDir, run) : run();
+  };
+  const withWriteLock = <T>(fn: () => Promise<T>, requireStateLock = !options.hub?.runWriteLock): Promise<T> =>
+    queueStoreOperation(() => withRecoveredUi(fn, requireStateLock));
+  // Engine entry points acquire their own state lock. Keep the UI queue across
+  // recovery and the operation while letting the engine take that lock itself.
+  const withEngineOperation = <T>(fn: () => Promise<T>): Promise<T> => queueStoreOperation(async () => {
+    await withRecoveredUi(async () => {}, !options.hub?.runWriteLock);
+    return fn();
+  });
   const csrfByCookie = (request: Request): LocalSession | undefined => {
     const raw = request.headers.get("cookie")?.match(/(?:^|;\s*)trousse_ui=([^;]+)/)?.[1];
     const session = raw ? sessions.get(decodeURIComponent(raw)) : undefined;
@@ -329,11 +352,6 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     const context = await getContext();
     const revision = () => computeStoreRevision(options.storeRoot);
-    const baseWriteLock = options.hub?.runWriteLock
-      ? <A>(fn: () => Promise<A>) => options.hub!.runWriteLock!(() => withUiTransactionLock(options.stateDir, fn))
-      : <A>(fn: () => Promise<A>) => withStateLock(options.stateDir, () => withUiTransactionLock(options.stateDir, fn));
-    const withWriteLock = <A>(fn: () => Promise<A>) => baseWriteLock(async () => { await recoverPendingUiTransactionsUnlocked(options.stateDir, options.storeRoot); return fn(); });
-    await withWriteLock(async () => {});
     const conditionalWrite = async <T>(expected: string | undefined, operation: () => Promise<T>): Promise<{ conflict?: string; value?: T }> => withWriteLock(async () => {
       const current = await revision(); if (expected !== current) return { conflict: current };
       return { value: await operation() };
@@ -475,6 +493,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       await broadcast(); return json({ id, revision: write });
     }
     if (pathname === "/api/bundle/export" && request.method === "GET") {
+      await withWriteLock(async () => {});
       const temp = path.join(options.stateDir, `export-${randomBytes(8).toString("hex")}.json`); await (await containRoot(options.stateDir)).assertContained(temp);
       try {
         await exportBundle(options.storeRoot, temp); const document = JSON.parse(await fs.readFile(temp, "utf8")) as { version: 1; files: { path: string; data: string; sha256: string }[]; integrity: string };
@@ -503,7 +522,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     if (pathname === "/api/plan" && request.method === "POST") {
       const body = await request.json().catch(() => ({})) as { machineId?: string };
       if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "plan", {}); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); const result = envelope.result; if (!isValidPeerRpcResult("plan", result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid plan" }, 502); return json(uiPlan(result, body.machineId, await revision())); }
-      const result = await planMachine(context);
+      const result = await withEngineOperation(() => planMachine(context));
       return json(uiPlan(result, machineId, await revision()));
     }
     if (pathname === "/api/apply" && request.method === "POST") {
@@ -512,8 +531,14 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const force = body.force === true;
       if (!force && (typeof body.expectedPlanDigest !== "string" || !/^[a-f0-9]{64}$/i.test(body.expectedPlanDigest.trim()))) return json({ code: "plan_digest_required", message: "A valid expectedPlanDigest is required" }, 400);
       if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "apply", { expectedPlanDigest: force ? undefined : body.expectedPlanDigest!.trim(), force }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); const result = envelope.result; if (!isValidPeerRpcResult("apply", result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid apply result" }, 502); const plan = result.plan as { planDigest: string; actions: readonly unknown[] }; return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: plan.planDigest, summary: `${plan.actions.length} changes` }); }
-      const plan = await planMachine(context); if (!force && body.expectedPlanDigest!.trim() !== plan.planDigest) return json({ code: "plan_digest_mismatch", message: "Plan changed; review it before applying" }, 409);
-      const result = await applyPlan(context, { expectedPlanDigest: force ? undefined : body.expectedPlanDigest!.trim(), force }); await broadcast(); return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: result.plan.planDigest, summary: `${result.plan.actions.length} changes` });
+      const expectedPlanDigest = force ? undefined : body.expectedPlanDigest!.trim();
+      const result = await withEngineOperation(async () => {
+        const plan = await planMachine(context);
+        if (!force && expectedPlanDigest !== plan.planDigest) return null;
+        return applyPlan(context, { expectedPlanDigest, force });
+      });
+      if (!result) return json({ code: "plan_digest_mismatch", message: "Plan changed; review it before applying" }, 409);
+      await broadcast(); return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: result.plan.planDigest, summary: `${result.plan.actions.length} changes` });
     }
     if (pathname === "/api/history" && request.method === "GET") {
       const requestedMachine = url.searchParams.get("machineId");
@@ -524,10 +549,16 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     if (pathname === "/api/rollback" && request.method === "POST") {
       const body = await request.json() as { applicationId?: string; machineId?: string }; if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "rollback", { applicationId: body.applicationId }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (!isValidPeerRpcResult("rollback", envelope.result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid rollback result" }, 502); return json(envelope.result); }
-      if (typeof body.applicationId !== "string") return json({ message: "applicationId is required" }, 400); await rollbackApplication(context, body.applicationId); await broadcast(); return json({ applicationId: body.applicationId, rolledBack: true });
+      if (typeof body.applicationId !== "string") return json({ message: "applicationId is required" }, 400);
+      const applicationId = body.applicationId;
+      await withEngineOperation(() => rollbackApplication(context, applicationId));
+      await broadcast(); return json({ applicationId, rolledBack: true });
     }
     if (pathname === "/api/discover" && request.method === "POST") {
-      const targets = context.targets ?? await discoverTargets(); const scope = await resolveScope(options.storeRoot, machineId);
+      const { targets, scope } = await withWriteLock(async () => {
+        const [currentContext, scope] = await Promise.all([getContext(), resolveScope(options.storeRoot, machineId)]);
+        return { targets: currentContext.targets ?? [], scope };
+      });
       const pathIsFile = async (filePath: string): Promise<boolean> => { try { return (await fs.stat(filePath)).isFile(); } catch { return false; } };
       const pathIsDirectory = async (dirPath: string): Promise<boolean> => { try { return (await fs.stat(dirPath)).isDirectory(); } catch { return false; } };
       const targetStates = await Promise.all(targets.map(async target => {
@@ -555,27 +586,32 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     if (pathname === "/api/adopt" && request.method === "POST") {
       const body = await request.json() as { items?: readonly { id: string; kind: "skill" | "mcp"; harness: string; targetId?: string; scope: string }[] };
-      if ((body.items ?? []).some(item => !ID_PATTERN.test(item.id) || !validScope(item.scope) || !["skill", "mcp"].includes(item.kind) || (item.targetId !== undefined && !ID_PATTERN.test(item.targetId)) || (item.scope.startsWith("machine:") && item.scope !== `machine:${machineId}`))) return json({ message: "Invalid adoption item" }, 400);
+      const items = body.items ?? [];
+      if (!Array.isArray(items)) return json({ message: "Invalid adoption item" }, 400);
       const groups = new Map<string, { scope: "shared" | "machine"; targetId: string; kind: "skill" | "mcp"; ids: string[] }>();
-      for (const item of body.items ?? []) { const scope = item.scope === "shared" ? "shared" : "machine"; const targetId = item.targetId ?? item.harness; const key = `${scope}\0${targetId}\0${item.kind}`; const group = groups.get(key) ?? { scope, targetId, kind: item.kind, ids: [] }; group.ids.push(item.id); groups.set(key, group); }
-      const adopted: string[] = []; const skipped: string[] = [];
+      for (const item of items) {
+        if (typeof item?.id !== "string" || !ID_PATTERN.test(item.id) ||
+            (item.scope !== "shared" && item.scope !== `machine:${machineId}`) ||
+            (item.kind !== "skill" && item.kind !== "mcp")) return json({ message: "Invalid adoption item" }, 400);
+        const targetId = item.targetId === undefined ? item.harness : item.targetId;
+        if (typeof targetId !== "string" || !TARGET_ID_PATTERN.test(targetId)) return json({ message: "Invalid adoption item" }, 400);
+        const scope = item.scope === "shared" ? "shared" : "machine";
+        const key = `${scope}\0${targetId}\0${item.kind}`;
+        const group = groups.get(key);
+        if (group) group.ids.push(item.id);
+        else groups.set(key, { scope, targetId, kind: item.kind, ids: [item.id] });
+      }
+      if (groups.size === 0) return json({ adopted: [], skipped: [] });
       try {
-        await withWriteLock(async () => {
-          const scopeIds = [...new Set((body.items ?? []).map(item => item.scope))]; const oldFiles = new Map<string, Buffer | undefined>();
-          const storeGuard = await containRoot(options.storeRoot);
-          for (const scopeId of scopeIds) { const file = path.join(scopePath(options.storeRoot, scopeId), "config.json"); await storeGuard.assertContained(file); try { oldFiles.set(file, await fs.readFile(file)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; oldFiles.set(file, undefined); } }
-          try {
-            for (const group of groups.values()) { const result = await adoptItems(context, { ids: group.ids, scope: group.scope, targets: [group.targetId], kind: group.kind }); adopted.push(...result.adopted); skipped.push(...result.skipped); }
-            for (const scopeId of scopeIds) { const manifest = await readJson(path.join(scopePath(options.storeRoot, scopeId), "config.json")); if (manifestHasInlineCredentials(manifest)) throw new Error("Adoption contains inline credentials; use credential references"); }
-          } catch (error) {
-            const rollbackErrors: unknown[] = [];
-            for (const [file, bytes] of oldFiles) try { if (bytes) await atomicWriteFile(file, bytes); else await fs.rm(file, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
-            if (rollbackErrors.length) throw new AggregateError([error, ...rollbackErrors], "Adoption failed and rollback was incomplete");
-            throw error;
-          }
-        });
-      } catch { return json({ code: "inline_credentials", message: "Adoption contains inline credentials; use credential references" }, 400); }
-      await broadcast(); return json({ adopted, skipped });
+        const result = await withWriteLock(() => adoptItemsWithStateLockHeld(context, {
+          groups: [...groups.values()].map(group => ({ ids: group.ids, scope: group.scope, targets: [group.targetId], kind: group.kind })),
+          validateManifest: manifest => { if (manifestHasInlineCredentials(manifest)) throw new AdoptionInlineCredentialsError("inline credentials"); },
+        }), true);
+        await broadcast(); return json(result);
+      } catch (error) {
+        if (error instanceof AdoptionInlineCredentialsError) return json({ code: "inline_credentials", message: "Adoption contains inline credentials; use credential references" }, 400);
+        throw error;
+      }
     }
     if (pathname === "/api/doctor" && request.method === "GET") {
       const requestedMachine = url.searchParams.get("machineId");

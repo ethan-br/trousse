@@ -68,6 +68,53 @@ describe("Hub mounted UI integration", () => {
     finally { hub.close(); await rm(dir, { recursive: true, force: true }); }
   }, 10_000);
 
+  test("serializes owner adoption behind Hub store writes and recovers a pending UI journal", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-adopt-lock-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
+    const config = path.join(dir, "config", ".cursor", "mcp.json"); const skills = path.join(dir, "config", ".cursor", "skills");
+    await fs.mkdir(path.join(skills, "fixture-skill"), { recursive: true }); await fs.mkdir(path.dirname(config), { recursive: true }); await fs.mkdir(path.join(storeRoot, "shared"), { recursive: true }); await fs.mkdir(stateDir, { recursive: true });
+    await fs.writeFile(path.join(skills, "fixture-skill", "SKILL.md"), "---\nname: fixture-skill\ndescription: Fixture skill.\n---\n# Fixture\n");
+    await fs.writeFile(config, JSON.stringify({ mcpServers: { "fixture-mcp": { command: "node", args: ["fixture-mcp"] } } }));
+    await fs.writeFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "test", sync: { mode: "folder", storePath: storeRoot }, targets: { cursor: { adapter: "cursor", config, skills } } }));
+    const manifestPath = path.join(storeRoot, "shared", "config.json");
+    const journalPath = path.join(stateDir, "ui-tx", `${"a".repeat(24)}.json`);
+    await fs.mkdir(path.dirname(journalPath));
+    await fs.writeFile(manifestPath, JSON.stringify({ mcps: { "unfinished-edit": { command: "node" } } }));
+    await fs.writeFile(journalPath, JSON.stringify({
+      treePath: path.join(storeRoot, "shared", "skills", "unfinished-edit"),
+      treeExisted: false, files: [], manifestPath, manifest: Buffer.from("{}").toString("base64"),
+    }));
+    let tail = Promise.resolve(); let lockCalls = 0; let signalQueued!: () => void; const adoptionQueued = new Promise<void>(resolve => { signalQueued = resolve; });
+    const runWriteLock = async <A>(fn: () => Promise<A>): Promise<A> => {
+      const previous = tail; let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; }); tail = previous.then(() => gate);
+      lockCalls += 1; if (lockCalls === 2) signalQueued();
+      await previous; try { return await fn(); } finally { release(); }
+    };
+    const hub = { ownerAuthorized: () => true, invokePeerRpc: async () => ({}), broadcastStoreUpdated: async () => {}, subscribeEvents: () => () => {}, runWriteLock };
+    const handler = createUiHandler({ storeRoot, stateDir, mode: "hub", machineId: "test", hub });
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => handler(request) ?? new Response("Not found", { status: 404 }), websocket: { open() {}, message() {}, close() {} } });
+    const origin = "http://127.0.0.1:" + server.port; let releasePeerWrite!: () => void; let signalPeerStarted!: () => void;
+    const peerStarted = new Promise<void>(resolve => { signalPeerStarted = resolve; }); const peerWriteGate = new Promise<void>(resolve => { releasePeerWrite = resolve; });
+    try {
+      const peerWrite = runWriteLock(async () => { signalPeerStarted(); await peerWriteGate; await fs.writeFile(path.join(storeRoot, "shared", "peer-write.json"), "peer"); });
+      await peerStarted;
+      let adoptionDone = false;
+      const adoption = fetch(origin + "/api/adopt", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ items: [
+        { id: "fixture-skill", kind: "skill", harness: "cursor", targetId: "cursor", scope: "shared" },
+        { id: "fixture-mcp", kind: "mcp", harness: "cursor", targetId: "cursor", scope: "shared" },
+      ] }) }).then(response => { adoptionDone = true; return response; });
+      await Promise.race([adoptionQueued, adoption]);
+      expect(adoptionDone).toBe(false); expect(await Bun.file(path.join(storeRoot, "shared", "skills", "fixture-skill", "SKILL.md")).exists()).toBe(false);
+      expect(await Bun.file(journalPath).exists()).toBe(true);
+      releasePeerWrite(); await peerWrite;
+      const response = await adoption; expect(response.status).toBe(200);
+      expect(await fs.readFile(path.join(storeRoot, "shared", "peer-write.json"), "utf8")).toBe("peer");
+      expect(await Bun.file(journalPath).exists()).toBe(false);
+      const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8")) as { skills: Record<string, unknown>; mcps: Record<string, unknown> };
+      expect(manifest.skills["fixture-skill"]).toBeDefined(); expect(manifest.mcps["fixture-mcp"]).toBeDefined();
+      expect(manifest.mcps["unfinished-edit"]).toBeUndefined();
+    } finally { releasePeerWrite(); server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
   test("trust-localhost still requires a live session before opening SSE", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-sse-auth-")); const hub = await startHubServer({ storeRoot: path.join(dir, "store"), dbPath: path.join(dir, "hub.sqlite"), hostname: "127.0.0.1", port: 0, trustLocalhost: true, fallbackHandler: (request, ctx) => createUiHandler({ storeRoot: path.join(dir, "store"), stateDir: path.join(dir, "state"), mode: "hub", hub: ctx })(request) });
     try { const response = await fetch(`http://127.0.0.1:${hub.server.port}/api/events`); expect(response.status).toBe(401); await response.body?.cancel(); }
