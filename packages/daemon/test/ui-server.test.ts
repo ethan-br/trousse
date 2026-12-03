@@ -86,6 +86,14 @@ describe("local UI server", () => {
       const afterRefresh = JSON.parse(await readFile(path.join(stateDir, "machine.json"), "utf8")) as { targets: Record<string, { adapter: string; config: string; skills: string }> };
       expect(afterRefresh.targets[targetId]).toEqual(saved.targets[targetId]);
       expect(afterRefresh.targets["claude-code"]?.config).toBe(path.join(configDir, ".claude.json"));
+      const discoveredClaude = afterRefresh.targets["claude-code"]!;
+      const { "claude-code": _discarded, ...otherTargets } = afterRefresh.targets;
+      const aliased = { ...afterRefresh, targets: { ...otherTargets, "claude-work": discoveredClaude } };
+      await writeFile(path.join(stateDir, "machine.json"), JSON.stringify(aliased));
+      const duplicateRefresh = await fetch(`${origin}/api/targets/refresh`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" });
+      expect(duplicateRefresh.status).toBe(200);
+      expect(await duplicateRefresh.json()).toEqual({ added: [] });
+      expect(await readFile(path.join(stateDir, "machine.json"), "utf8")).toBe(JSON.stringify(aliased));
       await mkdir(path.join(storeRoot, "machines", "test"), { recursive: true }); await writeFile(path.join(storeRoot, "machines", "test", "config.json"), JSON.stringify({ mcps: { hidden: { url: "https://example.test/mcp?token=effective-secret" } } }));
       const effective = await fetch(`${origin}/api/effective?machineId=other`, { headers: { cookie } }); expect(effective.status).toBe(400);
       const bundle = await fetch(`${origin}/api/bundle/export?includeMachines=false`, { headers: { cookie } }); const document = await bundle.json() as { files: { path: string }[] };

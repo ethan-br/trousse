@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { Effect } from "effect";
 import {
-  ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
+  ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, canonicalizePath, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
   ADAPTER_REGISTRY, adoptItems, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, remapTarget, runDoctor, runVerify, VaultLockedError,
   assertNoInterruptedJournals, ConflictError, TARGET_ID_PATTERN, listApplications, localDaemonStatus, resolveScope, validateSkillFrontmatter, isPortableRelativePath,
 } from "@trousse/core";
@@ -392,10 +392,18 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         const current = decodeMachineLocalConfig(raw);
         const nextTargets = { ...current.targets };
         const discovered = await discoverTargets({ homeDir: options.configDir });
+        const configIdentity = async (target: { adapter: AdapterId; config: string }) => {
+          const config = await canonicalizePath(target.config).catch(() => path.resolve(target.config));
+          return `${target.adapter}:${process.platform === "win32" ? config.toLowerCase() : config}`;
+        };
+        const configs = new Set(await Promise.all(Object.values(nextTargets).map(configIdentity)));
         const newTargets: { id: string; adapter: AdapterId; config: string; skills: string; label?: string }[] = [];
         for (const target of discovered) {
           if (Object.hasOwn(nextTargets, target.id) || !target.adapter) continue;
           const mapping = { adapter: target.adapter, config: target.config, skills: target.skills };
+          const identity = await configIdentity(mapping);
+          if (configs.has(identity)) continue;
+          configs.add(identity);
           nextTargets[target.id] = mapping;
           newTargets.push({ id: target.id, ...mapping });
         }
