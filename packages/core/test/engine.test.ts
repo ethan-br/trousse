@@ -667,4 +667,44 @@ describe("plan/apply/rollback", () => {
       }
     });
   });
+
+  test("adopt and doctor ignore provider-default MCPs while preserving them in native configs", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const state = path.join(directory, "state");
+      const config = path.join(directory, "codex", "config.toml");
+      const skills = path.join(directory, "codex", "skills");
+      const machineId = await createStore(store, {});
+      await writeTextFile(
+        config,
+        '[mcp_servers.node_repl]\ncommand = "definitely-not-on-path-node-repl"\nargs = []\n\n'
+        + '[mcp_servers.bundled]\ncommand = "C:\\\\Users\\\\Ethan\\\\AppData\\\\Local\\\\OpenAI\\\\Codex\\\\bin\\\\deadbeef\\\\helper.exe"\nargs = []\n\n'
+        + '[mcp_servers.user_mcp]\ncommand = "node"\nargs = ["server.js"]\n',
+      );
+      await fs.mkdir(skills, { recursive: true });
+      const ctx: EngineContext = {
+        storeRoot: store,
+        stateDir: state,
+        machineId,
+        targets: [{ id: "codex", adapter: "codex", config, skills }],
+      };
+
+      const result = await adoptItems(ctx);
+      expect(result.adopted).toEqual(["codex/user_mcp"]);
+      expect(result.skipped).toEqual([
+        "codex/bundled: provider default MCP",
+        "codex/node_repl: provider default MCP",
+      ]);
+
+      const doctor = await runDoctor(ctx);
+      expect(doctor.findings.some((finding) => finding.message.includes("node_repl"))).toBe(false);
+
+      // Applying a new Trousse-managed MCP preserves Codex's untouched default entry.
+      await writeTextFile(path.join(store, "shared", "config.json"), JSON.stringify({ mcps: { added: { command: "node", args: ["added.js"] } } }));
+      await applyPlan(ctx);
+      const rendered = await fs.readFile(config, "utf8");
+      expect(rendered).toContain("[mcp_servers.node_repl]");
+      expect(rendered).toContain("[mcp_servers.added]");
+    });
+  });
 });
