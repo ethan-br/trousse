@@ -12,7 +12,7 @@ export interface Inventory {
   vaultUnlocked: boolean; machines: readonly MachineSummary[];
   scopes: { shared: ScopeManifest; machines: Readonly<Record<string, ScopeManifest>> };
   effective: Readonly<Record<string, EffectiveSummary>>; targets: Readonly<Record<string, unknown>>;
-  doctorSummary: DoctorSummary; onboardingNeeded: boolean;
+  doctorSummary: DoctorSummary; onboardingNeeded: boolean; onboardingWorkspace?: string; adoptionMachine?: string;
 }
 export interface AuthState { authenticated: boolean; mode?: "local" | "hub"; csrfToken?: string }
 export interface ApiErrorBody { error?: string; message?: string; code?: string; [key: string]: unknown }
@@ -24,6 +24,7 @@ export interface PlanResult { planDigest: string; revision: string; machineId?: 
 export interface ApplicationRecord { id: string; machineId?: string; appliedAt: string; planDigest: string; summary?: string }
 export interface VaultStatus { unlocked: boolean; revision: string; recoveryHint?: string; secrets: readonly { name: string }[]; oauth: readonly { mcpId: string; connected: boolean; mode?: string; expiresAt?: string }[] }
 export interface DiscoveryResult { harnesses: readonly { id: AdapterId; name: string; path?: string; available: boolean }[]; skills: readonly { id: string; name: string; harness: AdapterId; targetId?: string; path: string; adopted?: boolean }[]; mcps: readonly { id: string; name: string; harness: AdapterId; targetId?: string; path: string; adopted?: boolean }[] }
+export interface AdoptionResult { adopted: readonly string[]; skipped: readonly string[] }
 
 let csrfToken: string | undefined;
 export const setCsrfToken = (token: string | undefined): void => { csrfToken = token; };
@@ -82,7 +83,7 @@ export const api = {
   history: (machineId?: string): Promise<{ applications: readonly ApplicationRecord[] }> => get(`/api/history${query("machineId", machineId)}`),
   rollback: (applicationId: string, machineId?: string): Promise<unknown> => post("/api/rollback", { applicationId, ...(machineId ? { machineId } : {}) }),
   discover: (): Promise<DiscoveryResult> => post("/api/discover"),
-  adopt: (items: readonly { id: string; kind: "skill" | "mcp"; harness: AdapterId; targetId?: string; scope: ScopeId }[]): Promise<unknown> => post("/api/adopt", { items }),
+  adopt: (items: readonly { id: string; kind: "skill" | "mcp"; harness: AdapterId; targetId?: string; scope: ScopeId }[]): Promise<AdoptionResult> => post("/api/adopt", { items }),
   doctor: (machineId?: string): Promise<{ diagnostics: readonly Diagnostic[] }> => get(`/api/doctor${query("machineId", machineId)}`),
   verify: (machineId?: string): Promise<{ ok: boolean; diagnostics: readonly Diagnostic[] }> => post("/api/verify", machineId ? { machineId } : {}),
   vault: {
