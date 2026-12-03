@@ -217,11 +217,11 @@ const isInstalledTarget = async (target: AdapterTarget, installed: ReadonlySet<A
   return installed.has(adapter) || (adapter === "antigravity" && await hasTargetProfile(target));
 };
 
-const inspectionTargets = async (ctx: EngineContext, configured: readonly AdapterTarget[]): Promise<readonly AdapterTarget[]> => {
+const inspectionTargets = async (ctx: EngineContext, configured: readonly AdapterTarget[], installedAdapters?: ReadonlySet<AdapterId>): Promise<readonly AdapterTarget[]> => {
   const env = ctx.env ?? process.env;
   const homeDir = machineHome(ctx, configured);
   const configuredAdapters = new Set(configured.map((target) => target.adapter ?? target.id));
-  const discovered = await discoverTargets({ homeDir, env });
+  const discovered = await discoverTargets({ homeDir, env, installedAdapters });
   return [...configured, ...discovered.filter((target) => !configuredAdapters.has(target.adapter ?? target.id))];
 };
 
@@ -1066,12 +1066,12 @@ export interface DoctorResult { readonly ok: boolean; readonly findings: readonl
 export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {}): Promise<DoctorResult> => {
   const findings: { level: "error" | "warning"; message: string }[] = [];
   for (const file of await detectSyncConflicts(ctx.storeRoot)) findings.push({ level: "error", message: `sync conflict file: ${file}` });
-  const targets = await inspectionTargets(ctx, await defaultTargets(ctx));
   const env = ctx.env ?? process.env;
   const installedAdapters = await detectInstalledAdapters({
     env,
     resolveExecutable: options.resolveExecutable,
   });
+  const targets = await inspectionTargets(ctx, await defaultTargets(ctx), installedAdapters);
   const resolve = options.resolveExecutable ?? ((command: string) => resolveExecutableOnPath(command, env));
   const scope = await resolveScope(ctx.storeRoot, ctx.machineId);
   let proxiedMcp = false;

@@ -11,6 +11,7 @@ export interface DiscoverOptions {
   readonly homeDir?: string;
   readonly platform?: NodeJS.Platform;
   readonly env?: NodeJS.ProcessEnv;
+  readonly installedAdapters?: ReadonlySet<AdapterId>;
 }
 
 const pathFor = (platform: NodeJS.Platform): typeof path => platform === "win32" ? path.win32 : path.posix;
@@ -45,7 +46,7 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
     }
     if (present) existing.push(target);
   }
-  const installed = await detectInstalledAdapters({ env, platform });
+  const installed = options.installedAdapters ?? await detectInstalledAdapters({ env, platform });
   for (const id of installed) {
     if (existing.some((target) => target.adapter === id || target.id === id)) continue;
     existing.push(platformPaths(id, home, paths));

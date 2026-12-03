@@ -341,6 +341,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       return { value: await operation() };
     });
     if (pathname === "/api/inventory" && request.method === "GET") {
+      const { findings: diagnostics } = await runDoctor(context).catch(() => ({ findings: [] }));
       return withWriteLock(async () => {
       const [scope, rev, targets, vault] = await Promise.all([resolveScope(options.storeRoot, machineId), revision(), context.targets ?? [], getVault()]);
       const sharedManifest = await readJson(path.join(options.storeRoot, "shared", "config.json")) as ScopeManifest;
@@ -355,8 +356,6 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         effective[peerId] = { skills: Object.fromEntries(Object.entries(peerScope.skills).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }>, mcps: Object.fromEntries(Object.entries(peerScope.mcps).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }> };
       }
       if (options.mode !== "hub" || peerIds.length === 0) effective[machineId] = { skills: Object.fromEntries(Object.entries(scope.skills).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }>, mcps: Object.fromEntries(Object.entries(scope.mcps).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }> };
-      const doctor = await runDoctor(context).catch(() => ({ findings: [] }));
-      const diagnostics = doctor.findings;
       const machines = options.mode === "hub" ? peers.filter(peer => peer.revoked_at === null).map(peer => ({ id: peer.machine_id, name: peer.label, online: peer.online === 1, drifted: Boolean(peer.drift_summary_json), ...(peer.last_seen_at ? { lastSeen: peer.last_seen_at } : {}) })) : [{ id: machineId, name: machineId, online: true, drifted: false }];
       const localMachine = options.mode === "hub" ? peerIds[0] ?? machineId : machineId;
       const machineOnboardingNeeded = Object.values(machineManifests).every(m => !Object.keys(m.skills ?? {}).length && !Object.keys(m.mcps ?? {}).length);

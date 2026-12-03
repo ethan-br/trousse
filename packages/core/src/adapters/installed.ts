@@ -28,17 +28,19 @@ export const resolveExecutableOnPath = async (
   const extensions = platform === "win32" && !path.win32.extname(command)
     ? (env["PATHEXT"] ?? ".EXE;.CMD;.BAT").split(";")
     : [""];
-  for (const directory of directories) {
-    const base = paths.join(directory, command);
-    for (const extension of extensions) {
-      const candidate = `${base}${extension}`;
-      try {
-        const stat = await fs.stat(candidate);
-        if (!stat.isFile()) continue;
-        await fs.access(candidate, platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
-        return await fs.realpath(candidate);
-      } catch { /* Try the next PATH entry or executable extension. */ }
-    }
+  const candidates = directories.flatMap((directory) =>
+    extensions.map((extension) => `${paths.join(directory, command)}${extension}`));
+  const executable = async (candidate: string): Promise<string | null> => {
+    try {
+      if (!(await fs.stat(candidate)).isFile()) return null;
+      if (platform !== "win32") await fs.access(candidate, fsConstants.X_OK);
+      return await fs.realpath(candidate);
+    } catch { return null; }
+  };
+  // Preserve PATH and PATHEXT precedence while overlapping filesystem lookups.
+  for (let offset = 0; offset < candidates.length; offset += 16) {
+    const found = (await Promise.all(candidates.slice(offset, offset + 16).map(executable))).find(Boolean);
+    if (found) return found;
   }
   return null;
 };
@@ -46,14 +48,12 @@ export const resolveExecutableOnPath = async (
 /** Detect supported binaries without launching them during discovery or diagnostics. */
 export const detectInstalledAdapters = async (options: InstalledAdapterOptions = {}): Promise<ReadonlySet<AdapterId>> => {
   const resolve = options.resolveExecutable ?? ((name: string) => resolveExecutableOnPath(name, options.env, options.platform));
-  const installed = new Set<AdapterId>();
-  for (const [adapter, binaries] of Object.entries(executableCommands)) {
+  const found = await Promise.all((Object.entries(executableCommands) as [AdapterId, readonly string[]][]).map(async ([adapter, binaries]) => {
     for (const binary of binaries) {
       const resolved = await resolve(binary);
-      if (!resolved || (binary === "agent" && !isCursorAgentCli(resolved))) continue;
-      installed.add(adapter as AdapterId);
-      break;
+      if (resolved && (binary !== "agent" || isCursorAgentCli(resolved))) return adapter;
     }
-  }
-  return installed;
+    return undefined;
+  }));
+  return new Set(found.filter((adapter) => adapter !== undefined));
 };

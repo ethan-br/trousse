@@ -12,7 +12,15 @@ describe("installed harness detection", () => {
       const codex = path.join(bin, process.platform === "win32" ? "codex.exe" : "codex");
       await fs.writeFile(codex, "binary placeholder");
       if (process.platform !== "win32") await fs.chmod(codex, 0o755);
-      expect(await resolveExecutableOnPath("codex", { PATH: bin })).toBe(await fs.realpath(codex));
+      const alternate = path.join(directory, "alternate");
+      await fs.mkdir(alternate);
+      const otherCodex = path.join(alternate, path.basename(codex));
+      await fs.copyFile(codex, otherCodex);
+      if (process.platform !== "win32") await fs.chmod(otherCodex, 0o755);
+      const pathEnv = { PATH: [bin, alternate].join(path.delimiter) };
+      expect(await resolveExecutableOnPath("codex", pathEnv)).toBe(await fs.realpath(codex));
+      await fs.rm(codex);
+      expect(await resolveExecutableOnPath("codex", pathEnv)).toBe(await fs.realpath(otherCodex));
       expect(await resolveExecutableOnPath("codex", { PATH: "" })).toBeNull();
     });
   });
