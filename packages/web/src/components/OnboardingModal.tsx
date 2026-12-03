@@ -22,7 +22,7 @@ export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const machineScope = machine ? `machine:${machine.id}` as const : undefined;
   const [selectedScope, setSelectedScope] = useState<ScopeId>(isHub ? "shared" : machineScope ?? "shared");
-  const scope = machineScope === selectedScope ? selectedScope : "shared";
+  const scope: ScopeId = machineScope === selectedScope ? selectedScope : "shared";
   const [adoptionError, setAdoptionError] = useState("");
   const [adoptionResult, setAdoptionResult] = useState<(AdoptionResult & { requested: number }) | null>(null);
   const [adoptedScope, setAdoptedScope] = useState<ScopeId>();
