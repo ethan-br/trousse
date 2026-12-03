@@ -300,3 +300,24 @@ bun run build:binary
 ```
 
 `bun run build:binary` embeds the built UI, compiles `dist/trousse`, and automatically restores the source stub when it finishes. `bun run scripts/embed-web.ts --reset` restores the stub manually if you ran `bun run embed:web` directly.
+
+## Web UI workflow equivalents
+
+| CLI workflow | Web UI |
+| --- | --- |
+| `init`, `discover`, `adopt [ID…] --shared` | The local launcher initializes a missing workspace. **Operations → Target paths** refreshes the saved target list and keeps existing mappings. **Discover and adopt** lets you select items and choose the shared or machine scope. |
+| `remap TARGET --config PATH --skills PATH` | In the local workbench, open **Operations → Target paths → Remap**. Review and confirm the absolute paths before saving. A stale mapping must be reviewed again. |
+| `effective --machine ID` | Select a machine and open **Operations → Effective config** to inspect the resolved skills, MCPs, adapter settings, and which layer supplied them. The browser response redacts recognized credentials. |
+| `plan`, `status`, `apply --digest DIGEST --force` | **Review & apply** shows the pending changes, warnings, conflicts, and digest. Confirm the reviewed plan. A conflicting plan requires a separate force confirmation, and the engine checks the reviewed digest again under its state lock. |
+| `rollback APPLICATION_ID` | In **Review & apply → Application history**, select an application and confirm rollback. The history includes interrupted operations that can be recovered. The engine refuses to overwrite later changes. The CLI has no force rollback option. |
+| `doctor`, `verify` | **Doctor** reports diagnostics and local proxy status. **Run native verify** in the local workbench reports verified, failed, and skipped targets. Hub owners can select a peer for Doctor diagnostics. |
+| `export FILE --include-machines=false`, `import FILE --overwrite` | **Export** includes machine scopes by default. Clear the checkbox for a shared-only bundle. **Import** accepts a file and requires confirmation before replacing existing paths. |
+| `vault status\|list\|set\|delete`, `auth MCP --adapter ID` | **Vault & auth** manages secret names and values and starts OAuth, including adapter-specific entries. Use `vault key` at the terminal for recovery key export. |
+| `hub invite [MACHINE]`, `hub peers`, `hub revoke MACHINE` | Use **Peers** in the running Hub UI. Direct SQLite access via `--db` and scripted remote administration via `--hub-url` remain CLI workflows. |
+| `join` and its label, token source, and transport flags | A running Hub issues invites in **Peers**. Use `join` on the joining machine to provide the token through stdin or the environment and establish the peer connection. |
+| `ui --open --host --port`, `serve` and its listener, database, and proxy flags | Launcher and server settings must be supplied before a browser can connect. `--store`, `--state-dir`, `--machine`, and `--config-dir` select the relevant paths and identity at launch. |
+| `daemon start\|stop\|status\|install\|uninstall --port --dry-run` | **Doctor** shows whether the local MCP proxy is running. Use the terminal for lifecycle actions and inspecting the generated service manifest. |
+| `exec MCP --adapter ID --trousse-managed` | Configure MCPs in the workbench and apply them to harnesses. Stdio execution takes place in the harness or in a terminal, and Trousse generates its managed wiring. |
+| `--json`, `help`, `--help`, `-h`, `version`, `--version`, `-v`, `-V` | Use the CLI for scripting output, command syntax, the version of the executable, and shell exit status. The UI displays operation results and errors in the active view. |
+
+Use the local workbench on the machine that owns target paths for refresh, remap, and native verification. To use reviewed force apply and application history from the Hub, update the peer's daemon to a release that supports those operations.

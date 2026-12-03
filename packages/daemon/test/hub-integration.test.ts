@@ -5,7 +5,7 @@ import path from "node:path";
 import { createHubRefreshLease } from "../src/daemon";
 import { TrousseDaemon } from "../src/daemon";
 import { createUiHandler } from "../src/ui-server";
-import { HubDatabase, HubPeerClient, startHubServer } from "@trousse/sync";
+import { HubDatabase, HubPeerClient, startHubServer, type PeerRpcMethod } from "@trousse/sync";
 import { makeVaultService, generateVaultKey } from "@trousse/proxy";
 import { ensureFreshToken } from "@trousse/proxy";
 import { Effect } from "effect";
@@ -25,15 +25,16 @@ describe("Hub mounted UI integration", () => {
 
   test("UI peer RPC routes accept daemon doctor results and reject malformed results for every method", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-ui-rpc-validation-")); const storeRoot = path.join(dir, "store"); let malformed = false;
-    const hub = { ownerAuthorized: () => true, invokePeerRpc: async (_id: string, method: "plan" | "apply" | "rollback" | "doctor") => ({ ok: true, result: malformed ? { ok: true } : method === "plan" ? { planDigest: "a".repeat(64), actions: [] } : method === "apply" ? { applicationId: "application", plan: { planDigest: "a".repeat(64), actions: [] } } : method === "rollback" ? { rolledBack: true } : { ok: true, findings: [] } }), broadcastStoreUpdated: async () => {}, subscribeEvents: () => () => {}, listPeers: () => [{ machine_id: "peer-one", label: "peer", revoked_at: null, last_seen_at: null, applied_revision: null, drift_summary_json: null, online: 1 }] };
+    const hub = { ownerAuthorized: () => true, invokePeerRpc: async (_id: string, method: PeerRpcMethod) => ({ ok: true, result: malformed ? { ok: true } : method === "plan" ? { planDigest: "a".repeat(64), actions: [] } : method === "apply" ? { applicationId: "application", plan: { planDigest: "a".repeat(64), actions: [] } } : method === "rollback" ? { rolledBack: true } : { ok: true, findings: [] } }), broadcastStoreUpdated: async () => {}, subscribeEvents: () => () => {}, listPeers: () => [{ machine_id: "peer-one", label: "peer", revoked_at: null, last_seen_at: null, applied_revision: null, drift_summary_json: null, online: 1 }] };
     const handler = createUiHandler({ storeRoot, stateDir: path.join(dir, "state"), mode: "hub", machineId: "host", hub }); const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => handler(request) ?? new Response("Not found"), websocket: { open() {}, message() {}, close() {} } }); const origin = `http://127.0.0.1:${server.port}`;
     try {
       const doctor = await fetch(`${origin}/api/doctor?machineId=peer-one`); expect(doctor.status).toBe(200); expect(await doctor.json()).toEqual({ diagnostics: [] });
       const requests = [
         () => fetch(`${origin}/api/plan`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-one" }) }),
-        () => fetch(`${origin}/api/apply`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-one", force: true }) }),
-        () => fetch(`${origin}/api/rollback`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-one", applicationId: "application" }) }),
+        () => fetch(`${origin}/api/apply`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-one", expectedPlanDigest: "a".repeat(64), force: true }) }),
+        () => fetch(`${origin}/api/rollback`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-one", applicationId: "a".repeat(12) }) }),
         () => fetch(`${origin}/api/doctor?machineId=peer-one`),
+        () => fetch(`${origin}/api/history?machineId=peer-one`),
       ];
       malformed = true; for (const request of requests) expect((await request()).status).toBe(502);
     } finally { server.stop(true); await rm(dir, { recursive: true, force: true }); }
@@ -162,11 +163,43 @@ describe("Hub mounted UI integration", () => {
     try {
       await daemon.start();
       for (let attempt = 0; attempt < 50 && !hub.db.peer("remote-one")?.online; attempt += 1) await new Promise(resolve => setTimeout(resolve, 20));
+      expect(await hub.invokePeerRpc("remote-one", "history")).toMatchObject({ ok: true, result: { applications: [] } });
       const result = await hub.invokePeerRpc("remote-one", "plan", {});
       expect(result).toHaveProperty("result.planDigest");
       const invalidApply = await hub.invokePeerRpc("remote-one", "apply", { force: "true" });
       expect(invalidApply).toMatchObject({ ok: false, error: expect.stringContaining("invalid_input:") });
+      const digest = (result as { result: { planDigest: string } }).result.planDigest;
+      const stale = await hub.invokePeerRpc("remote-one", "apply-reviewed", { expectedPlanDigest: "f".repeat(64) });
+      expect(stale).toMatchObject({ ok: false, error: expect.stringContaining("stale_plan:") });
+      const applied = await hub.invokePeerRpc("remote-one", "apply-reviewed", { expectedPlanDigest: digest });
+      expect(applied).toMatchObject({ ok: true, result: { plan: { planDigest: digest } } });
+      const { applicationId } = (applied as { result: { applicationId: string } }).result;
+      expect(await hub.invokePeerRpc("remote-one", "history")).toMatchObject({ ok: true, result: { applications: [{ id: applicationId, status: "applied" }] } });
+      expect(await hub.invokePeerRpc("remote-one", "rollback", { applicationId })).toMatchObject({ ok: true, result: { rolledBack: true } });
+      expect(await hub.invokePeerRpc("remote-one", "history")).toMatchObject({ ok: true, result: { applications: [{ id: applicationId, status: "rolled-back" }] } });
     } finally { await daemon.stop(); hub.close(); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
+  test("an older peer never receives an unguarded reviewed force apply", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-legacy-peer-"));
+    const hub = await startHubServer({ storeRoot: path.join(dir, "store"), dbPath: path.join(dir, "hub.sqlite"), hostname: "127.0.0.1", port: 0 });
+    const paired = hub.db.consumeInvite(hub.db.createInvite().token, "legacy-peer")!;
+    let mutations = 0;
+    const client = new HubPeerClient({
+      hubUrl: `http://127.0.0.1:${hub.server.port}`, machineId: "legacy-peer" as never, token: paired.bearerToken, cachePath: path.join(dir, "cache"),
+      onRpc: {
+        plan: async () => ({ planDigest: "a".repeat(64), actions: [] }),
+        apply: async () => { mutations++; return {}; },
+        "apply-reviewed": async () => { mutations++; return {}; },
+      },
+    });
+    try {
+      client.start();
+      for (let attempt = 0; attempt < 50 && !hub.db.peer("legacy-peer")?.online; attempt += 1) await new Promise(resolve => setTimeout(resolve, 20));
+      await expect(hub.invokePeerRpc("legacy-peer", "apply-reviewed", { expectedPlanDigest: "a".repeat(64) })).rejects.toMatchObject({ code: "peer_upgrade_required" });
+      expect(mutations).toBe(0);
+      expect(await hub.invokePeerRpc("legacy-peer", "plan")).toMatchObject({ ok: true });
+    } finally { await client.stop(); hub.close(); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 
   test("delivers a browser OAuth token to a connected peer without a manual pull", async () => {

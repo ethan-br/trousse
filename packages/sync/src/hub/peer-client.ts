@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import { Effect } from "effect";
 import { atomicWriteFile, computeStoreRevision, containRoot, isPortableRelativePath, MachineId } from "@trousse/core";
 import { type SyncBackendShape, decodeSnapshot } from "../backend";
-import { decodeHubMessage } from "./protocol";
+import { type PeerRpcMethod, decodeHubMessage } from "./protocol";
 import { withVaultLock } from "@trousse/proxy";
 
 export interface JoinHubOptions { readonly hubUrl: string; readonly inviteToken: string; readonly machineId: MachineId; readonly label?: string; }
@@ -41,7 +41,7 @@ export const joinHub = async (options: JoinHubOptions): Promise<HubCredentials> 
 export interface HubPeerClientOptions extends HubCredentials {
   readonly cachePath: string;
   readonly heartbeatMs?: number;
-  readonly onRpc?: Partial<Record<"plan" | "apply" | "rollback" | "doctor", (input: unknown) => Promise<unknown>>>;
+  readonly onRpc?: Partial<Record<PeerRpcMethod, (input: unknown) => Promise<unknown>>>;
   readonly onStoreUpdated?: (revision: string) => void;
 }
 export class HubPeerClient {

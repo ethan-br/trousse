@@ -16,6 +16,7 @@ describe("local UI server", () => {
       const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
       const inventoryResponse = await fetch(`${origin}/api/inventory`, { headers: { cookie } }); const inventory = await inventoryResponse.json() as { revision: string; scopes: { shared: unknown } };
       const printed = JSON.stringify(inventory); expect(printed).not.toContain("inline-secret"); expect(printed).not.toContain("env-secret"); expect(printed).not.toContain("argv-secret"); expect(printed).not.toContain("url-secret"); expect(printed).not.toContain("override-secret"); expect(printed).not.toContain("abcdefghijklmno"); expect(printed).not.toContain("resource-secret"); expect(printed).toContain("<redacted>"); expect(printed).toContain("safe");
+      const effectiveResponse = await fetch(`${origin}/api/effective`, { headers: { cookie } }); const effectiveText = await effectiveResponse.text(); expect(effectiveResponse.status).toBe(200); expect(effectiveText).not.toContain("inline-secret"); expect(effectiveText).not.toContain("env-secret"); expect(effectiveText).not.toContain("argv-secret"); expect(effectiveText).not.toContain("url-secret"); expect(effectiveText).not.toContain("override-secret"); expect(effectiveText).not.toContain("resource-secret"); expect(effectiveText).toContain("sources");
       const update = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: inventory.scopes.shared, expectedRevision: inventory.revision }) }); if (update.status !== 200) throw new Error(`redacted round-trip failed (${update.status}): ${await update.text()}`); expect(update.status).toBe(200);
       const stored = await readFile(manifestPath, "utf8"); expect(stored).toContain("inline-secret"); expect(stored).toContain("env-secret");
       expect(stored).toContain("argv-secret"); expect(stored).toContain("url-secret"); expect(stored).toContain("override-secret"); expect(stored).toContain("abcdefghijklmno"); expect(stored).toContain("resource-secret"); expect(stored).toContain("abc");
@@ -61,6 +62,68 @@ describe("local UI server", () => {
       expect(await computeStoreRevision(path.join(dir, "store"), "test")).not.toBe("empty");
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
+
+  test("serves effective config and safely remaps an existing local target", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-targets-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state"); const configDir = path.join(dir, "home");
+    const oldConfig = path.join(dir, "old", "config.toml"); const oldSkills = path.join(dir, "old", "skills"); const nextConfig = path.join(dir, "new", "config.toml");
+    await mkdir(stateDir, { recursive: true }); await mkdir(configDir, { recursive: true }); await writeFile(path.join(configDir, ".claude.json"), "{}");
+    await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "test", sync: { mode: "folder", storePath: storeRoot }, targets: { codex: { adapter: "codex", config: oldConfig, skills: oldSkills } } }));
+    await mkdir(path.join(storeRoot, "shared"), { recursive: true }); await writeFile(path.join(storeRoot, "shared", "config.json"), JSON.stringify({ skills: { example: { enabled: true } } }));
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", configDir, port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const expectedMapping = { adapter: "codex", config: oldConfig, skills: oldSkills };
+      const denied = await fetch(`${origin}/api/targets/codex`, { method: "PUT", headers: { cookie, origin, "content-type": "application/json" }, body: JSON.stringify({ config: nextConfig, expectedMapping }) }); expect(denied.status).toBe(403);
+      const invalid = await fetch(`${origin}/api/targets/codex`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ config: "relative/config.toml", expectedMapping }) }); expect(invalid.status).toBe(400);
+      const remapped = await fetch(`${origin}/api/targets/codex`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ config: nextConfig, expectedMapping }) }); expect(remapped.status).toBe(200); expect(await remapped.json()).toMatchObject({ targetId: "codex", remapped: true });
+      const stale = await fetch(`${origin}/api/targets/codex`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ skills: path.join(dir, "stale"), expectedMapping }) });
+      expect(stale.status).toBe(409);
+      const saved = JSON.parse(await readFile(path.join(stateDir, "machine.json"), "utf8")) as { targets: Record<string, { adapter: string; config: string; skills: string }> };
+      expect(saved.targets.codex).toEqual({ adapter: "codex", config: nextConfig, skills: oldSkills });
+      const refreshed = await fetch(`${origin}/api/targets/refresh`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" }); expect(refreshed.status).toBe(200); expect(await refreshed.json()).toMatchObject({ added: [{ id: "claude-code", config: path.join(configDir, ".claude.json") }] });
+      const afterRefresh = JSON.parse(await readFile(path.join(stateDir, "machine.json"), "utf8")) as { targets: Record<string, { adapter: string; config: string; skills: string }> };
+      expect(afterRefresh.targets.codex).toEqual(saved.targets.codex);
+      expect(afterRefresh.targets["claude-code"]?.config).toBe(path.join(configDir, ".claude.json"));
+      await mkdir(path.join(storeRoot, "machines", "test"), { recursive: true }); await writeFile(path.join(storeRoot, "machines", "test", "config.json"), JSON.stringify({ mcps: { hidden: { url: "https://example.test/mcp?token=effective-secret" } } }));
+      const effective = await fetch(`${origin}/api/effective?machineId=other`, { headers: { cookie } }); expect(effective.status).toBe(400);
+      const bundle = await fetch(`${origin}/api/bundle/export?includeMachines=false`, { headers: { cookie } }); const document = await bundle.json() as { files: { path: string }[] };
+      expect(document.files.some(file => file.path.startsWith("machines/"))).toBe(false); expect(document.files.some(file => file.path.startsWith("shared/"))).toBe(true);
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
+  test("local force apply requires a current digest and history reflects rollback", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-history-"));
+    const storeRoot = path.join(dir, "store");
+    const stateDir = path.join(dir, "state");
+    const configDir = path.join(dir, "home");
+    await mkdir(configDir);
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", configDir, port: 0 });
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`);
+      const { csrfToken } = await authResponse.json() as { csrfToken: string };
+      const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const post = (route: string, body: unknown) => fetch(`${origin}/api/${route}`, {
+        method: "POST", headers: { cookie, origin, "x-csrf-token": csrfToken, "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      const plan = await post("plan", {});
+      expect(plan.status).toBe(200);
+      const { planDigest } = await plan.json() as { planDigest: string };
+      expect((await post("apply", { force: true })).status).toBe(400);
+      expect((await post("apply", { force: true, expectedPlanDigest: "f".repeat(64) })).status).toBe(409);
+      expect((await post("apply", { machineId: "wrong", force: true, expectedPlanDigest: planDigest })).status).toBe(400);
+      const applied = await post("apply", { force: true, expectedPlanDigest: planDigest });
+      expect(applied.status).toBe(200);
+      const { id } = await applied.json() as { id: string };
+      const history = async () => (await fetch(`${origin}/api/history`, { headers: { cookie } })).json();
+      expect(await history()).toMatchObject({ applications: [{ id, canRollback: true, status: "applied" }] });
+      expect((await post("rollback", { applicationId: id, machineId: "wrong" })).status).toBe(400);
+      expect((await post("rollback", { applicationId: id })).status).toBe(200);
+      expect(await history()).toMatchObject({ applications: [{ id, canRollback: false, status: "rolled-back" }] });
+      const verify = await post("verify", {});
+      expect(await verify.json()).toMatchObject({ ok: true, results: [] });
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  });
 
   test("saves and reloads a skill from its configured custom path", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-custom-skill-")); const storeRoot = path.join(dir, "store");

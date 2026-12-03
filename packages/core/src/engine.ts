@@ -573,6 +573,35 @@ const loadSnapshot = async (filePath: string): Promise<PathSnapshot | null> => {
   return value as PathSnapshot;
 };
 
+export const listApplications = async (ctx: EngineContext) => withStateLock(ctx.stateDir, async () => {
+  const directory = path.join(ctx.stateDir, "backups");
+  const guard = await containRoot(ctx.stateDir);
+  await guard.assertContained(directory);
+  let names: string[];
+  try { names = await fs.readdir(directory); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const applications = [];
+  for (const name of names) {
+    if (!/^[a-f0-9-]{8,64}\.json$/.test(name)) continue;
+    const file = path.join(directory, name);
+    try {
+      await guard.assertContained(file);
+      const journal = parseJournal(file, await readJson(file));
+      if (!["prepared", "applied", "rolling-back", "rolled-back"].includes(journal.status)) continue;
+      applications.push({
+        id: journal.applicationId,
+        appliedAt: journal.createdAt,
+        status: journal.status,
+        canRollback: journal.status !== "rolled-back",
+      });
+    } catch { /* An unreadable journal cannot be used for rollback. */ }
+  }
+  return applications.sort((a, b) => b.appliedAt.localeCompare(a.appliedAt) || b.id.localeCompare(a.id));
+});
+
 export const rollbackApplication = async (ctx: EngineContext, applicationId: string): Promise<void> => {
   if (!/^[a-f0-9-]{8,64}$/.test(applicationId)) throw new ValidationError({ message: "invalid application id" });
   await withStateLock(ctx.stateDir, async () => {
@@ -850,7 +879,7 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
   });
 };
 
-export const remapTarget = async (ctx: EngineContext, targetId: string, nextPaths: { readonly config?: string; readonly skills?: string }): Promise<void> => {
+export const remapTarget = async (ctx: EngineContext, targetId: string, nextPaths: { readonly config?: string; readonly skills?: string }, expectedMapping?: Pick<AdapterTarget, "config" | "skills" | "adapter">): Promise<void> => {
   if (!safeId(targetId)) throw new ValidationError({ message: "invalid target id" });
   await withStateLock(ctx.stateDir, async () => {
     await assertNoInterruptedJournals(ctx);
@@ -862,6 +891,9 @@ export const remapTarget = async (ctx: EngineContext, targetId: string, nextPath
     const decoded = decodeMachineLocalConfig(raw);
     const currentMapping = decoded.targets[targetId];
     if (!currentMapping) throw new ValidationError({ message: `unknown target ${targetId}` });
+    if (expectedMapping && (expectedMapping.config !== currentMapping.config || expectedMapping.skills !== currentMapping.skills || expectedMapping.adapter !== currentMapping.adapter)) {
+      throw new ConflictError({ message: "Target mapping changed. Refresh the paths and review the remap again.", conflicts: [targetId] });
+    }
     const updated = { ...currentMapping, ...nextPaths };
     const updatedConfig = { ...decoded, targets: { ...decoded.targets, [targetId]: updated } };
     decodeMachineLocalConfig(updatedConfig);
