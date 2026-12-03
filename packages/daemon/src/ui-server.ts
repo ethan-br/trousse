@@ -5,7 +5,7 @@ import { Effect } from "effect";
 import {
   ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
   ADAPTER_REGISTRY, adoptItems, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
-  resolveScope, validateSkillFrontmatter, isPortableRelativePath,
+  resolveScope, validateSkillFrontmatter, isPortableRelativePath, normalizeMachineDisplayName,
 } from "@trousse/core";
 import type { AdapterId, EngineContext, McpConfig, ScopeManifest, PathSnapshot } from "@trousse/core";
 import { authorizeOAuth, ensureVaultKey, makeLiveKeychain, makeVaultService, oauthTokenId, withFileLock, type VaultApi } from "@trousse/proxy";
@@ -159,11 +159,6 @@ const preserveRedacted = (next: unknown, previous: unknown): unknown => {
 };
 const scopePath = (store: string, scope: string) => path.join(store, scope === "shared" ? "shared" : `machines/${scope.slice(8)}`);
 const readJson = async (file: string, fallback: unknown = {}) => { try { return JSON.parse(await fs.readFile(file, "utf8")) as unknown; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return fallback; throw e; } };
-const cleanDisplayName = (value: unknown): string | undefined => {
-  if (typeof value !== "string") return undefined;
-  const name = value.trim();
-  return name.length > 0 && name.length <= 128 && !/[\u0000-\u001f\u007f]/.test(name) ? name : undefined;
-};
 // Keep the label beside the manifest so older clients can read the same scope.
 const machineNamePath = (scopeDir: string): string => path.join(scopeDir, "machine-name.json");
 const folderMachineScopes = async (storeRoot: string, localMachine: string) => {
@@ -179,7 +174,7 @@ const folderMachineScopes = async (storeRoot: string, localMachine: string) => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   const scopes: { id: string; name: string; manifest: ScopeManifest }[] = [];
-  for (const id of ids) {
+  for (const id of [...ids].sort()) {
     const scopeDir = path.join(root, id);
     const configFile = path.join(scopeDir, "config.json");
     const nameFile = machineNamePath(scopeDir);
@@ -190,7 +185,7 @@ const folderMachineScopes = async (storeRoot: string, localMachine: string) => {
       throw error;
     });
     const displayName = metadata && typeof metadata === "object" && "displayName" in metadata
-      ? cleanDisplayName(metadata.displayName)
+      ? normalizeMachineDisplayName(metadata.displayName)
       : undefined;
     scopes.push({ id, name: displayName ?? id, manifest: decodeUiManifest(await readJson(configFile)) });
   }
@@ -393,7 +388,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       if (options.mode === "hub") return json({ code: "machine_scope_not_supported", message: "Pair a physical machine to create its Hub scope" }, 409);
       const body = ((await request.json().catch(() => null)) ?? {}) as { id?: unknown; displayName?: unknown; expectedRevision?: unknown };
       const id = typeof body.id === "string" ? body.id.trim() : "";
-      const displayName = cleanDisplayName(body.displayName);
+      const displayName = normalizeMachineDisplayName(body.displayName);
       if (!ID_PATTERN.test(id) || !displayName || typeof body.expectedRevision !== "string") return json({ code: "invalid_machine_scope", message: "Enter a valid machine ID and display name" }, 400);
       if (id === machineId) return json({ code: "machine_already_registered", message: "This ID is already the local machine registration" }, 409);
       const scopeDir = scopePath(options.storeRoot, `machine:${id}`);
@@ -415,7 +410,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       if (options.mode === "hub") return json({ code: "machine_scope_not_supported", message: "Hub machine names are managed with their peer registration" }, 409);
       const id = machineNameMatch[1]!;
       const body = ((await request.json().catch(() => null)) ?? {}) as { displayName?: unknown; expectedRevision?: unknown };
-      const displayName = cleanDisplayName(body.displayName);
+      const displayName = normalizeMachineDisplayName(body.displayName);
       if (!ID_PATTERN.test(id) || !displayName || typeof body.expectedRevision !== "string") return json({ code: "invalid_machine_name", message: "Enter a valid display name" }, 400);
       const scopeDir = scopePath(options.storeRoot, `machine:${id}`);
       const file = machineNamePath(scopeDir);
@@ -453,7 +448,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       if (options.mode !== "hub" || peerIds.length === 0) effective[machineId] = { skills: Object.fromEntries(Object.entries(scope.skills).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }>, mcps: Object.fromEntries(Object.entries(scope.mcps).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }> };
       const doctor = await runDoctor(context).catch(() => ({ findings: [] }));
       const diagnostics = doctor.findings;
-      const machines = options.mode === "hub" ? peers.filter(peer => peer.revoked_at === null).map(peer => ({ id: peer.machine_id, name: peer.label, kind: "peer" as const, online: peer.online === 1, drifted: Boolean(peer.drift_summary_json), ...(peer.last_seen_at ? { lastSeen: peer.last_seen_at } : {}) })) : folderScopes.map(({ id, name }) => ({ id, name, kind: id === machineId ? "local" as const : "scope" as const, online: id === machineId, drifted: false }));
+      const machines = options.mode === "hub" ? peers.filter(peer => peer.revoked_at === null).map(peer => ({ id: peer.machine_id, name: normalizeMachineDisplayName(peer.label) ?? peer.machine_id, kind: "peer" as const, online: peer.online === 1, drifted: Boolean(peer.drift_summary_json), ...(peer.last_seen_at ? { lastSeen: peer.last_seen_at } : {}) })) : folderScopes.map(({ id, name }) => ({ id, name, kind: id === machineId ? "local" as const : "scope" as const, online: id === machineId, drifted: false }));
       const localMachine = options.mode === "hub" ? peerIds[0] ?? machineId : machineId;
       const machineOnboardingNeeded = Object.values(machineManifests).every(m => !Object.keys(m.skills ?? {}).length && !Object.keys(m.mcps ?? {}).length);
       return json({ mode: options.mode === "hub" ? "hub" : "folder", localMachine, revision: rev, vaultRevision: vault?.revision ?? "empty", vaultUnlocked: Boolean(vault), machines, scopes: { shared: sanitizeManifestForClient(sharedManifest), machines: sanitizeManifestForClient(machineManifests) }, effective, targets: Object.fromEntries(targets.map(t => [t.id, t])), doctorSummary: { errors: diagnostics.filter(x => x.level === "error").length, warnings: diagnostics.filter(x => x.level === "warning").length }, onboardingNeeded: !(Object.keys(sharedManifest.skills ?? {}).length || Object.keys(sharedManifest.mcps ?? {}).length) && machineOnboardingNeeded });

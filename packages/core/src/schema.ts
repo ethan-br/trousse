@@ -8,6 +8,12 @@ import { ValidationError } from "./errors";
 /** Lowercase item, machine and target identifiers. */
 export const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
+export const normalizeMachineDisplayName = (value: unknown): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const name = value.trim();
+  return name.length > 0 && name.length <= 128 && !/[\u0000-\u001f\u007f]/.test(name) ? name : undefined;
+};
+
 /** Portable environment variable names (POSIX + Windows shell safe). */
 export const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 

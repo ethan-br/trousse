@@ -69,6 +69,7 @@ describe("local UI server", () => {
     const manifestBytes = '{ "skills": {}, "mcps": {} }\n';
     await mkdir(localScope, { recursive: true });
     await writeFile(localManifest, manifestBytes);
+    await mkdir(path.join(storeRoot, "machines", "z-existing"), { recursive: true });
     const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "default", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
     try {
       const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
@@ -86,6 +87,7 @@ describe("local UI server", () => {
       const added = await fetch(`${origin}/api/machines`, { method: "POST", headers, body: JSON.stringify({ id: "scope-laptop", displayName: "Studio laptop", expectedRevision: namedInventory.revision }) });
       expect(added.status).toBe(200);
       const withScope = await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as typeof inventory;
+      expect(withScope.machines.map(machine => machine.id)).toEqual(["default", "scope-laptop", "z-existing"]);
       expect(withScope.machines.find(machine => machine.id === "scope-laptop")).toEqual({ id: "scope-laptop", name: "Studio laptop", kind: "scope", online: false, drifted: false });
       expect(withScope.scopes.machines["scope-laptop"]).toEqual({});
       expect((await fetch(`${origin}/api/plan`, { method: "POST", headers, body: JSON.stringify({ machineId: "scope-laptop" }) })).status).toBe(409);
