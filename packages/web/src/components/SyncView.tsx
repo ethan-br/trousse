@@ -23,6 +23,7 @@ export function SyncView() {
       const current = await api.sync.overview(); setOverview(current);
       setStorePath(current.mode === "folder" ? current.storePath ?? "" : current.folderPath ?? "");
       setMachineId(current.machineId ?? "");
+      setAllowInsecureRemote(current.allowInsecureRemote === true);
       if (current.mode === "hub") setHubUrl(current.hubUrl ?? "");
     } catch (cause) { setError(errorMessage(cause)); }
     finally { setLoading(false); }
@@ -44,7 +45,7 @@ export function SyncView() {
     try {
       const changedIdentity = machineId !== overview?.machineId;
       const updated = await api.sync.joinHub({ hubUrl: hubUrl.trim(), inviteToken, machineId: machineId.trim(), ...(machineName.trim() ? { label: machineName.trim() } : {}), allowInsecureRemote });
-      setOverview(updated); setMachineId(updated.machineId ?? machineId); setHubUrl(updated.hubUrl ?? hubUrl); setStorePath(updated.folderPath ?? ""); setInviteToken(""); setMachineName(""); setConfirmIdentityChange(false);
+      setOverview(updated); setMachineId(updated.machineId ?? machineId); setHubUrl(updated.hubUrl ?? hubUrl); setStorePath(updated.folderPath ?? ""); setInviteToken(""); setMachineName(""); setConfirmIdentityChange(false); setAllowInsecureRemote(updated.allowInsecureRemote === true);
       setMessage(isHubPeer ? "Peer credential updated. Start or restart the daemon to use it." : changedIdentity ? `Joined Hub as ${updated.machineId}. Restart Trousse to apply this Hub machine ID.` : "Hub connection saved. Restart Trousse to use the separate Hub cache.");
     } catch (cause) { setError(errorMessage(cause)); }
     finally { setBusy(false); }

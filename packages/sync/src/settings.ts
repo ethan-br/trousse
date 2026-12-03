@@ -33,6 +33,11 @@ const readJsonIfPresent = async (file: string): Promise<unknown | undefined> => 
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 };
 
+const readBytesIfPresent = async (file: string): Promise<Buffer | undefined> => {
+  try { return await fs.readFile(file); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+};
+
 export const readMachineSyncConfig = async (stateDir: string): Promise<MachineLocalConfig | undefined> => {
   const machineFile = path.join(stateDir, machineFileName);
   await (await containRoot(stateDir)).assertContained(machineFile);
@@ -84,6 +89,18 @@ const assertPathsDisjoint = async (firstPath: string, secondPath: string, messag
   if (isSameOrDescendant(first, second) || isSameOrDescendant(second, first)) throw new Error(message);
 };
 
+/** Saved Hub cache path, or undefined when Hub mode is missing or the cache is the Folder store. */
+export const dedicatedHubCachePath = async (sync: SyncModeConfig | undefined): Promise<string | undefined> => {
+  if (sync?.mode !== "hub" || sync.cachePath.trim() === "") return undefined;
+  let cache: string;
+  try { cache = await validateStorePath(sync.cachePath); }
+  catch { return undefined; }
+  const folder = sync.folderPath !== undefined && sync.folderPath.trim() !== "" ? sync.folderPath : defaultFolderStorePath();
+  try { await assertPathsDisjoint(cache, path.resolve(folder), "Hub cache must be separate from the Folder store"); }
+  catch { return undefined; }
+  return cache;
+};
+
 const chooseCachePath = async (stateDir: string, folderPath: string, requested?: string): Promise<string> => {
   if (requested !== undefined) {
     const resolved = await validateStorePath(requested);
@@ -125,7 +142,7 @@ export interface ConfigureHubSyncOptions {
   readonly initialTargets?: MachineLocalConfig["targets"];
 }
 
-/** Joins first, then commits owner-only peer credentials and local mode settings. */
+/** Joins first, then saves Hub mode and its cache path before peer credentials. */
 export const configureHubSync = async (options: ConfigureHubSyncOptions): Promise<{ mode: "hub"; hubUrl: string; machineId: string; cachePath: string; folderPath: string }> => {
   const hubUrl = validateHubUrl(options.hubUrl, options.allowInsecureRemote);
   if (typeof options.inviteToken !== "string" || options.inviteToken.trim() === "" || options.inviteToken.length > 1024 || /[\u0000-\u0020\u007f]/.test(options.inviteToken)) throw new Error("Invite token is required, must be 1024 characters or fewer, and must not contain whitespace");
@@ -147,9 +164,12 @@ export const configureHubSync = async (options: ConfigureHubSyncOptions): Promis
     const cachePath = previousHub ? await validateStorePath(previousHub.cachePath) : await chooseCachePath(options.stateDir, folderPath, options.cachePath);
     await assertPathsDisjoint(cachePath, folderPath, "Hub cache must be separate from the Folder store; choose a different cache path");
     const credentialsFile = path.join(options.stateDir, credentialFileName);
+    const machinePath = path.join(options.stateDir, machineFileName);
     await (await containRoot(options.stateDir)).assertContained(credentialsFile);
-    const previousCredentials = await readJsonIfPresent(credentialsFile);
-    const hadPreviousCredentials = previousCredentials !== undefined;
+    await (await containRoot(options.stateDir)).assertContained(machinePath);
+    const previousCredentialBytes = await readBytesIfPresent(credentialsFile);
+    if (previousCredentialBytes !== undefined) JSON.parse(previousCredentialBytes.toString("utf8"));
+    const previousMachineBytes = await readBytesIfPresent(machinePath);
     const credentials = await joinHub({ hubUrl: options.hubUrl, inviteToken: options.inviteToken, machineId: machine.machine, label: label || undefined, allowInsecureRemote: options.allowInsecureRemote });
     const config: MachineLocalConfig = { ...machine, sync: {
       mode: "hub", hubUrl: credentials.hubUrl, allowInsecureRemote: options.allowInsecureRemote === true, pairingId: randomUUID(),
@@ -158,11 +178,18 @@ export const configureHubSync = async (options: ConfigureHubSyncOptions): Promis
     try {
       if (!previousHub && !(await cachePathIsEmpty(cachePath))) throw new Error("Hub cache path became non-empty while joining; its existing files were left untouched");
       await fs.mkdir(cachePath, { recursive: true, mode: 0o700 });
-      await atomicWriteFile(credentialsFile, canonicalJsonString(credentials), 0o600);
+      // machine.json names the cache before credentials exist. A crash in between
+      // leaves Hub mode with no credentials, which daemon start refuses, instead
+      // of a credential file that would treat the Folder store as the cache.
       await writeMachineConfig(options.stateDir, config);
+      await atomicWriteFile(credentialsFile, canonicalJsonString(credentials), 0o600);
     } catch (error) {
       try {
-        if (hadPreviousCredentials) await atomicWriteFile(credentialsFile, canonicalJsonString(previousCredentials), 0o600);
+        if (previousMachineBytes !== undefined) await atomicWriteFile(machinePath, previousMachineBytes, 0o600);
+        else await fs.rm(machinePath, { force: true });
+      } catch { /* Preserve the original write error. Daemon start still refuses a Folder store cache. */ }
+      try {
+        if (previousCredentialBytes !== undefined) await atomicWriteFile(credentialsFile, previousCredentialBytes, 0o600);
         else await fs.rm(credentialsFile, { force: true });
       } catch { /* Preserve the original write error; the credentials file remains private. */ }
       throw new Error(`Hub accepted the join, but local settings could not be saved: ${error instanceof Error ? error.message : String(error)}. Create a new invite and retry after fixing the local state directory.`);
@@ -270,6 +297,7 @@ export interface SyncOverview extends SyncRuntimeStatus {
   readonly folderPath?: string;
   readonly credentialsStored: boolean;
   readonly credentialsFilePresent: boolean;
+  readonly allowInsecureRemote?: boolean;
 }
 
 export const getSyncOverview = async (stateDir: string, fallback: { readonly machineId: string; readonly storePath: string }): Promise<SyncOverview> => {
@@ -296,5 +324,5 @@ export const getSyncOverview = async (stateDir: string, fallback: { readonly mac
   }
   const runtime = await getSyncRuntimeStatus(stateDir, machineId, sync);
   if (sync.mode === "folder") return { mode: "folder", machineId, storePath: sync.storePath, credentialsStored: false, credentialsFilePresent, ...runtime };
-  return { mode: "hub", machineId, cachePath: sync.cachePath, hubUrl: sync.hubUrl, folderPath: sync.folderPath ?? defaultFolderStorePath(), credentialsStored, credentialsFilePresent, ...runtime };
+  return { mode: "hub", machineId, cachePath: sync.cachePath, hubUrl: sync.hubUrl, folderPath: sync.folderPath ?? defaultFolderStorePath(), credentialsStored, credentialsFilePresent, ...runtime, allowInsecureRemote: sync.allowInsecureRemote === true };
 };

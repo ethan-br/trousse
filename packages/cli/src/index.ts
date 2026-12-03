@@ -12,7 +12,7 @@ import {
 } from "@trousse/core";
 import { TrousseDaemon, createUiHandler, generateServiceManifest, protectWindowsState, recoverPendingUiTransactions, startLocalUiServer } from "@trousse/daemon";
 import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService, oauthTokenId } from "@trousse/proxy";
-import { HubDatabase, configureFolderSync, configureHubSync, defaultFolderStorePath, getSyncOverview, readMachineSyncConfig, startHubServer, validateFolderStorePath, type HubFallbackContext } from "@trousse/sync";
+import { HubDatabase, configureFolderSync, configureHubSync, dedicatedHubCachePath, defaultFolderStorePath, getSyncOverview, readMachineSyncConfig, startHubServer, validateFolderStorePath, type HubFallbackContext } from "@trousse/sync";
 
 interface Args { readonly command: string; readonly positional: readonly string[]; readonly options: Readonly<Record<string, string | boolean>>; }
 
@@ -172,6 +172,17 @@ const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => 
 };
 
 const homeDir = (): string => process.env.HOME ?? process.env.USERPROFILE ?? process.cwd();
+const hubCredentialsFileExists = async (dir: string): Promise<boolean> => {
+  const credentialsPath = path.join(dir, "hub-credentials.json");
+  try {
+    await (await containRoot(dir)).assertContained(credentialsPath);
+    await fs.lstat(credentialsPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+};
 const defaults = (args: Args) => ({
   storeRoot: path.resolve(value(args, "store", path.join(homeDir(), ".trousse", "store"))),
   stateDir: path.resolve(value(args, "state-dir", path.join(homeDir(), ".trousse", "state"))),
@@ -259,6 +270,16 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
         (storeRoot !== path.resolve(sync.cachePath) || machineId !== savedMachine?.machine)) {
       throw new CliArgumentError("This machine is joined to a Hub. Start or reinstall the daemon without --store or --machine so it uses the saved Hub cache and machine ID.");
     }
+    let hubCachePath: string | undefined;
+    if (action === "start" || action === "install") {
+      if (sync?.mode === "hub") {
+        hubCachePath = await dedicatedHubCachePath(sync);
+        if (!hubCachePath) throw new CliArgumentError("Local Hub settings are incomplete. The Hub cache must be separate from the Folder store. Join the Hub again before starting or installing the daemon.");
+      } else if (await hubCredentialsFileExists(stateDir)) {
+        // Credentials alone have no cache path. Do not treat the Folder store as a Hub cache.
+        throw new CliArgumentError("Local Hub settings are incomplete. Join the Hub again before starting or installing the daemon.");
+      }
+    }
     if ((action === "start" || action === "install") && sync?.mode !== "hub") await validateFolderStorePath(storeRoot, stateDir);
     const explicitPort = typeof args.options.port === "string";
     const daemonPort = explicitPort ? port : (await readProxyEndpoint(stateDir))?.port ?? DEFAULT_PROXY_PORT;
@@ -272,29 +293,26 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     if (action === "install") { if (args.options["dry-run"] === true) { print(args, { command, manifest: manifest.contents }); return true; } await fs.mkdir(path.dirname(manifest.path), { recursive: true }); await atomicWriteFile(manifest.path, manifest.contents, 0o600); for (const cmd of manifest.installCommands) await runServiceCommand(cmd); print(args, { installed: manifest.path }); return true; }
     if (action === "uninstall") { for (const cmd of manifest.uninstallCommands) await runServiceCommand(cmd).catch(() => undefined); await fs.rm(manifest.path, { force: true }); print(args, { uninstalled: true }); return true; }
     if (action !== "start") throw new CliArgumentError("daemon expects start, stop, status, install, or uninstall");
-    let storedCredentials: { hubUrl?: string; machineId?: string; token?: string } | undefined;
-    if (!sync || sync.mode === "hub") {
+    if (sync?.mode === "hub" && !hubCachePath) throw new CliArgumentError("Local Hub settings are incomplete. The Hub cache must be separate from the Folder store. Join the Hub again before starting or installing the daemon.");
+    let credentials: { hubUrl: string; machineId: string; token: string } | undefined;
+    if (sync?.mode === "hub" && hubCachePath) {
       const credentialsPath = path.join(stateDir, "hub-credentials.json");
       await (await containRoot(stateDir)).assertContained(credentialsPath);
-      storedCredentials = await readJsonIfPresent(credentialsPath) as typeof storedCredentials;
-      if (!savedMachine && typeof args.options.machine !== "string" && storedCredentials?.machineId && ID_PATTERN.test(storedCredentials.machineId)) machineId = storedCredentials.machineId;
+      const storedCredentials = await readJsonIfPresent(credentialsPath) as { hubUrl?: string; machineId?: string; token?: string } | undefined;
+      credentials = storedCredentials?.hubUrl === sync.hubUrl && storedCredentials.machineId === machineId && typeof storedCredentials.token === "string"
+        ? { hubUrl: storedCredentials.hubUrl, machineId, token: storedCredentials.token }
+        : sync.machineToken ? { hubUrl: sync.hubUrl, machineId, token: sync.machineToken } : undefined;
+      if (!credentials) throw new CliArgumentError("Hub mode has no valid saved peer credentials. Join the same Hub again with a fresh invite.");
     }
-    const credentials = sync?.mode === "hub"
-      ? storedCredentials?.hubUrl === sync.hubUrl && storedCredentials.machineId === machineId && typeof storedCredentials.token === "string"
-        ? { hubUrl: storedCredentials.hubUrl, machineId, token: storedCredentials.token }
-        : sync.machineToken ? { hubUrl: sync.hubUrl, machineId, token: sync.machineToken } : undefined
-      : savedMachine === undefined && storedCredentials?.hubUrl && storedCredentials.machineId === machineId && typeof storedCredentials.token === "string"
-        ? { hubUrl: storedCredentials.hubUrl, machineId, token: storedCredentials.token }
-        : undefined;
-    if (sync?.mode === "hub" && !credentials) throw new CliArgumentError("Hub mode has no valid saved peer credentials. Join the same Hub again with a fresh invite.");
-    const vault = await vaultAccess(storeRoot, stateDir);
-    const loadScope = () => resolveScope(storeRoot, machineId);
-    const daemonSyncConfig = credentials
-      ? { ...sync, mode: "hub" as const, hubUrl: credentials.hubUrl, cachePath: storeRoot }
+    const daemonRoot = sync?.mode === "hub" && hubCachePath ? hubCachePath : storeRoot;
+    const vault = await vaultAccess(daemonRoot, stateDir);
+    const loadScope = () => resolveScope(daemonRoot, machineId);
+    const daemonSyncConfig = sync?.mode === "hub" && hubCachePath && credentials
+      ? { ...sync, hubUrl: credentials.hubUrl, cachePath: hubCachePath }
       : { mode: "folder" as const, storePath: storeRoot };
-    // Older CLI joins required an explicit opt-in for remote HTTP but did not save it.
-    const allowInsecureRemote = sync?.mode === "hub" ? sync.allowInsecureRemote ?? sync.folderPath === undefined : !savedMachine;
-    const daemon = new TrousseDaemon({ stateDir, machineId, mcps: async () => { const scope = await loadScope(); return Object.fromEntries(Object.entries(scope.mcps).filter(([, item]) => item.enabled).map(([id, item]) => [id, item.config])); }, resolveMcp: async (id, adapterId) => { const item = (await loadScope()).mcps[id]; if (!item?.enabled) return undefined; if (adapterId && (ADAPTER_IDS as readonly string[]).includes(adapterId)) { const spec = item.specs[adapterId as AdapterId]; if (spec) return spec; } return item.config; }, vault: vault.api, proxyPort: daemonPort, syncConfig: daemonSyncConfig, hub: credentials ? { ...credentials, cachePath: storeRoot, allowInsecureRemote } : undefined });
+    // Older Hub joins required an explicit opt-in for remote HTTP but did not save it. A credential file alone does not.
+    const allowInsecureRemote = sync?.mode === "hub" ? sync.allowInsecureRemote ?? sync.folderPath === undefined : false;
+    const daemon = new TrousseDaemon({ stateDir, machineId, mcps: async () => { const scope = await loadScope(); return Object.fromEntries(Object.entries(scope.mcps).filter(([, item]) => item.enabled).map(([id, item]) => [id, item.config])); }, resolveMcp: async (id, adapterId) => { const item = (await loadScope()).mcps[id]; if (!item?.enabled) return undefined; if (adapterId && (ADAPTER_IDS as readonly string[]).includes(adapterId)) { const spec = item.specs[adapterId as AdapterId]; if (spec) return spec; } return item.config; }, vault: vault.api, proxyPort: daemonPort, syncConfig: daemonSyncConfig, hub: credentials && hubCachePath ? { ...credentials, cachePath: hubCachePath, allowInsecureRemote } : undefined });
     const handle = await daemon.start(); print(args, { running: true, port: handle.port, statePath: handle.statePath }); await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await daemon.stop(); return true;
   }
   if (args.command === "vault") {

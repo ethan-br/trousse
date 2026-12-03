@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { promises as nodeFs } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -46,7 +47,7 @@ describe("sync settings", () => {
       if (process.platform !== "win32") expect((await stat(path.join(stateDir, "hub-credentials.json"))).mode & 0o777).toBe(0o600);
       await mkdir(joined.cachePath, { recursive: true }); await writeFile(path.join(joined.cachePath, "remote-data"), "kept");
       const overview = await getSyncOverview(stateDir, { machineId: "test-box", storePath });
-      expect(overview.credentialsStored).toBe(true); expect(JSON.stringify(overview)).not.toContain(hubCredential);
+      expect(overview.credentialsStored).toBe(true); expect(overview.allowInsecureRemote).toBe(false); expect(JSON.stringify(overview)).not.toContain(hubCredential); expect(overview).not.toHaveProperty("token");
 
       const folder = await configureFolderSync({ stateDir, machineId: "test-box" });
       expect(folder.storePath).toBe(storePath);
@@ -100,6 +101,81 @@ describe("sync settings", () => {
       await expect(configureHubSync({ stateDir, machineId: "test-box", hubUrl: `http://127.0.0.1:${server.port}`, inviteToken: "invite-token", cachePath })).rejects.toThrow("must be empty");
       expect(requests).toBe(0);
       expect(await readFile(path.join(cachePath, "keep"), "utf8")).toBe("data");
+    } finally { server.stop(true); await rm(root, { recursive: true, force: true }); }
+  });
+
+  test("rolls back a failed credential write without leaving credentials or a Folder-store Hub cache", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "trousse-sync-credential-rollback-"));
+    const stateDir = path.join(root, "state"); const folderPath = path.join(root, "folder-store"); const machineFile = path.join(stateDir, "machine.json"); const credentialsFile = path.join(stateDir, "hub-credentials.json");
+    const folderManifest = '{"skills":{"original":{"enabled":true}}}';
+    await mkdir(path.join(folderPath, "shared"), { recursive: true }); await mkdir(stateDir, { recursive: true });
+    await writeFile(path.join(folderPath, "shared", "config.json"), folderManifest);
+    const originalMachine = canonicalJsonString({ machine: "test-box", sync: { mode: "folder", storePath: folderPath }, targets: {} });
+    await writeFile(machineFile, originalMachine);
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
+      const body = await request.json() as { machineId?: string };
+      return Response.json({ machineId: body.machineId, token: "peer-secret-token-value" });
+    } });
+    const originalRename = nodeFs.rename;
+    const assertSafe = async () => {
+      let machineRaw: string | undefined;
+      try { machineRaw = await readFile(machineFile, "utf8"); } catch { machineRaw = undefined; }
+      let credentialsRaw: string | undefined;
+      try { credentialsRaw = await readFile(credentialsFile, "utf8"); } catch { credentialsRaw = undefined; }
+      if (credentialsRaw !== undefined) {
+        const sync = JSON.parse(machineRaw ?? "{}").sync as { mode?: string; cachePath?: string };
+        expect(sync.mode).toBe("hub");
+        expect(path.resolve(sync.cachePath ?? "")).not.toBe(path.resolve(folderPath));
+      }
+      if (machineRaw !== undefined) {
+        const sync = JSON.parse(machineRaw).sync as { mode?: string; cachePath?: string };
+        if (sync.mode === "hub") expect(path.resolve(sync.cachePath ?? "")).not.toBe(path.resolve(folderPath));
+      }
+      expect(await readFile(path.join(folderPath, "shared", "config.json"), "utf8")).toBe(folderManifest);
+    };
+    try {
+      nodeFs.rename = (async (source, destination) => {
+        if (path.basename(String(destination)) === "hub-credentials.json") throw Object.assign(new Error("simulated credentials write failure"), { code: "EIO" });
+        return originalRename.call(nodeFs, source, destination);
+      }) as typeof nodeFs.rename;
+      await expect(configureHubSync({ stateDir, machineId: "test-box", hubUrl: `http://127.0.0.1:${server.port}`, inviteToken: "invite-one" })).rejects.toThrow("could not be saved");
+      expect(await readFile(machineFile, "utf8")).toBe(originalMachine);
+      await expect(readFile(credentialsFile, "utf8")).rejects.toThrow();
+      await assertSafe();
+      await rm(machineFile);
+      await expect(configureHubSync({ stateDir, machineId: "test-box", hubUrl: `http://127.0.0.1:${server.port}`, inviteToken: "invite-two", defaultStorePath: folderPath })).rejects.toThrow("could not be saved");
+      await expect(readFile(machineFile, "utf8")).rejects.toThrow();
+      await expect(readFile(credentialsFile, "utf8")).rejects.toThrow();
+      await assertSafe();
+    } finally {
+      nodeFs.rename = originalRename;
+      server.stop(true);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rejoin overview returns the saved allowInsecureRemote flag and keeps it without a new choice", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "trousse-sync-rejoin-flag-"));
+    const stateDir = path.join(root, "state"); const folderPath = path.join(root, "folder-store"); const machineFile = path.join(stateDir, "machine.json");
+    await mkdir(stateDir, { recursive: true }); await mkdir(folderPath, { recursive: true });
+    await writeFile(machineFile, canonicalJsonString({ machine: "test-box", sync: { mode: "folder", storePath: folderPath }, targets: {} }));
+    const tokens = ["peer-secret-token-first", "peer-secret-token-rejoin"];
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
+      const body = await request.json() as { machineId?: string };
+      return Response.json({ machineId: body.machineId, token: tokens.shift() });
+    } });
+    try {
+      await configureHubSync({ stateDir, machineId: "test-box", hubUrl: `http://127.0.0.1:${server.port}`, inviteToken: "invite-one", allowInsecureRemote: true });
+      const overview = await getSyncOverview(stateDir, { machineId: "test-box", storePath: folderPath });
+      expect(overview.mode).toBe("hub"); expect(overview.allowInsecureRemote).toBe(true);
+      expect(JSON.stringify(overview)).not.toContain("peer-secret-token-first"); expect(overview).not.toHaveProperty("token");
+      await configureHubSync({ stateDir, machineId: "test-box", hubUrl: overview.hubUrl ?? "", inviteToken: "invite-two", allowInsecureRemote: overview.allowInsecureRemote });
+      const saved = decodeMachineLocalConfig(JSON.parse(await readFile(machineFile, "utf8")) as unknown);
+      expect(saved.sync.mode).toBe("hub");
+      if (saved.sync.mode !== "hub") throw new Error("expected Hub mode");
+      expect(saved.sync.allowInsecureRemote).toBe(true);
+      const rejoined = await getSyncOverview(stateDir, { machineId: "test-box", storePath: folderPath });
+      expect(rejoined.allowInsecureRemote).toBe(true); expect(JSON.stringify(rejoined)).not.toContain("peer-secret-token");
     } finally { server.stop(true); await rm(root, { recursive: true, force: true }); }
   });
 

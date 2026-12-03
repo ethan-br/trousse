@@ -24,6 +24,7 @@ export interface SyncOverview {
   hubUrl?: string;
   credentialsStored?: boolean;
   credentialsFilePresent?: boolean;
+  allowInsecureRemote?: boolean;
   daemonRunning?: boolean;
   restartRequired?: boolean;
   uiRestartRequired?: boolean;
