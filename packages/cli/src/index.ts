@@ -8,7 +8,7 @@ import cliPackage from "../package.json" with { type: "json" };
 import {
   adoptItems, applyPlan, atomicWriteFile, canonicalJsonString, discoverTargets, exportBundle,
   importBundle, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
-  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, ADAPTER_IDS, containRoot, withStateLock, DEFAULT_PROXY_PORT, readProxyEndpoint, type AdapterId, type EngineContext,
+  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, ADAPTER_IDS, containRoot, withStateLock, DEFAULT_PROXY_PORT, readProxyEndpoint, grokPathIdentity, type AdapterId, type AdapterTarget, type EngineContext, type MachineLocalConfig,
 } from "@trousse/core";
 import { TrousseDaemon, createUiHandler, generateServiceManifest, protectWindowsState, recoverPendingUiTransactions, startLocalUiServer } from "@trousse/daemon";
 import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService, oauthTokenId } from "@trousse/proxy";
@@ -79,6 +79,26 @@ const context = async (args: Args): Promise<EngineContext> => {
   return { storeRoot, stateDir, machineId, homeDir: machineHome, targets, machineConfigPath: machineFile };
 };
 
+const newTargetMappings = async (
+  saved: MachineLocalConfig["targets"],
+  discovered: readonly AdapterTarget[],
+): Promise<MachineLocalConfig["targets"]> => {
+  const additions: Record<string, MachineLocalConfig["targets"][string]> = {};
+  const grokConfigs = new Set(await Promise.all(Object.values(saved)
+    .filter((target) => target.adapter === "grok")
+    .map((target) => grokPathIdentity(target.config))));
+  for (const target of discovered) {
+    if (!target.adapter || Object.hasOwn(saved, target.id)) continue;
+    if (target.adapter === "grok") {
+      const identity = await grokPathIdentity(target.config);
+      if (grokConfigs.has(identity)) continue;
+      grokConfigs.add(identity);
+    }
+    additions[target.id] = { adapter: target.adapter, config: target.config, skills: target.skills };
+  }
+  return additions;
+};
+
 const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => {
   const storeGuard = await containRoot(ctx.storeRoot);
   const stateGuard = await containRoot(ctx.stateDir);
@@ -146,14 +166,9 @@ const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => 
     if (machineMissing) await atomicWriteFile(machinePath, canonicalJsonString(machine), 0o600);
     else if (existingMachine) {
       const discovered = await discoverTargets({ homeDir: configDir });
-      const nextTargets = { ...existingMachine.targets };
-      let added = false;
-      for (const target of discovered) {
-        if (!target.adapter || Object.hasOwn(nextTargets, target.id)) continue;
-        nextTargets[target.id] = { adapter: target.adapter, config: target.config, skills: target.skills };
-        added = true;
-      }
-      if (added) {
+      const additions = await newTargetMappings(existingMachine.targets, discovered);
+      const nextTargets = { ...existingMachine.targets, ...additions };
+      if (Object.keys(additions).length > 0) {
         const merged = { ...existingMachine, targets: nextTargets };
         decodeMachineLocalConfig(merged);
         await atomicWriteFile(machinePath, canonicalJsonString(merged), 0o600);
@@ -306,8 +321,11 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     if (parsedHub.protocol !== "https:" && !isLoopback && args.options["allow-insecure-remote"] !== true) throw new CliArgumentError("remote Hub URLs must use HTTPS (or pass --allow-insecure-remote explicitly)");
     const credentials = await joinHub({ hubUrl, inviteToken, machineId: machineId as never, label: typeof args.options.label === "string" ? args.options.label : undefined });
     await fs.mkdir(stateDir, { recursive: true, mode: 0o700 }); if (process.platform === "win32") await protectWindowsState(stateDir);
-    const machineFile = path.join(stateDir, "machine.json"); const saved = await readJsonIfPresent(machineFile) as { machine?: string; sync?: unknown; targets?: Record<string, unknown> } | undefined;
-    const discovered = await discoverTargets(); const targets = { ...Object.fromEntries(discovered.map(target => [target.id, { adapter: target.adapter ?? target.id, config: target.config, skills: target.skills }])), ...(saved?.targets ?? {}) };
+    const machineFile = path.join(stateDir, "machine.json");
+    const saved = await readJsonIfPresent(machineFile) as { targets?: MachineLocalConfig["targets"] } | undefined;
+    const savedTargets = saved?.targets ?? {};
+    const discovered = await discoverTargets();
+    const targets = { ...savedTargets, ...await newTargetMappings(savedTargets, discovered) };
     await atomicWriteFile(machineFile, canonicalJsonString({ machine: credentials.machineId, sync: { mode: "hub", hubUrl: credentials.hubUrl, machineToken: credentials.token, cachePath: storeRoot }, targets }), 0o600);
     const target = path.join(stateDir, "hub-credentials.json"); await atomicWriteFile(target, canonicalJsonString(credentials), 0o600); await fs.mkdir(storeRoot, { recursive: true }); print(args, { joined: true, hubUrl: credentials.hubUrl, machineId: credentials.machineId }); return true;
   }

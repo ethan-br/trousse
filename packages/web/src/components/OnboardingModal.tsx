@@ -142,7 +142,7 @@ export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: 
           {!hasAdoptableItems && !adoptionResult && <button className="secondary-button" onClick={scanAgain}>Scan again</button>}
           {result.harnesses.length > 0 && <details className="onboarding-sources">
             <summary tabIndex={0}>Tool locations checked</summary>
-            <ul>{result.harnesses.map(harness => <li key={`${harness.id}:${harness.name}`}>
+            <ul>{result.harnesses.map(harness => <li key={harness.targetId ?? `${harness.id}:${harness.name}`}>
               <strong>{harness.name}</strong>
               {harness.path && <code>{harness.path}</code>}
               {!harness.available && <p>Location unavailable</p>}

@@ -1,9 +1,10 @@
 import { Schema } from "effect";
-import { McpConfig as McpConfigSchema } from "../../core/src/schema";
+import { ADAPTER_IDS as CORE_ADAPTER_IDS, McpConfig as McpConfigSchema } from "../../core/src/schema";
 import type { AdapterId, AuthMode, McpConfig, ScopeManifest, SkillConfig } from "@trousse/core";
 
 export type ScopeId = "shared" | `machine:${string}`;
-export const ADAPTER_IDS = ["claude-code", "codex", "cursor", "opencode", "antigravity"] as const;
+export const ADAPTER_IDS = CORE_ADAPTER_IDS;
+export const ADAPTER_NAMES: Record<AdapterId, string> = { "claude-code": "Claude Code", codex: "Codex", cursor: "Cursor", grok: "Grok Build", opencode: "OpenCode", antigravity: "Antigravity" };
 export interface MachineSummary { id: string; name: string; kind?: "local" | "scope" | "peer"; online: boolean; drifted: boolean; lastSeen?: string }
 export interface EffectiveSummary { skills: Readonly<Record<string, { enabled: boolean; targets: readonly AdapterId[] }>>; mcps: Readonly<Record<string, { enabled: boolean; targets: readonly AdapterId[] }>> }
 export interface DoctorSummary { errors: number; warnings: number; notices?: number }
@@ -24,7 +25,7 @@ export interface PlanResult { planDigest: string; revision: string; machineId?: 
 export interface ApplicationRecord { id: string; machineId?: string; appliedAt: string; planDigest?: string; summary?: string; canRollback?: boolean; status?: "prepared" | "applied" | "rolling-back" | "rolled-back" }
 export interface VaultStatus { unlocked: boolean; revision: string; recoveryHint?: string; secrets: readonly { name: string }[]; oauth: readonly { mcpId: string; connected: boolean; mode?: string; expiresAt?: string }[] }
 export interface DiscoverySource { id: string; name: string; harness: AdapterId; targetId?: string; path: string; adopted?: boolean }
-export interface DiscoveryResult { harnesses: readonly { id: AdapterId; name: string; path?: string; available: boolean }[]; skills: readonly DiscoverySource[]; mcps: readonly DiscoverySource[] }
+export interface DiscoveryResult { harnesses: readonly { id: AdapterId; name: string; targetId?: string; path?: string; available: boolean }[]; skills: readonly DiscoverySource[]; mcps: readonly DiscoverySource[] }
 export interface TargetMapping { id: string; adapter: AdapterId; config: string; skills: string; label?: string }
 export interface EffectiveConfig {
   machineId: string;

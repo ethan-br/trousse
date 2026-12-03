@@ -1,6 +1,6 @@
 # Trousse
 
-Trousse lets you manage your skills and MCP servers in one place and sync them across Claude Code, Codex, Cursor, OpenCode, and Antigravity.
+Trousse lets you manage your skills and MCP servers in one place and sync them across Claude Code, Codex, Cursor, Grok Build, OpenCode, and Antigravity.
 
 ## Install
 

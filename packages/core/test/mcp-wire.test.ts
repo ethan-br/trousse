@@ -21,6 +21,13 @@ const antigravityTarget = (directory: string) => ({
   skills: path.join(directory, "antigravity", "skills"),
 });
 
+const grokTarget = (directory: string) => ({
+  id: "grok",
+  adapter: "grok" as const,
+  config: path.join(directory, ".grok", "config.toml"),
+  skills: path.join(directory, ".grok", "skills"),
+});
+
 const contextFor = async (
   directory: string,
   mcps: Record<string, unknown>,
@@ -186,6 +193,33 @@ describe("plan apply rollback wiring", () => {
       const restored = await planMachine(ctx);
       expect(restored.planDigest).toBe(plan.planDigest);
       expect(await readProxyEndpoint(ctx.stateDir)).toEqual(endpoint);
+    });
+  });
+
+  test("Grok Build proxy writes TOML and readback never treats proxy credentials as adoptable config", async () => {
+    await withTempDir(async (directory) => {
+      const target = grokTarget(directory);
+      const ctx = await contextFor(directory, {
+        proxied: { url: "https://mcp.example/mcp", oauth: { mode: "proxy" }, targets: ["grok"] },
+      }, [target]);
+      const endpoint = { port: 40142, proxyToken: "grok-proxy-fixture-token" };
+      await fs.mkdir(ctx.stateDir, { recursive: true });
+      await fs.writeFile(path.join(ctx.stateDir, PROXY_STATE_FILENAME), `${JSON.stringify(endpoint)}\n`);
+      const plan = await planMachine(ctx);
+      expect(JSON.stringify(plan)).not.toContain(endpoint.proxyToken);
+      await applyPlan(ctx, { expectedPlanDigest: plan.planDigest });
+      const doc = await ADAPTER_REGISTRY.grok.readDocument(target.config);
+      const entry = doc.readEntries().find((item) => item.id === "proxied")?.value;
+      expect(entry?.["url"]).toBe(`http://127.0.0.1:${endpoint.port}/mcp/grok/proxied`);
+      expect(entry?.["headers"]).toEqual({ [PROXY_TOKEN_HEADER]: endpoint.proxyToken });
+      expect(entry?.["enabled"]).toBe(true);
+      const fresh = path.join(directory, "fresh");
+      const machineId = await createStore(fresh, {});
+      const adopted = await adoptItems({ storeRoot: fresh, stateDir: path.join(directory, "adopt-state"), machineId, targets: [target] });
+      expect(adopted.adopted).toEqual([]);
+      expect(adopted.skipped).toContain("grok/proxied: already managed by Trousse proxy/exec");
+      const manifest = await fs.readFile(path.join(fresh, "machines", machineId, "config.json"), "utf8");
+      expect(manifest).not.toContain(endpoint.proxyToken);
     });
   });
 

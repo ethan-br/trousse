@@ -3,6 +3,7 @@ import path from "node:path";
 import { ADAPTER_IDS, type AdapterId } from "../schema";
 import { ADAPTER_REGISTRY } from "./index";
 import { findT3AntigravityTargets } from "./antigravity";
+import { findGrokTargets } from "./grok";
 import { detectInstalledAdapters } from "./installed";
 import type { AdapterTarget, NativeEntry } from "./types";
 import { containRoot } from "../storage";
@@ -17,7 +18,7 @@ export interface DiscoverOptions {
 
 const pathFor = (platform: NodeJS.Platform): typeof path => platform === "win32" ? path.win32 : path.posix;
 
-const platformPaths = (id: AdapterId, home: string, paths: typeof path): AdapterTarget => {
+const platformPaths = (id: Exclude<AdapterId, "grok">, home: string, paths: typeof path): AdapterTarget => {
   switch (id) {
     case "claude-code": return { id, adapter: id, config: paths.join(home, ".claude.json"), skills: paths.join(home, ".claude", "skills") };
     case "codex": return { id, adapter: id, config: paths.join(home, ".codex", "config.toml"), skills: paths.join(home, ".codex", "skills") };
@@ -34,7 +35,10 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
   const home = options.homeDir ?? env[platform === "win32" ? "USERPROFILE" : "HOME"] ?? env[platform === "win32" ? "HOME" : "USERPROFILE"] ?? "";
   if (!home) return [];
   const result: AdapterTarget[] = [];
-  for (const id of ADAPTER_IDS) result.push(platformPaths(id, home, paths));
+  for (const id of ADAPTER_IDS) {
+    if (id === "grok") result.push(...await findGrokTargets(home, env, paths));
+    else result.push(platformPaths(id, home, paths));
+  }
   const providers = await findT3AntigravityTargets(home, paths);
   result.push(...providers);
   // Suppress standalone Gemini only when a usable provider target exists.
@@ -52,7 +56,8 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
   const installed = options.installedAdapters ?? await detectInstalledAdapters({ env, platform });
   for (const id of installed) {
     if (existing.some((target) => target.adapter === id || target.id === id)) continue;
-    existing.push(platformPaths(id, home, paths));
+    const target = candidates.find((candidate) => candidate.adapter === id);
+    if (target) existing.push(target);
   }
   return existing;
 };

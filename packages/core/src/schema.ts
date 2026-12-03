@@ -36,7 +36,7 @@ export type EnvName = Schema.Schema.Type<typeof EnvName>;
 /* Enums                                                                      */
 /* -------------------------------------------------------------------------- */
 
-export const ADAPTER_IDS = ["claude-code", "codex", "cursor", "opencode", "antigravity"] as const;
+export const ADAPTER_IDS = ["claude-code", "codex", "cursor", "grok", "opencode", "antigravity"] as const;
 
 export const AdapterId = Schema.Literal(...ADAPTER_IDS);
 export type AdapterId = Schema.Schema.Type<typeof AdapterId>;
@@ -161,6 +161,7 @@ export const McpAdapterOverrides = Schema.Struct({
   "claude-code": Schema.optional(McpAdapterOverride),
   codex: Schema.optional(McpAdapterOverride),
   cursor: Schema.optional(McpAdapterOverride),
+  grok: Schema.optional(McpAdapterOverride),
   opencode: Schema.optional(McpAdapterOverride),
   antigravity: Schema.optional(McpAdapterOverride),
 });

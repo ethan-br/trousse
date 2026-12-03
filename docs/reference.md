@@ -55,6 +55,8 @@ trousse adopt example-mcp
 
 `init` creates the store and records discovered harnesses in `machine.json`. Running it again is safe: the existing store stays, and harnesses that were not recorded yet are merged in. `discover` scans this machine's config and skills paths and the supported native CLIs on `PATH`. An installed CLI is listed even when it has no user config yet, using its default config and skills paths. It does not print skill or MCP ids. MCP ids come from the harness config files, and skill ids are the directory names under each printed skills path (or pick items with **Discover & adopt** in the Web UI).
 
+Grok Build reads `config.toml` and `skills/` from `$GROK_HOME`, which defaults to `~/.grok`. Trousse also checks T3 Code's `~/.t3/userdata/settings.json` (or `$T3CODE_HOME/userdata/settings.json`) for Grok provider instances. This includes legacy Cursor-driver instances labeled “Grok Build.” Trousse uses a configured non-secret `GROK_HOME` for discovery and the instance's configured binary path when running `verify`. Standalone Cursor retains its own target at `~/.cursor/mcp.json` and `~/.cursor/skills`. Use **Refresh detected targets** in the local UI or run `trousse init` to add a discovered Grok profile to an existing machine configuration.
+
 `adopt` copies the ids you name into the store. `trousse adopt` with no ids adopts nothing. Pass every id you want, for example `trousse adopt example-mcp other-skill`. `--shared` writes the shared layer instead of this machine only.
 
 Review the plan before changing harness files:

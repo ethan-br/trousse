@@ -4,7 +4,7 @@ import path from "node:path";
 import { Effect } from "effect";
 import {
   ID_PATTERN, TARGET_ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, canonicalizePath, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
-  ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, importBundle, isProviderDefaultMcp, isTrousseManagedNative, listAdoptionTargets, planMachine, applyPlan, rollbackApplication, remapTarget, runDoctor, runVerify, VaultLockedError,
+  ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, grokPathIdentity, importBundle, isProviderDefaultMcp, isTrousseManagedNative, listAdoptionTargets, planMachine, applyPlan, rollbackApplication, remapTarget, runDoctor, runVerify, VaultLockedError,
   assertNoInterruptedJournals, ConflictError, listApplications, localDaemonStatus,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath, normalizeMachineDisplayName,
 } from "@trousse/core";
@@ -515,6 +515,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         const nextTargets = { ...current.targets };
         const discovered = await discoverTargets({ homeDir: options.homeDir, env: options.env });
         const configIdentity = async (target: { adapter: AdapterId; config: string }) => {
+          if (target.adapter === "grok") return `grok:${await grokPathIdentity(target.config, options.homeDir)}`;
           const config = await canonicalizePath(target.config).catch(() => path.resolve(target.config));
           return `${target.adapter}:${process.platform === "win32" ? config.toLowerCase() : config}`;
         };
@@ -803,7 +804,8 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       }));
       const harnesses = targetStates.map(({ target, hasConfig, hasSkills }) => {
         const foundPath = hasConfig ? target.config : hasSkills ? target.skills : undefined;
-        return { id: target.adapter ?? target.id, name: target.id, ...(foundPath ? { path: foundPath } : {}), available: hasConfig || hasSkills };
+        const source = target.adapter === "grok" ? { name: ADAPTER_REGISTRY.grok.displayName, targetId: target.id } : { name: target.id };
+        return { id: target.adapter ?? target.id, ...source, ...(foundPath ? { path: foundPath } : {}), available: hasConfig || hasSkills };
       });
       const skills: { id: string; name: string; harness: import("@trousse/core").AdapterId; targetId: string; path: string; adopted: boolean }[] = [];
       const mcps: { id: string; name: string; harness: import("@trousse/core").AdapterId; targetId: string; path: string; adopted: boolean }[] = [];

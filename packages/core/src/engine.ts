@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { ConflictError, LockError, StorageError, SyncConflictError, ValidationError } from "./errors";
 import { resolveScope } from "./resolver";
-import { ADAPTER_REGISTRY, detectInstalledAdapters, detectShadowMcps, discoverTargets, isProviderDefaultMcp, resolveExecutableOnPath, type AdapterTarget, type HarnessAdapter } from "./adapters";
+import { ADAPTER_REGISTRY, detectInstalledAdapters, detectShadowMcps, discoverTargets, grokPathIdentity, isProviderDefaultMcp, resolveExecutableOnPath, resolveGrokExecutable, resolveGrokHome, type AdapterTarget, type HarnessAdapter } from "./adapters";
 import { DAEMON_ENDPOINT_MISMATCH, DAEMON_PROXY_WARNING, isTrousseManagedNative, shouldProxyMcp, unmanagedEnvRefs, wiredMcpConfig } from "./mcp-wire";
 import { ensureProxyEndpoint, localDaemonStatus, readProxyEndpoint, type ProxyEndpoint } from "./proxy-state";
 import {
@@ -190,6 +190,7 @@ const homeFromTarget = (target: AdapterTarget): string | undefined => {
   if (adapterId === "claude-code" && path.basename(config) === ".claude.json") return parent;
   if (adapterId === "codex" && path.basename(config) === "config.toml" && path.basename(parent) === ".codex") return path.dirname(parent);
   if (adapterId === "cursor" && path.basename(config) === "mcp.json" && path.basename(parent) === ".cursor") return path.dirname(parent);
+  if (adapterId === "grok" && path.basename(config) === "config.toml" && path.basename(parent) === ".grok") return path.dirname(parent);
   if (adapterId === "opencode" && path.basename(config) === "opencode.json" && path.basename(parent) === "opencode" && path.basename(path.dirname(parent)) === ".config") return path.dirname(path.dirname(parent));
   if (adapterId === "antigravity" && path.basename(config) === "mcp_config.json" && path.basename(parent) === "config" && path.basename(path.dirname(parent)) === ".gemini") return path.dirname(path.dirname(parent));
   if (adapterId === "antigravity" && target.id.startsWith("t3-antigravity-")) {
@@ -213,7 +214,7 @@ const hasTargetProfile = async (target: AdapterTarget): Promise<boolean> =>
 const isInstalledTarget = async (target: AdapterTarget, installed: ReadonlySet<AdapterId>): Promise<boolean> => {
   const adapter = target.adapter ?? target.id as AdapterId;
   if (adapter === "antigravity" && target.id.startsWith("t3-antigravity-")) return hasTargetProfile(target);
-  return installed.has(adapter) || (adapter === "antigravity" && await hasTargetProfile(target));
+  return installed.has(adapter) || ((adapter === "antigravity" || adapter === "grok") && await hasTargetProfile(target));
 };
 
 const inspectionTargets = async (ctx: EngineContext, configured: readonly AdapterTarget[], options: { installedAdapters?: ReadonlySet<AdapterId>; sourcesOnly?: boolean } = {}): Promise<readonly AdapterTarget[]> => {
@@ -223,20 +224,25 @@ const inspectionTargets = async (ctx: EngineContext, configured: readonly Adapte
   const configuredAdapters = new Set(configured.map(target => target.adapter ?? target.id));
   const discovered = await discoverTargets({ homeDir, env, ...options });
   const profilePath = async (target: AdapterTarget) => {
+    if (target.adapter === "grok") return grokPathIdentity(target.config, homeDir);
     const config = await canonicalizePath(target.config).catch(() => path.resolve(target.config));
     return process.platform === "win32" ? config.toLowerCase() : config;
   };
-  const antigravityMappings = configured.filter(target => (target.adapter ?? target.id) === "antigravity");
+  const mappedProfiles = new Map<string, Set<string>>();
   const additions: AdapterTarget[] = [];
-  let mappedAntigravityPaths: ReadonlySet<string> | undefined;
   for (const target of discovered) {
     if (configuredIds.has(target.id)) continue;
     const adapter = target.adapter ?? target.id;
     if (!configuredAdapters.has(adapter)) {
       additions.push(target);
-    } else if (adapter === "antigravity" && target.id.startsWith("t3-antigravity-")) {
-      mappedAntigravityPaths ??= new Set(await Promise.all(antigravityMappings.map(profilePath)));
-      if (!mappedAntigravityPaths.has(await profilePath(target))) additions.push(target);
+    } else if (adapter === "grok" || (adapter === "antigravity" && target.id.startsWith("t3-antigravity-"))) {
+      let paths = mappedProfiles.get(adapter);
+      if (!paths) {
+        const mappings = configured.filter(mapping => (mapping.adapter ?? mapping.id) === adapter);
+        paths = new Set(await Promise.all(mappings.map(profilePath)));
+        mappedProfiles.set(adapter, paths);
+      }
+      if (!paths.has(await profilePath(target))) additions.push(target);
     }
   }
   return [...configured, ...additions];
@@ -1246,7 +1252,9 @@ export const runVerify = async (ctx: EngineContext, options: VerifyOptions = {})
     return pending;
   };
   const installedAdapters = await detectInstalledAdapters({ resolveExecutable });
-  for (const target of await inspectionTargets(ctx, await defaultTargets(ctx), { installedAdapters })) {
+  const configured = await defaultTargets(ctx);
+  const homeDir = machineHome(ctx, configured) ?? baseEnv.USERPROFILE ?? os.homedir();
+  for (const target of await inspectionTargets(ctx, configured, { installedAdapters })) {
     const adapterId = target.adapter ?? target.id as AdapterId;
     const adapter = ADAPTER_REGISTRY[adapterId];
     if (!adapter) { results.push({ targetId: target.id, status: "skipped", message: "unknown adapter" }); continue; }
@@ -1254,6 +1262,21 @@ export const runVerify = async (ctx: EngineContext, options: VerifyOptions = {})
     const env: NodeJS.ProcessEnv = { ...baseEnv };
     if (adapterId === "antigravity") {
       if (await isInstalledTarget(target, installedAdapters)) results.push({ targetId: target.id, status: "skipped", message: "Native verification is unavailable for Antigravity." });
+      continue;
+    }
+    if (adapterId === "grok") {
+      const grokHome = resolveGrokHome(homeDir, { GROK_HOME: path.dirname(target.config) });
+      const resolved = await resolveGrokExecutable(homeDir, baseEnv, resolveExecutable, grokHome);
+      if (!resolved) continue;
+      if (path.basename(target.config) !== "config.toml") {
+        results.push({ targetId: target.id, status: "skipped", message: "custom config filename cannot be verified via Grok Build CLI" });
+        continue;
+      }
+      env.HOME = env.USERPROFILE = homeDir;
+      env.GROK_HOME = grokHome;
+      env.GROK_DISABLE_AUTOUPDATER = "1";
+      const result = await run([resolved, ...command.slice(1)], timeoutMs, env);
+      results.push({ targetId: target.id, status: result.code === 0 ? "verified" : "failed", message: result.code === 0 ? "native CLI responded" : `native CLI exited ${result.code}` });
       continue;
     }
     const cursorAgent = adapterId === "cursor" ? await resolveExecutable("cursor-agent") : null;

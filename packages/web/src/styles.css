@@ -804,6 +804,10 @@ h1, h2, h3, p {
   color: #3f5147;
 }
 
+.harness-grok {
+  color: #b45022;
+}
+
 .harness-opencode {
   color: #625682;
 }

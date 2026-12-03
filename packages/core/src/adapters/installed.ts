@@ -13,6 +13,7 @@ const executableCommands = {
   "claude-code": ["claude"],
   codex: ["codex"],
   cursor: ["cursor-agent", "cursor", "agent"],
+  grok: ["grok"],
   opencode: ["opencode"],
   antigravity: ["agy", "antigravity"],
 } satisfies Record<AdapterId, readonly string[]>;
