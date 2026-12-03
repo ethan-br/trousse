@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { acquireStateLock, adoptItems, applyPlan, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify, type EngineContext } from "../src/engine";
 import { canonicalJsonString, sha256Hex } from "../src/storage";
-import { createStore, withTempDir, writeTextFile } from "./helpers";
+import { createStore, skillMarkdown, withTempDir, writeTextFile } from "./helpers";
 
 describe("plan/apply/rollback", () => {
   test("applies a native MCP config, is idempotent, and rolls back", async () => {
@@ -234,6 +234,35 @@ describe("plan/apply/rollback", () => {
       await rollbackApplication(ctx, path.basename(remapFile!, ".json"));
       expect(await fs.readFile(config, "utf8")).toContain("[mcp_servers.legacy]");
       await expect(fs.access(nextConfig)).rejects.toThrow();
+    });
+  });
+
+  test("rolls back earlier skills, manifests, and ownership if a later adoption commit fails", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store"); const stateDir = path.join(directory, "state"); const config = path.join(directory, "config", ".cursor", "mcp.json"); const skills = path.join(directory, "config", ".cursor", "skills");
+      await createStore(store, { machineId: "test" });
+      await writeTextFile(config, JSON.stringify({ mcpServers: { fixture: { command: "node", args: ["fixture"] } } }));
+      await writeTextFile(path.join(skills, "fixture-skill", "SKILL.md"), skillMarkdown("fixture-skill", "Fixture skill."));
+      const machineManifest = path.join(store, "machines", "test", "config.json"); const machineBefore = await fs.readFile(machineManifest, "utf8");
+      const sharedManifest = path.join(store, "shared", "config.json");
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId: "test", targets: [{ id: "cursor", adapter: "cursor", config, skills }] };
+      await expect(adoptItems(ctx, {
+        groups: [
+          { ids: ["fixture-skill"], scope: "machine", targets: ["cursor"], kind: "skill" },
+          { ids: ["fixture"], scope: "shared", targets: ["cursor"], kind: "mcp" },
+        ],
+        validateManifest: async manifest => {
+          if (manifest.mcps?.fixture) {
+            await fs.rm(sharedManifest);
+            await fs.mkdir(sharedManifest);
+          }
+        },
+      })).rejects.toThrow("manifest changed during adoption");
+      expect(await fs.readFile(machineManifest, "utf8")).toBe(machineBefore);
+      expect(await Bun.file(path.join(store, "machines", "test", "skills", "fixture-skill", "SKILL.md")).exists()).toBe(false);
+      expect(await Bun.file(path.join(stateDir, "ownership.json")).exists()).toBe(false);
+      expect((await fs.stat(sharedManifest)).isDirectory()).toBe(true);
+      expect(JSON.parse(await fs.readFile(config, "utf8"))).toMatchObject({ mcpServers: { fixture: { command: "node" } } });
     });
   });
 

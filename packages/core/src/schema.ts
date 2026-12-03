@@ -5,7 +5,7 @@ import { ValidationError } from "./errors";
 /* Patterns                                                                   */
 /* -------------------------------------------------------------------------- */
 
-/** Lowercase item, machine and target identifiers. */
+/** Lowercase item and machine identifiers. */
 export const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 /** Portable environment variable names (POSIX + Windows shell safe). */
@@ -19,7 +19,8 @@ export type ItemId = Schema.Schema.Type<typeof ItemId>;
 export const MachineId = idString;
 export type MachineId = Schema.Schema.Type<typeof MachineId>;
 
-export const TargetId = idString;
+export const TARGET_ID_PATTERN = /^[a-zA-Z0-9_-]{1,96}$/;
+export const TargetId = Schema.String.pipe(Schema.pattern(TARGET_ID_PATTERN));
 export type TargetId = Schema.Schema.Type<typeof TargetId>;
 
 export const EnvName = Schema.String.pipe(Schema.pattern(ENV_NAME_PATTERN));

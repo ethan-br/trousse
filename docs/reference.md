@@ -39,9 +39,9 @@ trousse --version
 
 ### Web UI options
 
-`trousse ui --open` creates `~/.trousse/store` and `~/.trousse/state` if they are missing, then opens the UI at `http://127.0.0.1:3141`.
+`trousse ui --open` initializes the local workspace if needed, prints its URL, and opens that URL in your browser. The default URL is `http://127.0.0.1:3141`.
 
-The UI listens on `127.0.0.1` only. `--port` changes the port (default `3141`). `--host` accepts only `127.0.0.1`.
+The UI listens on `127.0.0.1` only. Use `--port 0` to let the operating system select a free port, or `--port PORT` to select one yourself. You can omit `--open` and open the printed URL yourself. `--host` accepts only `127.0.0.1`.
 
 ## CLI workflow
 
