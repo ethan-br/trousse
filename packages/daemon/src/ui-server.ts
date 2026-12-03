@@ -164,28 +164,37 @@ const cleanDisplayName = (value: unknown): string | undefined => {
   const name = value.trim();
   return name.length > 0 && name.length <= 128 && !/[\u0000-\u001f\u007f]/.test(name) ? name : undefined;
 };
-const folderMachineManifests = async (storeRoot: string, localMachine: string): Promise<Record<string, ScopeManifest>> => {
+// Keep the label beside the manifest so older clients can read the same scope.
+const machineNamePath = (scopeDir: string): string => path.join(scopeDir, "machine-name.json");
+const folderMachineScopes = async (storeRoot: string, localMachine: string) => {
   const guard = await containRoot(storeRoot);
-  const root = path.join(storeRoot, "machines");
-  const manifests: Record<string, ScopeManifest> = {};
+  const root = path.join(guard.root, "machines");
+  const ids = new Set([localMachine]);
+  await guard.assertContained(root);
   try {
-    await guard.assertContained(root);
     for (const entry of await fs.readdir(root, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !ID_PATTERN.test(entry.name)) continue;
-      const file = path.join(root, entry.name, "config.json");
-      await guard.assertContained(file);
-      const raw = await readJson(file, null);
-      if (raw !== null) manifests[entry.name] = decodeUiManifest(raw);
+      if (entry.isDirectory() && ID_PATTERN.test(entry.name)) ids.add(entry.name);
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  if (!Object.prototype.hasOwnProperty.call(manifests, localMachine)) {
-    const file = path.join(root, localMachine, "config.json");
-    await guard.assertContained(file);
-    manifests[localMachine] = decodeUiManifest(await readJson(file));
+  const scopes: { id: string; name: string; manifest: ScopeManifest }[] = [];
+  for (const id of ids) {
+    const scopeDir = path.join(root, id);
+    const configFile = path.join(scopeDir, "config.json");
+    const nameFile = machineNamePath(scopeDir);
+    await guard.assertContained(configFile);
+    await guard.assertContained(nameFile);
+    const metadata = await readJson(nameFile, null).catch((error: unknown) => {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    });
+    const displayName = metadata && typeof metadata === "object" && "displayName" in metadata
+      ? cleanDisplayName(metadata.displayName)
+      : undefined;
+    scopes.push({ id, name: displayName ?? id, manifest: decodeUiManifest(await readJson(configFile)) });
   }
-  return manifests;
+  return scopes;
 };
 const uiTransactionTails = new Map<string, Promise<void>>();
 const withKeyedTail = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
@@ -387,17 +396,19 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const displayName = cleanDisplayName(body.displayName);
       if (!ID_PATTERN.test(id) || !displayName || typeof body.expectedRevision !== "string") return json({ code: "invalid_machine_scope", message: "Enter a valid machine ID and display name" }, 400);
       if (id === machineId) return json({ code: "machine_already_registered", message: "This ID is already the local machine registration" }, 409);
-      const file = path.join(options.storeRoot, "machines", id, "config.json");
+      const scopeDir = scopePath(options.storeRoot, `machine:${id}`);
+      const file = machineNamePath(scopeDir);
       const write = await conditionalWrite(body.expectedRevision, async () => {
-        const guard = await containRoot(options.storeRoot); await guard.assertContained(file); await fs.mkdir(path.dirname(file), { recursive: true });
-        try { await fs.lstat(file); return { created: false, revision: await revision() }; }
+        const guard = await containRoot(options.storeRoot);
+        await guard.assertContained(file);
+        try { await fs.lstat(scopeDir); return undefined; }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         await atomicWriteFile(file, canonicalJsonString({ displayName }));
-        return { created: true, revision: await revision() };
+        return revision();
       });
       if (write.conflict) return json({ code: "revision_conflict", revision: write.conflict, message: "The store changed. Reload and try again." }, 409);
-      if (!write.value?.created) return json({ code: "machine_scope_exists", message: "A machine scope already exists for this ID" }, 409);
-      await broadcast(); return json({ revision: write.value.revision });
+      if (!write.value) return json({ code: "machine_scope_exists", message: "A machine scope already exists for this ID" }, 409);
+      await broadcast(); return json({ revision: write.value });
     }
     const machineNameMatch = /^\/api\/machines\/([^/]+)\/name$/.exec(pathname);
     if (machineNameMatch && request.method === "PUT") {
@@ -406,24 +417,23 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const body = ((await request.json().catch(() => null)) ?? {}) as { displayName?: unknown; expectedRevision?: unknown };
       const displayName = cleanDisplayName(body.displayName);
       if (!ID_PATTERN.test(id) || !displayName || typeof body.expectedRevision !== "string") return json({ code: "invalid_machine_name", message: "Enter a valid display name" }, 400);
-      const file = path.join(options.storeRoot, "machines", id, "config.json");
+      const scopeDir = scopePath(options.storeRoot, `machine:${id}`);
+      const file = machineNamePath(scopeDir);
       const write = await conditionalWrite(body.expectedRevision, async () => {
         const guard = await containRoot(options.storeRoot); await guard.assertContained(file);
-        let prior: ScopeManifest;
-        try { prior = decodeUiManifest(JSON.parse(await fs.readFile(file, "utf8")) as unknown); }
-        catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-          if (id !== machineId) return { missing: true as const, revision: await revision() };
-          prior = {};
-          await fs.mkdir(path.dirname(file), { recursive: true });
+        if (id !== machineId) {
+          try { if (!(await fs.lstat(scopeDir)).isDirectory()) return undefined; }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+            throw error;
+          }
         }
-        const next = decodeUiManifest({ ...prior, displayName });
-        await atomicWriteFile(file, canonicalJsonString(next));
-        return { missing: false as const, revision: await revision() };
+        await atomicWriteFile(file, canonicalJsonString({ displayName }));
+        return revision();
       });
       if (write.conflict) return json({ code: "revision_conflict", revision: write.conflict, message: "The store changed. Reload and try again." }, 409);
-      if (write.value?.missing) return json({ code: "machine_scope_not_found", message: "No machine scope exists for this ID" }, 404);
-      await broadcast(); return json({ revision: write.value!.revision });
+      if (!write.value) return json({ code: "machine_scope_not_found", message: "No machine scope exists for this ID" }, 404);
+      await broadcast(); return json({ revision: write.value });
     }
     if (pathname === "/api/inventory" && request.method === "GET") {
       return withWriteLock(async () => {
@@ -431,7 +441,8 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const sharedManifest = await readJson(path.join(options.storeRoot, "shared", "config.json")) as ScopeManifest;
       const peers = options.mode === "hub" ? options.hub?.listPeers?.() ?? [] : [];
       const peerIds = peers.map(peer => peer.machine_id);
-      const machineManifests: Record<string, ScopeManifest> = options.mode === "hub" ? {} : await folderMachineManifests(options.storeRoot, machineId);
+      const folderScopes = options.mode === "hub" ? [] : await folderMachineScopes(options.storeRoot, machineId);
+      const machineManifests: Record<string, ScopeManifest> = Object.fromEntries(folderScopes.map(({ id, manifest }) => [id, manifest]));
       const effective: Record<string, { skills: Record<string, { enabled: boolean; targets: readonly never[] }>; mcps: Record<string, { enabled: boolean; targets: readonly never[] }> }> = {};
       for (const peerId of peerIds) {
         if (!ID_PATTERN.test(peerId)) continue;
@@ -442,7 +453,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       if (options.mode !== "hub" || peerIds.length === 0) effective[machineId] = { skills: Object.fromEntries(Object.entries(scope.skills).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }>, mcps: Object.fromEntries(Object.entries(scope.mcps).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }> };
       const doctor = await runDoctor(context).catch(() => ({ findings: [] }));
       const diagnostics = doctor.findings;
-      const machines = options.mode === "hub" ? peers.filter(peer => peer.revoked_at === null).map(peer => ({ id: peer.machine_id, name: peer.label, kind: "peer" as const, online: peer.online === 1, drifted: Boolean(peer.drift_summary_json), ...(peer.last_seen_at ? { lastSeen: peer.last_seen_at } : {}) })) : Object.entries(machineManifests).map(([id, manifest]) => ({ id, name: manifest.displayName?.trim() || id, kind: id === machineId ? "local" as const : "scope" as const, online: id === machineId, drifted: false }));
+      const machines = options.mode === "hub" ? peers.filter(peer => peer.revoked_at === null).map(peer => ({ id: peer.machine_id, name: peer.label, kind: "peer" as const, online: peer.online === 1, drifted: Boolean(peer.drift_summary_json), ...(peer.last_seen_at ? { lastSeen: peer.last_seen_at } : {}) })) : folderScopes.map(({ id, name }) => ({ id, name, kind: id === machineId ? "local" as const : "scope" as const, online: id === machineId, drifted: false }));
       const localMachine = options.mode === "hub" ? peerIds[0] ?? machineId : machineId;
       const machineOnboardingNeeded = Object.values(machineManifests).every(m => !Object.keys(m.skills ?? {}).length && !Object.keys(m.mcps ?? {}).length);
       return json({ mode: options.mode === "hub" ? "hub" : "folder", localMachine, revision: rev, vaultRevision: vault?.revision ?? "empty", vaultUnlocked: Boolean(vault), machines, scopes: { shared: sanitizeManifestForClient(sharedManifest), machines: sanitizeManifestForClient(machineManifests) }, effective, targets: Object.fromEntries(targets.map(t => [t.id, t])), doctorSummary: { errors: diagnostics.filter(x => x.level === "error").length, warnings: diagnostics.filter(x => x.level === "warning").length }, onboardingNeeded: !(Object.keys(sharedManifest.skills ?? {}).length || Object.keys(sharedManifest.mcps ?? {}).length) && machineOnboardingNeeded });

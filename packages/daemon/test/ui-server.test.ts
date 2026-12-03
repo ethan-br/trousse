@@ -64,16 +64,22 @@ describe("local UI server", () => {
 
   test("registers and names folder machine scopes without changing IDs or applying to scope-only machines", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-machines-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
+    const localScope = path.join(storeRoot, "machines", "default");
+    const localManifest = path.join(localScope, "config.json");
+    const manifestBytes = '{ "skills": {}, "mcps": {} }\n';
+    await mkdir(localScope, { recursive: true });
+    await writeFile(localManifest, manifestBytes);
     const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "default", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
     try {
       const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
       const headers = { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" };
-      const inventory = await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string; localMachine: string; machines: { id: string; name: string; kind: string; online: boolean; drifted: boolean }[]; scopes: { machines: Record<string, { displayName?: string }> } };
+      const inventory = await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string; localMachine: string; machines: { id: string; name: string; kind: string; online: boolean; drifted: boolean }[]; scopes: { machines: Record<string, unknown> } };
       expect(inventory.localMachine).toBe("default"); expect(inventory.machines).toContainEqual({ id: "default", name: "default", kind: "local", online: true, drifted: false });
 
       const localName = await fetch(`${origin}/api/machines/default/name`, { method: "PUT", headers, body: JSON.stringify({ displayName: "Ethan’s workstation", expectedRevision: inventory.revision }) });
       expect(localName.status).toBe(200);
-      expect(JSON.parse(await readFile(path.join(storeRoot, "machines", "default", "config.json"), "utf8"))).toEqual({ displayName: "Ethan’s workstation" });
+      expect(await readFile(localManifest, "utf8")).toBe(manifestBytes);
+      expect(JSON.parse(await readFile(path.join(localScope, "machine-name.json"), "utf8"))).toEqual({ displayName: "Ethan’s workstation" });
 
       const namedInventory = await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as typeof inventory;
       expect(namedInventory.machines.find(machine => machine.id === "default")?.name).toBe("Ethan’s workstation");
@@ -81,7 +87,7 @@ describe("local UI server", () => {
       expect(added.status).toBe(200);
       const withScope = await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as typeof inventory;
       expect(withScope.machines.find(machine => machine.id === "scope-laptop")).toEqual({ id: "scope-laptop", name: "Studio laptop", kind: "scope", online: false, drifted: false });
-      expect(withScope.scopes.machines["scope-laptop"]?.displayName).toBe("Studio laptop");
+      expect(withScope.scopes.machines["scope-laptop"]).toEqual({});
       expect((await fetch(`${origin}/api/plan`, { method: "POST", headers, body: JSON.stringify({ machineId: "scope-laptop" }) })).status).toBe(409);
       expect((await fetch(`${origin}/api/apply`, { method: "POST", headers, body: JSON.stringify({ machineId: "scope-laptop" }) })).status).toBe(409);
       expect((await fetch(`${origin}/api/history?machineId=scope-laptop`, { headers: { cookie } })).status).toBe(409);
@@ -92,7 +98,7 @@ describe("local UI server", () => {
 
       const stale = await fetch(`${origin}/api/machines/default/name`, { method: "PUT", headers, body: JSON.stringify({ displayName: "Stale edit", expectedRevision: namedInventory.revision }) });
       expect(stale.status).toBe(409);
-      expect(JSON.parse(await readFile(path.join(storeRoot, "machines", "default", "config.json"), "utf8")).displayName).toBe("Ethan’s workstation");
+      expect(JSON.parse(await readFile(path.join(localScope, "machine-name.json"), "utf8")).displayName).toBe("Ethan’s workstation");
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 

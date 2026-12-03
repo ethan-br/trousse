@@ -4,6 +4,7 @@ import { api, type Inventory, type MachineSummary } from "../api";
 const machineIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const machineIdInputPattern = String.raw`[a-z0-9][a-z0-9_\-]{0,63}`;
 const shellQuote = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`;
+const powershellQuote = (value: string): string => `'${value.replace(/['\u2018-\u201b]/g, quote => quote.repeat(2))}'`;
 
 interface Props { inventory: Inventory; onRefresh: () => void }
 
@@ -12,7 +13,7 @@ export function MachinesView({ inventory, onRefresh }: Props) {
   const [scopeName, setScopeName] = useState("");
   const [inviteId, setInviteId] = useState("");
   const [inviteName, setInviteName] = useState("");
-  const [invite, setInvite] = useState<{ token: string; expiresAt: string; command: string; loopback: boolean } | null>(null);
+  const [invite, setInvite] = useState<{ token: string; expiresAt: string; command: string; powershellCommand: string; loopback: boolean } | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const localMachine = inventory.machines.find(machine => machine.id === inventory.localMachine);
@@ -41,8 +42,9 @@ export function MachinesView({ inventory, onRefresh }: Props) {
       const result = await api.hub.invite(id);
       const hub = new URL(result.hubUrl ?? window.location.origin);
       const command = `trousse join ${shellQuote(hub.origin)} --token-stdin --machine ${shellQuote(id)} --label=${shellQuote(name)}`;
+      const powershellCommand = `Read-Host 'Invite token' | trousse join ${powershellQuote(hub.origin)} --token-stdin --machine ${powershellQuote(id)} ${powershellQuote(`--label=${name}`)}`;
       const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(hub.hostname);
-      setInvite({ ...result, command, loopback });
+      setInvite({ ...result, command, powershellCommand, loopback });
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Invite could not be created."); }
     finally { setBusy(false); }
   };
@@ -97,6 +99,11 @@ export function MachinesView({ inventory, onRefresh }: Props) {
           {invite.loopback && <p>The Hub address below is local to this host. Use a Hub address reachable from the other device.</p>}
           <p>On the other device, run this command in a POSIX shell, paste the invite token, then press Enter and Ctrl+D. The token expires at {new Date(invite.expiresAt).toLocaleTimeString()}.</p>
           <code className="pairing-command">{invite.command}</code>
+          <details className="pairing-powershell">
+            <summary>Use PowerShell 7.3 or later</summary>
+            <p>Run this command and paste the token when prompted.</p>
+            <code className="pairing-command">{invite.powershellCommand}</code>
+          </details>
           <label className="field-label invite-token-label">Invite token<input readOnly value={invite.token} onFocus={event => event.currentTarget.select()} aria-label="Invite token; select and copy" /></label>
           <p>After joining, run <code>trousse daemon start</code> to connect the device.</p>
         </div>}

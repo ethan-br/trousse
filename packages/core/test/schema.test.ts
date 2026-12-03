@@ -328,9 +328,6 @@ describe("strict persisted decoding", () => {
 
   test("still accepts valid persisted values", () => {
     expect(decodeScopeManifest({ skills: {}, mcps: {} })).toEqual({ skills: {}, mcps: {} });
-    expect(decodeScopeManifest({ displayName: "Studio laptop" }).displayName).toBe("Studio laptop");
-    expect(() => decodeScopeManifest({ displayName: "" })).toThrow(ValidationError);
-    expect(() => decodeScopeManifest({ displayName: "bad\nname" })).toThrow(ValidationError);
     expect(
       decodeStoreMeta({ version: 1, storeId: "s", createdAt: "now" }).storeId,
     ).toBe("s");

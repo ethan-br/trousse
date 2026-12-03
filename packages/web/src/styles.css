@@ -61,6 +61,9 @@
 }
 .invite-token-label { max-width: 520px; margin-bottom: 0; }
 .invite-token-label input { font-family: var(--mono); }
+.pairing-powershell { margin-top: 10px; font-size: .875rem; }
+.pairing-powershell summary { cursor: pointer; }
+.pairing-powershell p { margin-top: 8px; }
 
 @media (max-width: 860px) {
   .machine-scope-form { grid-template-columns: 1fr 1fr; }
