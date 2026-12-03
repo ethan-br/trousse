@@ -70,7 +70,7 @@ interface JournalV1 {
 }
 
 const now = (): string => new Date().toISOString();
-const safeId = (id: string): boolean => /^[a-zA-Z0-9_-]{1,96}$/.test(id);
+export const TARGET_ID_PATTERN = /^[a-zA-Z0-9_-]{1,96}$/;
 const textHash = (value: string | null): string | undefined => value === null ? undefined : sha256Hex(value);
 const readJson = async (filePath: string): Promise<unknown> => {
   try { return JSON.parse(await fs.readFile(filePath, "utf8")) as unknown; }
@@ -454,7 +454,8 @@ const matchesOwnedSkillHash = (ownedSha256: string | undefined, current: PathSna
 };
 const fileSnapshot = (contents: string): PathSnapshot => ({ kind: "file", bytes: Buffer.from(contents).toString("base64"), sha256: sha256Hex(contents), mode: 0o600 });
 
-const assertNoInterruptedJournals = async (ctx: EngineContext): Promise<void> => {
+/** Call while holding the state lock before modifying files that rollback may need. */
+export const assertNoInterruptedJournals = async (ctx: EngineContext): Promise<void> => {
   const directory = path.join(ctx.stateDir, "backups");
   let files: string[];
   try { files = await fs.readdir(directory); } catch { return; }
@@ -463,7 +464,7 @@ const assertNoInterruptedJournals = async (ctx: EngineContext): Promise<void> =>
     if (value === undefined) continue;
     const journal = parseJournal(path.join(directory, file), value);
     if (journal.status === "prepared" || journal.status === "rolling-back") {
-      throw new ConflictError({ message: `application ${journal.applicationId} has an interrupted ${journal.status} journal; run rollback first`, conflicts: [journal.applicationId] });
+      throw new ConflictError({ code: "interrupted_application", message: `application ${journal.applicationId} has an interrupted ${journal.status} journal; run rollback first`, conflicts: [journal.applicationId] });
     }
   }
 };
@@ -476,8 +477,8 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
     const plan = await planMachineUnlocked(ctx);
     const internal = planInternals.get(plan);
     if (!internal) throw new ValidationError({ message: "plan is missing internal outputs" });
-    if (options.expectedPlanDigest && options.expectedPlanDigest !== plan.planDigest) throw new ConflictError({ message: "plan changed since confirmation", conflicts: ["plan digest mismatch"] });
-    if (plan.conflicts.length > 0 && !options.force) throw new ConflictError({ message: "plan has conflicts; pass force to apply explicitly", conflicts: plan.conflicts });
+    if (options.expectedPlanDigest && options.expectedPlanDigest !== plan.planDigest) throw new ConflictError({ code: "plan_digest_mismatch", message: "plan changed since confirmation", conflicts: ["plan digest mismatch"] });
+    if (plan.conflicts.length > 0 && !options.force) throw new ConflictError({ code: "plan_conflict", message: "plan has conflicts; pass force to apply explicitly", conflicts: plan.conflicts });
     const appId = `${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14)}-${randomUUID().slice(0, 8)}`;
     const guard = await containRoot(ctx.stateDir);
     const backupDir = path.join(guard.root, "backups", appId);
@@ -501,7 +502,7 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
         if (!targetRoot) throw new ValidationError({ message: `skill destination is not under a configured target: ${targetPath}` });
         await (await containRoot(targetRoot)).assertContained(targetPath);
       }
-      if (snapshotDigest(await snapshotPath(targetPath)) !== plan.preimageDigests[targetPath]) throw new ConflictError({ message: `destination changed since planning: ${targetPath}`, conflicts: [targetPath] });
+      if (snapshotDigest(await snapshotPath(targetPath)) !== plan.preimageDigests[targetPath]) throw new ConflictError({ code: "destination_changed", message: `destination changed since planning: ${targetPath}`, conflicts: [targetPath] });
     }
     const changes: { path: string; backupPath: string; before: PathSnapshot | null; after: PathSnapshot | null; afterHash: string | null }[] = [];
     let index = 0;
@@ -880,7 +881,7 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
 };
 
 export const remapTarget = async (ctx: EngineContext, targetId: string, nextPaths: { readonly config?: string; readonly skills?: string }, expectedMapping?: Pick<AdapterTarget, "config" | "skills" | "adapter">): Promise<void> => {
-  if (!safeId(targetId)) throw new ValidationError({ message: "invalid target id" });
+  if (!TARGET_ID_PATTERN.test(targetId)) throw new ValidationError({ message: "invalid target id" });
   await withStateLock(ctx.stateDir, async () => {
     await assertNoInterruptedJournals(ctx);
     const machinePath = ctx.machineConfigPath ?? path.join(ctx.stateDir, "machine.json");
@@ -892,7 +893,7 @@ export const remapTarget = async (ctx: EngineContext, targetId: string, nextPath
     const currentMapping = decoded.targets[targetId];
     if (!currentMapping) throw new ValidationError({ message: `unknown target ${targetId}` });
     if (expectedMapping && (expectedMapping.config !== currentMapping.config || expectedMapping.skills !== currentMapping.skills || expectedMapping.adapter !== currentMapping.adapter)) {
-      throw new ConflictError({ message: "Target mapping changed. Refresh the paths and review the remap again.", conflicts: [targetId] });
+      throw new ConflictError({ code: "target_mapping_changed", message: "Target mapping changed. Review the latest paths before remapping.", conflicts: [targetId] });
     }
     const updated = { ...currentMapping, ...nextPaths };
     const updatedConfig = { ...decoded, targets: { ...decoded.targets, [targetId]: updated } };

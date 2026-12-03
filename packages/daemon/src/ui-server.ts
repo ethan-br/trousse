@@ -5,7 +5,7 @@ import { Effect } from "effect";
 import {
   ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
   ADAPTER_REGISTRY, adoptItems, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, remapTarget, runDoctor, runVerify, VaultLockedError,
-  listApplications, localDaemonStatus, resolveScope, validateSkillFrontmatter, isPortableRelativePath,
+  assertNoInterruptedJournals, ConflictError, TARGET_ID_PATTERN, listApplications, localDaemonStatus, resolveScope, validateSkillFrontmatter, isPortableRelativePath,
 } from "@trousse/core";
 import type { AdapterId, EngineContext, McpConfig, ScopeManifest, PathSnapshot } from "@trousse/core";
 import { authorizeOAuth, ensureVaultKey, makeLiveKeychain, makeVaultService, oauthTokenId, withFileLock, type VaultApi } from "@trousse/proxy";
@@ -379,6 +379,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       if (options.mode === "hub") return localTargetsOnly();
       const machinePath = path.join(options.stateDir, "machine.json");
       const added = await withWriteLock(async () => {
+        await assertNoInterruptedJournals(context);
         const stateGuard = await containRoot(options.stateDir);
         await stateGuard.assertContained(machinePath);
         const raw = await readJson(machinePath, null);
@@ -398,7 +399,11 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
           await atomicWriteFile(machinePath, canonicalJsonString(updated), 0o600);
         }
         return newTargets;
+      }).catch((error: unknown) => {
+        if (error instanceof ConflictError && error.code === "interrupted_application") return null;
+        throw error;
       });
+      if (!added) return json({ code: "interrupted_application", message: "An operation was interrupted. Recover it in Application history before refreshing targets." }, 409);
       if (added.length) await broadcast();
       return json({ added });
     }
@@ -406,7 +411,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     if (remap && request.method === "PUT") {
       if (options.mode === "hub") return localTargetsOnly();
       const targetId = remap[1]!;
-      if (!ID_PATTERN.test(targetId)) return json({ code: "invalid_target", message: "Invalid target id" }, 400);
+      if (!TARGET_ID_PATTERN.test(targetId)) return json({ code: "invalid_target", message: "Invalid target id" }, 400);
       const body = await request.json() as { config?: unknown; skills?: unknown; expectedMapping?: Record<string, unknown> };
       const expected = body.expectedMapping;
       if (!expected || typeof expected.config !== "string" || typeof expected.skills !== "string" || !ADAPTER_IDS.includes(expected.adapter as AdapterId)) {
@@ -418,7 +423,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         await remapTarget(context, targetId, paths, { config: expected.config, skills: expected.skills, adapter: expected.adapter as AdapterId });
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : "Target remap failed";
-        return json({ code: "target_remap_failed", message }, 409);
+        return json({ code: cause instanceof ConflictError && cause.code ? cause.code : "target_remap_failed", message }, 409);
       }
       await broadcast();
       return json({ targetId, remapped: true });
@@ -594,11 +599,17 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         const plan = envelope.result.plan as { planDigest: string; actions: readonly unknown[] };
         return json({ id: envelope.result.applicationId, appliedAt: new Date().toISOString(), planDigest: plan.planDigest, summary: `${plan.actions.length} changes` });
       }
-      const result = await applyPlan(context, { expectedPlanDigest, force }).catch((error: unknown) => {
-        if ((error as { _tag?: string })._tag === "ConflictError" && error instanceof Error && error.message.includes("plan changed since confirmation")) return null;
-        throw error;
-      });
-      if (!result) return json({ code: "plan_digest_mismatch", message: "Plan changed; review it before applying" }, 409);
+      let result: Awaited<ReturnType<typeof applyPlan>>;
+      try { result = await applyPlan(context, { expectedPlanDigest, force }); }
+      catch (error) {
+        if (!(error instanceof ConflictError)) throw error;
+        const message = error.code === "interrupted_application"
+          ? "An operation was interrupted. Recover it in Application history before applying."
+          : error.code === "plan_conflict"
+            ? "This plan has conflicts. Review them before confirming force apply."
+            : "Plan or destination changed. Refresh and review the plan again.";
+        return json({ code: error.code ?? "apply_conflict", message }, 409);
+      }
       await broadcast();
       return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: result.plan.planDigest, summary: `${result.plan.actions.length} changes` });
     }

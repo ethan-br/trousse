@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type EffectiveConfig, type Inventory, type TargetMapping } from "../api";
+import { api, ApiError, type EffectiveConfig, type Inventory, type TargetMapping } from "../api";
 import { useModalFocusTrap } from "../lib/use-modal-focus-trap";
 
 type Tab = "effective" | "targets";
@@ -7,7 +7,7 @@ interface Props {
   inventory: Inventory;
   machineId?: string;
   onClose: () => void;
-  onRefresh: () => void;
+  onRefresh: () => Promise<void>;
   onOpenApply: () => void;
 }
 
@@ -44,11 +44,20 @@ export function OperationsDrawer({ inventory, machineId, onClose, onRefresh, onO
     setBusy(true); setError(""); setNotice("");
     try {
       const result = await api.targets.refresh();
-      onRefresh();
+      await onRefresh();
       setNotice(result.added.length ? `Added ${result.added.length} detected target${result.added.length === 1 ? "" : "s"}: ${result.added.map(target => target.id).join(", ")}.` : "No new targets found. Existing target paths were kept.");
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not refresh targets."); }
     finally { setBusy(false); }
   };
+
+  useEffect(() => {
+    if (!editing) return;
+    const saved = inventory.targets[editing.id];
+    if (saved?.adapter === editing.current.adapter && saved.config === editing.current.config && saved.skills === editing.current.skills) return;
+    setEditing(null);
+    setReviewed(false);
+    setNotice("The saved target paths changed. Open Remap to review the latest paths.");
+  }, [editing, inventory.targets]);
 
   const changedPaths = editing ? {
     ...(editing.config.trim() !== editing.current.config ? { config: editing.config.trim() } : {}),
@@ -60,10 +69,14 @@ export function OperationsDrawer({ inventory, machineId, onClose, onRefresh, onO
     try {
       await api.targets.remap(editing.id, changedPaths, { config: editing.current.config, skills: editing.current.skills, adapter: editing.current.adapter });
       setNotice(`Updated paths for ${editing.id}.`);
-      setEditing(null); setReviewed(false); onRefresh();
+      setEditing(null); setReviewed(false); await onRefresh();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Target remap failed.");
       setReviewed(false);
+      if (cause instanceof ApiError && cause.code === "target_mapping_changed") {
+        setEditing(null);
+        await onRefresh();
+      }
     }
     finally { setBusy(false); }
   };
