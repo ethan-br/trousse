@@ -528,18 +528,31 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     if (pathname === "/api/discover" && request.method === "POST") {
       const targets = context.targets ?? await discoverTargets(); const scope = await resolveScope(options.storeRoot, machineId);
-      const harnesses = targets.map(t => ({ id: t.adapter ?? t.id, name: t.id, path: t.config, available: true }));
+      const pathIsFile = async (filePath: string): Promise<boolean> => { try { return (await fs.stat(filePath)).isFile(); } catch { return false; } };
+      const pathIsDirectory = async (dirPath: string): Promise<boolean> => { try { return (await fs.stat(dirPath)).isDirectory(); } catch { return false; } };
+      const targetStates = await Promise.all(targets.map(async target => {
+        const [hasConfig, hasSkills] = await Promise.all([pathIsFile(target.config), pathIsDirectory(target.skills)]);
+        return { target, hasConfig, hasSkills };
+      }));
+      const harnesses = targetStates.map(({ target, hasConfig, hasSkills }) => {
+        const foundPath = hasConfig ? target.config : hasSkills ? target.skills : undefined;
+        return { id: target.adapter ?? target.id, name: target.id, ...(foundPath ? { path: foundPath } : {}), available: hasConfig || hasSkills };
+      });
       const skills: { id: string; name: string; harness: import("@trousse/core").AdapterId; targetId: string; path: string; adopted: boolean }[] = [];
       const mcps: { id: string; name: string; harness: import("@trousse/core").AdapterId; targetId: string; path: string; adopted: boolean }[] = [];
-      for (const target of targets) {
+      for (const { target, hasConfig, hasSkills } of targetStates) {
         const adapterId = target.adapter ?? target.id as keyof typeof ADAPTER_REGISTRY; const adapter = ADAPTER_REGISTRY[adapterId]; if (!adapter) continue;
-        let document; try { document = await adapter.readDocument(target.config); } catch { document = undefined; }
-        for (const entry of document?.readEntries() ?? []) {
-          if (isProviderDefaultMcp(adapter.id, entry)) continue;
-          mcps.push({ id: entry.id, name: entry.id, harness: adapter.id, targetId: target.id, path: target.config, adopted: Boolean(scope.mcps[entry.id]) });
+        if (hasConfig) {
+          let document; try { document = await adapter.readDocument(target.config); } catch { document = undefined; }
+          for (const entry of document?.readEntries() ?? []) {
+            if (isProviderDefaultMcp(adapter.id, entry, target.id)) continue;
+            mcps.push({ id: entry.id, name: entry.id, harness: adapter.id, targetId: target.id, path: target.config, adopted: Boolean(scope.mcps[entry.id]) });
+          }
         }
-        let dirs: string[] = []; try { dirs = await fs.readdir(target.skills); } catch {}
-        for (const id of dirs) { if (!ID_PATTERN.test(id)) continue; const skillFile = path.join(target.skills, id, "SKILL.md"); try { const md = await fs.readFile(skillFile, "utf8"); const frontmatter = validateSkillFrontmatter(md, skillFile); skills.push({ id, name: String(frontmatter.name), harness: adapter.id, targetId: target.id, path: skillFile, adopted: Boolean(scope.skills[id]) }); } catch {} }
+        if (hasSkills) {
+          let dirs: string[] = []; try { dirs = await fs.readdir(target.skills); } catch {}
+          for (const id of dirs) { if (!ID_PATTERN.test(id)) continue; const skillFile = path.join(target.skills, id, "SKILL.md"); try { const md = await fs.readFile(skillFile, "utf8"); const frontmatter = validateSkillFrontmatter(md, skillFile); skills.push({ id, name: String(frontmatter.name), harness: adapter.id, targetId: target.id, path: skillFile, adopted: Boolean(scope.skills[id]) }); } catch {} }
+        }
       }
       return json({ harnesses, skills, mcps });
     }

@@ -224,6 +224,17 @@ describe("harness adapters", () => {
     });
   });
 
+  test("discoverTargets requires config files to be files and skills paths to be directories", async () => {
+    await withTempDir(async (home) => {
+      await fs.mkdir(path.join(home, ".claude.json"), { recursive: true });
+      await writeTextFile(path.join(home, ".claude", "skills"), "not a directory\n");
+      await fs.mkdir(path.join(home, ".codex", "skills"), { recursive: true });
+      const { discoverTargets } = await import("../src/adapters/discover");
+      const targets = await discoverTargets({ homeDir: home });
+      expect(targets.map((target) => target.id)).toEqual(["codex"]);
+    });
+  });
+
   test("identifies provider-default MCPs per adapter without matching user-added MCPs", async () => {
     const { detectShadowMcps, isProviderDefaultMcp } = await import("../src/adapters/discover");
 
@@ -252,7 +263,9 @@ describe("harness adapters", () => {
     expect(isProviderDefaultMcp("cursor", { id: "playwright", value: { command: "npx", args: ["@playwright/mcp"] } })).toBe(false);
 
     // Antigravity / OpenCode
-    expect(isProviderDefaultMcp("antigravity", { id: "t3-code", value: { command: "node" } })).toBe(true);
+    const entry = { id: "t3-code", value: { command: "node" } };
+    expect(isProviderDefaultMcp("antigravity", entry, "t3-antigravity-test")).toBe(true);
+    expect(isProviderDefaultMcp("antigravity", entry, "antigravity")).toBe(false);
     expect(isProviderDefaultMcp("antigravity", { id: "github", value: { httpUrl: "https://api.githubcopilot.com/mcp/" } })).toBe(false);
     expect(isProviderDefaultMcp("opencode", { id: "node_repl", value: { type: "local", command: ["node"] } })).toBe(false);
 

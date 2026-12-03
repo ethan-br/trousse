@@ -4,7 +4,7 @@ import type { McpConfig } from "../schema";
 import { JsonConfigDoc } from "./json-doc";
 import { mcpFromNative, type AdapterTarget, type HarnessAdapter, type NativeEntry } from "./types";
 
-const ANTIGRAVITY_DEFAULT_MCPS = new Set(["t3-code"]);
+const T3_ANTIGRAVITY_TARGET_PREFIX = "t3-antigravity-";
 
 export const antigravityAdapter: HarnessAdapter = {
   id: "antigravity", displayName: "Antigravity",
@@ -19,7 +19,7 @@ export const antigravityAdapter: HarnessAdapter = {
     ? { httpUrl: config.url, headers: config.headers ?? {} }
     : { command: config.command, args: config.args ?? [], env: config.env ?? {}, cwd: config.cwd },
   decodeMcp: (_id, value) => mcpFromNative(_id, value["url"] === undefined && typeof value["httpUrl"] === "string" ? { ...value, url: value["httpUrl"] } : value),
-  isDefaultMcp: (id) => ANTIGRAVITY_DEFAULT_MCPS.has(id.toLowerCase()),
+  isDefaultMcp: (id, _value, targetId) => targetId.startsWith(T3_ANTIGRAVITY_TARGET_PREFIX) && id.toLowerCase() === "t3-code",
   doctorWarnings: (_target, entries: readonly NativeEntry[]) => entries.some((entry) => entry.value["oauth"] !== undefined)
     ? ["Antigravity uses headless ACP and does not support native OAuth; configure proxy-managed auth instead."]
     : [],
@@ -62,7 +62,7 @@ export const findT3AntigravityTargets = async (homeDir: string, pathModule: type
       try { realGemini = await fs.realpath(geminiSkills); } catch { /* Not linked to a standalone Gemini path. */ }
       if (real !== providerRoot && !real.startsWith(`${providerRoot}${pathModule.sep}`) && real !== realGemini) continue;
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue; try { await fs.lstat(skills); continue; } catch { /* Missing skills can be created. */ } }
-    targets.push({ id: `t3-antigravity-${hash}`, adapter: "antigravity", config, skills });
+    targets.push({ id: `${T3_ANTIGRAVITY_TARGET_PREFIX}${hash}`, adapter: "antigravity", config, skills });
   }
   return targets;
 };

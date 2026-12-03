@@ -349,6 +349,65 @@ describe("local UI server", () => {
     } finally { await server.stop(true); provider.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 20_000);
 
+  test("discover reports the actual existing path and marks missing targets unavailable", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-discover-paths-"));
+    const storeRoot = path.join(dir, "store");
+    const stateDir = path.join(dir, "state");
+    const home = path.join(dir, "home");
+    const claudeConfig = path.join(home, ".claude.json");
+    const claudeSkills = path.join(home, ".claude", "skills");
+    const codexConfig = path.join(home, ".codex", "config.toml");
+    const codexSkills = path.join(home, ".codex", "skills");
+    const cursorConfig = path.join(home, ".cursor", "mcp.json");
+    const cursorSkills = path.join(home, ".cursor", "skills");
+    await mkdir(path.join(claudeSkills, "demo-skill"), { recursive: true });
+    await writeFile(path.join(claudeSkills, "demo-skill", "SKILL.md"), "---\nname: demo-skill\ndescription: Demo skill.\n---\n# Demo\n");
+    await mkdir(path.dirname(codexConfig), { recursive: true });
+    await writeFile(codexConfig, '[mcp_servers.docs]\nurl = "https://docs.example/mcp"\n');
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({
+      machine: "test",
+      sync: { mode: "folder", storePath: storeRoot },
+      targets: {
+        "claude-code": { adapter: "claude-code", config: claudeConfig, skills: claudeSkills },
+        codex: { adapter: "codex", config: codexConfig, skills: codexSkills },
+        cursor: { adapter: "cursor", config: cursorConfig, skills: cursorSkills },
+      },
+    }));
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 });
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`);
+      const auth = await authResponse.json() as { csrfToken: string };
+      const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const response = await fetch(`${origin}/api/discover`, {
+        method: "POST",
+        headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json() as {
+        harnesses: { id: string; name: string; path?: string; available: boolean }[];
+        skills: { id: string; name: string; harness: string; targetId: string; path: string; adopted: boolean }[];
+        mcps: { id: string; name: string; harness: string; targetId: string; path: string; adopted: boolean }[];
+      };
+      expect(body.harnesses).toEqual([
+        { id: "claude-code", name: "claude-code", path: claudeSkills, available: true },
+        { id: "codex", name: "codex", path: codexConfig, available: true },
+        { id: "cursor", name: "cursor", available: false },
+      ]);
+      expect(body.skills).toEqual([
+        { id: "demo-skill", name: "demo-skill", harness: "claude-code", targetId: "claude-code", path: path.join(claudeSkills, "demo-skill", "SKILL.md"), adopted: false },
+      ]);
+      expect(body.mcps).toEqual([
+        { id: "docs", name: "docs", harness: "codex", targetId: "codex", path: codexConfig, adopted: false },
+      ]);
+    } finally {
+      await server.stop(true);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   test("discover excludes provider-default MCPs and returns only user-added MCPs", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-discover-defaults-"));
     const storeRoot = path.join(dir, "store");
@@ -357,6 +416,7 @@ describe("local UI server", () => {
     const claudeConfig = path.join(dir, "claude", ".claude.json");
     const cursorConfig = path.join(dir, "cursor", "mcp.json");
     const antigravityConfig = path.join(dir, "antigravity", "mcp_config.json");
+    const standaloneConfig = path.join(dir, "antigravity", "standalone.json");
     await mkdir(path.dirname(codexConfig), { recursive: true });
     await mkdir(path.dirname(claudeConfig), { recursive: true });
     await mkdir(path.dirname(cursorConfig), { recursive: true });
@@ -396,6 +456,7 @@ describe("local UI server", () => {
         },
       }),
     );
+    await writeFile(standaloneConfig, JSON.stringify({ mcpServers: { "t3-code": { command: "custom" } } }));
     await writeFile(
       path.join(stateDir, "machine.json"),
       JSON.stringify({
@@ -405,7 +466,8 @@ describe("local UI server", () => {
           codex: { adapter: "codex", config: codexConfig, skills: path.join(dir, "codex", "skills") },
           "claude-code": { adapter: "claude-code", config: claudeConfig, skills: path.join(dir, "claude", "skills") },
           cursor: { adapter: "cursor", config: cursorConfig, skills: path.join(dir, "cursor", "skills") },
-          antigravity: { adapter: "antigravity", config: antigravityConfig, skills: path.join(dir, "antigravity", "skills") },
+          "t3-antigravity-test": { adapter: "antigravity", config: antigravityConfig, skills: path.join(dir, "antigravity", "skills") },
+          antigravity: { adapter: "antigravity", config: standaloneConfig, skills: path.join(dir, "antigravity", "standalone-skills") },
         },
       }),
     );
@@ -424,6 +486,7 @@ describe("local UI server", () => {
       const discovered = await response.json() as { mcps: { id: string; harness: string }[] };
       expect(discovered.mcps.map((item) => `${item.harness}/${item.id}`).sort()).toEqual([
         "antigravity/custom",
+        "antigravity/t3-code",
         "claude-code/linear",
         "codex/github",
         "cursor/filesystem",

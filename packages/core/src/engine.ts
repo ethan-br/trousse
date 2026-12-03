@@ -765,7 +765,7 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
     } catch { continue; }
     for (const entry of doc.readEntries()) {
       if (wanted && !wanted.has(entry.id)) continue;
-      if (isProviderDefaultMcp(adapter.id, entry)) { skipped.push(`${target.id}/${entry.id}: provider default MCP`); continue; }
+      if (isProviderDefaultMcp(adapter.id, entry, target.id)) { skipped.push(`${target.id}/${entry.id}: provider default MCP`); continue; }
       if (!ID_PATTERN.test(entry.id)) { skipped.push(`${target.id}/${entry.id}: invalid id`); continue; }
       if (isTrousseManagedNative(entry.value, ctx.trousseExecutable)) { skipped.push(`${target.id}/${entry.id}: already managed by Trousse proxy/exec`); continue; }
       const config = adapter.decodeMcp(entry.id, entry.value);
@@ -1060,7 +1060,7 @@ export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {})
       for (const message of warnings) findings.push({ level: "warning", message });
       if (options.checkExecutables !== false) {
         for (const entry of doc.readEntries()) {
-          if (isProviderDefaultMcp(adapter.id, entry)) continue;
+          if (isProviderDefaultMcp(adapter.id, entry, target.id)) continue;
           const commandValue = entry.value["command"];
           const command = typeof commandValue === "string" ? commandValue : Array.isArray(commandValue) && typeof commandValue[0] === "string" ? commandValue[0] : undefined;
           if (command && !path.isAbsolute(command) && !(await executableOnPath(command))) findings.push({ level: "warning", message: `local executable is missing for ${target.id}/${entry.id}` });
