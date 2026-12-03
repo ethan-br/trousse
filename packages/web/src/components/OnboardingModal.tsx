@@ -20,8 +20,8 @@ export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: 
   const [scan, setScan] = useState<Scan>({ status: "loading" });
   const [scanAttempt, setScanAttempt] = useState(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const machineScope = machine ? `machine:${machine.id}` as const : undefined;
-  const [selectedScope, setSelectedScope] = useState<ScopeId>(isHub ? "shared" : machineScope ?? "shared");
+  const machineScope = !isHub && machine ? `machine:${machine.id}` as const : undefined;
+  const [selectedScope, setSelectedScope] = useState<ScopeId>(machineScope ?? "shared");
   const scope: ScopeId = machineScope === selectedScope ? selectedScope : "shared";
   const [adoptionError, setAdoptionError] = useState("");
   const [adoptionResult, setAdoptionResult] = useState<(AdoptionResult & { requested: number }) | null>(null);
@@ -149,7 +149,7 @@ export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: 
             <div className="onboarding-scope-options">
               <label className="onboarding-scope-option">
                 <input type="radio" name="adoption-scope" value={machineScope} checked={scope === machineScope} onChange={() => setSelectedScope(machineScope)} />
-                <span><strong>{isHub ? "Hub host" : "This machine"}</strong><small>Save for {machine.name} only.</small></span>
+                <span><strong>This machine</strong><small>Save for {machine.name} only.</small></span>
               </label>
               <label className="onboarding-scope-option">
                 <input type="radio" name="adoption-scope" value="shared" checked={scope === "shared"} onChange={() => setSelectedScope("shared")} />

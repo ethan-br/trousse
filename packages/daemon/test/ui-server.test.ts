@@ -392,4 +392,63 @@ describe("local UI server", () => {
       finally { proxy.stop(true); }
     } finally { await server.stop(true); provider.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 20_000);
+
+  test("discover reports the actual existing path and marks missing targets unavailable", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-discover-paths-"));
+    const storeRoot = path.join(dir, "store");
+    const stateDir = path.join(dir, "state");
+    const home = path.join(dir, "home");
+    const claudeConfig = path.join(home, ".claude.json");
+    const claudeSkills = path.join(home, ".claude", "skills");
+    const codexConfig = path.join(home, ".codex", "config.toml");
+    const codexSkills = path.join(home, ".codex", "skills");
+    const cursorConfig = path.join(home, ".cursor", "mcp.json");
+    const cursorSkills = path.join(home, ".cursor", "skills");
+    await mkdir(path.join(claudeSkills, "demo-skill"), { recursive: true });
+    await writeFile(path.join(claudeSkills, "demo-skill", "SKILL.md"), "---\nname: demo-skill\ndescription: Demo skill.\n---\n# Demo\n");
+    await mkdir(path.dirname(codexConfig), { recursive: true });
+    await writeFile(codexConfig, '[mcp_servers.docs]\nurl = "https://docs.example/mcp"\n');
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({
+      machine: "test",
+      sync: { mode: "folder", storePath: storeRoot },
+      targets: {
+        "claude-code": { adapter: "claude-code", config: claudeConfig, skills: claudeSkills },
+        codex: { adapter: "codex", config: codexConfig, skills: codexSkills },
+        cursor: { adapter: "cursor", config: cursorConfig, skills: cursorSkills },
+      },
+    }));
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 });
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`);
+      const auth = await authResponse.json() as { csrfToken: string };
+      const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const response = await fetch(`${origin}/api/discover`, {
+        method: "POST",
+        headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json() as {
+        harnesses: { id: string; name: string; path?: string; available: boolean }[];
+        skills: { id: string; name: string; harness: string; targetId: string; path: string; adopted: boolean }[];
+        mcps: { id: string; name: string; harness: string; targetId: string; path: string; adopted: boolean }[];
+      };
+      expect(body.harnesses).toEqual([
+        { id: "claude-code", name: "claude-code", path: claudeSkills, available: true },
+        { id: "codex", name: "codex", path: codexConfig, available: true },
+        { id: "cursor", name: "cursor", available: false },
+      ]);
+      expect(body.skills).toEqual([
+        { id: "demo-skill", name: "demo-skill", harness: "claude-code", targetId: "claude-code", path: path.join(claudeSkills, "demo-skill", "SKILL.md"), adopted: false },
+      ]);
+      expect(body.mcps).toEqual([
+        { id: "docs", name: "docs", harness: "codex", targetId: "codex", path: codexConfig, adopted: false },
+      ]);
+    } finally {
+      await server.stop(true);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
