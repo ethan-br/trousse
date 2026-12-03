@@ -23,7 +23,8 @@ export interface PlanChange { kind: "add" | "update" | "remove" | "conflict" | s
 export interface PlanResult { planDigest: string; revision: string; machineId?: string; changes: readonly PlanChange[]; warnings: readonly { message: string; code?: string }[]; conflicts: readonly { itemId: string; message: string }[] }
 export interface ApplicationRecord { id: string; machineId?: string; appliedAt: string; planDigest?: string; summary?: string; canRollback?: boolean; status?: "prepared" | "applied" | "rolling-back" | "rolled-back" }
 export interface VaultStatus { unlocked: boolean; revision: string; recoveryHint?: string; secrets: readonly { name: string }[]; oauth: readonly { mcpId: string; connected: boolean; mode?: string; expiresAt?: string }[] }
-export interface DiscoveryResult { harnesses: readonly { id: AdapterId; name: string; path?: string; available: boolean }[]; skills: readonly { id: string; name: string; harness: AdapterId; targetId?: string; path: string; adopted?: boolean }[]; mcps: readonly { id: string; name: string; harness: AdapterId; targetId?: string; path: string; adopted?: boolean }[] }
+export interface DiscoverySource { id: string; name: string; harness: AdapterId; targetId?: string; path: string; adopted?: boolean }
+export interface DiscoveryResult { harnesses: readonly { id: AdapterId; name: string; path?: string; available: boolean }[]; skills: readonly DiscoverySource[]; mcps: readonly DiscoverySource[] }
 export interface TargetMapping { id: string; adapter: AdapterId; config: string; skills: string; label?: string }
 export interface EffectiveConfig {
   machineId: string;

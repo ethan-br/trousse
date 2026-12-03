@@ -4,7 +4,7 @@ import { api, setCsrfToken } from "../src/api";
 import { isSafeOAuthNavigationUrl } from "../src/lib/oauth-url";
 import { planConfirmationMatches } from "../src/lib/plan-confirmation";
 import { scopeBadge } from "../src/lib/scope-resolution";
-import { defaultAdoptionKeys } from "../src/lib/onboarding-selection";
+import { groupAdoptionItems, selectedAdoptionItems } from "../src/lib/onboarding-selection";
 import { persistOnboardingDismissed, readOnboardingDismissed } from "../src/lib/onboarding-preference";
 import { formatPairs, parsePairs } from "../src/lib/mcp-draft";
 import { mergeScopeEntry } from "../src/lib/scope-resolution";
@@ -30,8 +30,56 @@ describe("PR review contracts",()=>{
  test("reset override is a conditional removal request",async()=>{let captured:{url:string;method:string;body:unknown}|undefined;globalThis.fetch=(async(input:string|URL,init?:RequestInit)=>{captured={url:String(input),method:String(init?.method),body:JSON.parse(String(init?.body))};return Response.json({revision:"r2"});}) as unknown as typeof fetch;await api.resetOverride("machine:abc","mcp","server","r1");expect(captured).toEqual({url:"/api/scopes/machine%3Aabc/mcps/server/reset",method:"PUT",body:{expectedRevision:"r1"}});});
  test("a delayed refresh after write one cannot make write two send a stale manifest with the new revision",async()=>{const initial={revision:"r1",scopes:{shared:{skills:{a:{enabled:true}}},machines:{}}} as unknown as Inventory;let seq=1;const delayedSeq=seq;let current=applyScopeSnapshot(initial,"shared",{skills:{a:{enabled:false}}},"r2");seq++;const second={...current.scopes.shared,skills:{...current.scopes.shared.skills,b:{enabled:true}}};let captured:unknown;globalThis.fetch=(async(_input:string|URL,init?:RequestInit)=>{captured=JSON.parse(String(init?.body));return Response.json({revision:"r3"});}) as unknown as typeof fetch;await api.saveScope("shared",second,current.revision);current=applyScopeSnapshot(current,"shared",second,"r3");const delayed={...initial,revision:"old-refresh"};if(delayedSeq===seq)current=delayed;expect(captured).toEqual({manifest:second,expectedRevision:"r2"});expect(current.revision).toBe("r3");expect(current.scopes.shared.skills).toEqual({a:{enabled:false},b:{enabled:true}});});
  test("confirmation is tied to both plan digest and machine",()=>{const confirmed={digest:"digest-a",machineId:"machine-a"};expect(planConfirmationMatches(confirmed,"digest-a","machine-a")).toBe(true);expect(planConfirmationMatches(confirmed,"digest-b","machine-a")).toBe(false);expect(planConfirmationMatches(confirmed,"digest-a","machine-b")).toBe(false);});
- test("discovery excludes already-adopted assets from default selection",()=>{const keys=defaultAdoptionKeys({harnesses:[],skills:[{id:"old",name:"Old",harness:"codex",path:"/old",adopted:true},{id:"new",name:"New",harness:"codex",path:"/new"}],mcps:[{id:"mcp",name:"MCP",harness:"cursor",path:"/mcp",adopted:true}]});expect([...keys]).toEqual(["skill:codex:new"]);});
- test("onboarding selection keeps duplicate adapter items independent by concrete target",()=>{const keys=defaultAdoptionKeys({harnesses:[],skills:[{id:"guide",name:"Guide A",harness:"codex",targetId:"codex-home",path:"/a"},{id:"guide",name:"Guide B",harness:"codex",targetId:"codex-project",path:"/b"}],mcps:[]});expect([...keys]).toEqual(["skill:codex-home:guide","skill:codex-project:guide"]);});
+ test("an already-adopted copy prevents the group from being selected", () => {
+   const items = groupAdoptionItems({
+     harnesses: [],
+     skills: [
+       { id: "old", name: "Old", harness: "codex", path: "/old" },
+       { id: "old", name: "Old", harness: "opencode", path: "/opencode/old", adopted: true },
+       { id: "new", name: "New", harness: "codex", path: "/new" },
+     ],
+     mcps: [{ id: "server", name: "Server", harness: "cursor", path: "/mcp", adopted: true }],
+   });
+   expect(items.map(({ key, adopted, selected }) => ({ key, adopted, selected }))).toEqual([
+     { key: "skill:old", adopted: true, selected: false },
+     { key: "skill:new", adopted: false, selected: true },
+     { key: "mcp:server", adopted: true, selected: false },
+   ]);
+   expect(selectedAdoptionItems(items, "shared").map(item => item.id)).toEqual(["new"]);
+ });
+ test("discovery groups by kind and id and adopts once from each chosen target", () => {
+   const items = groupAdoptionItems({
+     harnesses: [],
+     skills: [
+       { id: "guide", name: "Guide", harness: "codex", path: "/codex/guide" },
+       { id: "guide", name: "Local Guide", harness: "opencode", path: "/opencode/guide" },
+       { id: "other-guide", name: "Guide", harness: "codex", path: "/codex/other-guide" },
+     ],
+     mcps: [
+       { id: "guide", name: "Guide", harness: "antigravity", targetId: "antigravity-a", path: "/config-a" },
+       { id: "guide", name: "Guide", harness: "antigravity", targetId: "antigravity-b", path: "/config-b" },
+     ],
+   });
+   expect(items.map(item => item.key)).toEqual(["skill:guide", "skill:other-guide", "mcp:guide"]);
+   expect(items[0]?.sources.map(source => source.path)).toEqual(["/codex/guide", "/opencode/guide"]);
+   expect(items[2]?.sources.map(source => source.targetId)).toEqual(["antigravity-a", "antigravity-b"]);
+   expect(selectedAdoptionItems(items, "shared")).toMatchObject([
+     { id: "guide", kind: "skill", harness: "codex", scope: "shared" },
+     { id: "other-guide", kind: "skill", harness: "codex", scope: "shared" },
+     { id: "guide", kind: "mcp", targetId: "antigravity-a", scope: "shared" },
+   ]);
+
+   const [skill, otherSkill, mcp] = items;
+   const selection = [
+     { ...skill!, source: skill!.sources[1]! },
+     { ...otherSkill!, selected: false },
+     { ...mcp!, source: mcp!.sources[1]! },
+   ];
+   expect(selectedAdoptionItems(selection, "machine:local")).toEqual([
+     { id: "guide", kind: "skill", harness: "opencode", targetId: undefined, scope: "machine:local" },
+     { id: "guide", kind: "mcp", harness: "antigravity", targetId: "antigravity-b", scope: "machine:local" },
+   ]);
+ });
  test("dismissal is scoped to a workspace and carries over from the previous session preference", () => {
    const makeStorage = () => {
      const values = new Map<string, string>();

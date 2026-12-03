@@ -4,7 +4,7 @@ import path from "node:path";
 import { Effect } from "effect";
 import {
   ID_PATTERN, TARGET_ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, canonicalizePath, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
-  ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, importBundle, isProviderDefaultMcp, planMachine, applyPlan, rollbackApplication, remapTarget, runDoctor, runVerify, VaultLockedError,
+  ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, importBundle, isProviderDefaultMcp, isTrousseManagedNative, planMachine, applyPlan, rollbackApplication, remapTarget, runDoctor, runVerify, VaultLockedError,
   assertNoInterruptedJournals, ConflictError, listApplications, localDaemonStatus,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath, normalizeMachineDisplayName,
 } from "@trousse/core";
@@ -812,7 +812,9 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
           let document; try { document = await adapter.readDocument(target.config); } catch { document = undefined; }
           for (const entry of document?.readEntries() ?? []) {
             if (isProviderDefaultMcp(adapter.id, entry, target.id)) continue;
-            mcps.push({ id: entry.id, name: entry.id, harness: adapter.id, targetId: target.id, path: target.config, adopted: Boolean(scope.mcps[entry.id]) });
+            const adopted = Boolean(scope.mcps[entry.id]);
+            if (!adopted && (!ID_PATTERN.test(entry.id) || isTrousseManagedNative(entry.value, context.trousseExecutable) || adapter.decodeMcp(entry.id, entry.value) === null)) continue;
+            mcps.push({ id: entry.id, name: entry.id, harness: adapter.id, targetId: target.id, path: target.config, adopted });
           }
         }
         if (hasSkills) {
