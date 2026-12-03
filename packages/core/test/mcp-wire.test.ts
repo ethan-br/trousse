@@ -21,6 +21,13 @@ const antigravityTarget = (directory: string) => ({
   skills: path.join(directory, "antigravity", "skills"),
 });
 
+const grokTarget = (directory: string) => ({
+  id: "grok",
+  adapter: "grok" as const,
+  config: path.join(directory, ".grok", "config.toml"),
+  skills: path.join(directory, ".grok", "skills"),
+});
+
 const contextFor = async (
   directory: string,
   mcps: Record<string, unknown>,
@@ -134,6 +141,7 @@ describe("plan apply rollback wiring", () => {
     await withTempDir(async (directory) => {
       const codex = codexTarget(directory);
       const antigravity = antigravityTarget(directory);
+      await fs.mkdir(antigravity.skills, { recursive: true });
       const ctx = await contextFor(directory, {
         proxied: { url: "https://mcp.example/mcp", oauth: { mode: "proxy" }, targets: ["codex"] },
         keyed: { url: "https://keys.example/mcp", header_refs: { "x-api-key": "API_TOKEN" }, targets: ["codex"] },
@@ -188,9 +196,37 @@ describe("plan apply rollback wiring", () => {
     });
   });
 
+  test("Grok Build proxy writes TOML and readback never treats proxy credentials as adoptable config", async () => {
+    await withTempDir(async (directory) => {
+      const target = grokTarget(directory);
+      const ctx = await contextFor(directory, {
+        proxied: { url: "https://mcp.example/mcp", oauth: { mode: "proxy" }, targets: ["grok"] },
+      }, [target]);
+      const endpoint = { port: 40142, proxyToken: "grok-proxy-fixture-token" };
+      await fs.mkdir(ctx.stateDir, { recursive: true });
+      await fs.writeFile(path.join(ctx.stateDir, PROXY_STATE_FILENAME), `${JSON.stringify(endpoint)}\n`);
+      const plan = await planMachine(ctx);
+      expect(JSON.stringify(plan)).not.toContain(endpoint.proxyToken);
+      await applyPlan(ctx, { expectedPlanDigest: plan.planDigest });
+      const doc = await ADAPTER_REGISTRY.grok.readDocument(target.config);
+      const entry = doc.readEntries().find((item) => item.id === "proxied")?.value;
+      expect(entry?.["url"]).toBe(`http://127.0.0.1:${endpoint.port}/mcp/grok/proxied`);
+      expect(entry?.["headers"]).toEqual({ [PROXY_TOKEN_HEADER]: endpoint.proxyToken });
+      expect(entry?.["enabled"]).toBe(true);
+      const fresh = path.join(directory, "fresh");
+      const machineId = await createStore(fresh, {});
+      const adopted = await adoptItems({ storeRoot: fresh, stateDir: path.join(directory, "adopt-state"), machineId, targets: [target] });
+      expect(adopted.adopted).toEqual([]);
+      expect(adopted.skipped).toContain("grok/proxied: already managed by Trousse proxy/exec");
+      const manifest = await fs.readFile(path.join(fresh, "machines", machineId, "config.json"), "utf8");
+      expect(manifest).not.toContain(endpoint.proxyToken);
+    });
+  });
+
   test("still warns when an adapter cannot interpolate literal environment placeholders", async () => {
     await withTempDir(async (directory) => {
       const target = antigravityTarget(directory);
+      await fs.mkdir(target.skills, { recursive: true });
       const ctx = await contextFor(directory, {
         demo: { command: "tool", env: { MODE: "${HOME}" }, targets: ["antigravity"] },
       }, [target]);

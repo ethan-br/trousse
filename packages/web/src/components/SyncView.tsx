@@ -95,7 +95,7 @@ export function SyncView() {
           <div className="panel-heading"><div><h2>Switch to Folder</h2><p>Return to your Folder store and its previous machine ID. The Hub cache stays in place.</p></div></div>
           <form onSubmit={event => void saveFolder(event)} className="sync-form">
             <label className="field-label">Folder store path<input value={storePath} onChange={event => setStorePath(event.target.value)} placeholder="/Users/you/.trousse/store" autoComplete="off" spellCheck={false} /></label>
-            <button className="secondary-button" disabled={busy || !storePath.trim()}>{busy ? "Saving…" : "Use Folder mode"}</button>
+            <button className="secondary-button" disabled={busy}>{busy ? "Saving…" : "Use Folder mode"}</button>
           </form>
         </section>
       </>}

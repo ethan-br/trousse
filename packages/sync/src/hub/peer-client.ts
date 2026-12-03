@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import { Effect } from "effect";
 import { atomicWriteFile, computeStoreRevision, containRoot, isPortableRelativePath, MachineId } from "@trousse/core";
 import { type SyncBackendShape, decodeSnapshot } from "../backend";
-import { decodeHubMessage } from "./protocol";
+import { type PeerRpcMethod, decodeHubMessage } from "./protocol";
 import { withVaultLock } from "@trousse/proxy";
 import { validateHubUrl } from "./url";
 
@@ -45,7 +45,7 @@ export interface HubPeerClientOptions extends HubCredentials {
   readonly cachePath: string;
   readonly allowInsecureRemote?: boolean;
   readonly heartbeatMs?: number;
-  readonly onRpc?: Partial<Record<"plan" | "apply" | "rollback" | "doctor", (input: unknown) => Promise<unknown>>>;
+  readonly onRpc?: Partial<Record<PeerRpcMethod, (input: unknown) => Promise<unknown>>>;
   readonly onStoreUpdated?: (revision: string) => void;
   readonly onConnectionStatus?: (state: "connecting" | "connected" | "disconnected") => void;
 }
@@ -225,7 +225,17 @@ export class HubPeerClient {
       this.heartbeat = setInterval(() => socket.send(JSON.stringify({ type: "heartbeat", revision: this.revision })), this.options.heartbeatMs ?? 15_000);
     };
     socket.onmessage = (event) => { const task = this.handleMessage(String(event.data), socket).finally(() => this.activeTasks.delete(task)); this.activeTasks.add(task); };
-    socket.onclose = () => { if (this.heartbeat) clearInterval(this.heartbeat); this.heartbeat = null; if (this.socket === socket) this.socket = null; const readiness = this.socketReadiness.get(socket); if (readiness) readiness.failed = true; readiness?.reject(new Error("peer connection closed before snapshot readiness")); this.options.onConnectionStatus?.("disconnected"); if (!this.stopped) this.reconnectTimer = setTimeout(() => this.connect(), 1_000); };
+    socket.onclose = () => {
+      const readiness = this.socketReadiness.get(socket);
+      if (readiness) readiness.failed = true;
+      readiness?.reject(new Error("peer connection closed before snapshot readiness"));
+      if (this.socket !== socket) return;
+      if (this.heartbeat) clearInterval(this.heartbeat);
+      this.heartbeat = null;
+      this.socket = null;
+      this.options.onConnectionStatus?.("disconnected");
+      if (!this.stopped) this.reconnectTimer = setTimeout(() => this.connect(), 1_000);
+    };
     socket.onerror = () => socket.close();
   }
   private async handleMessage(raw: string, socket: WebSocket): Promise<void> {
@@ -256,6 +266,11 @@ export class HubPeerClient {
         } catch (error) {
           const tagged = error as { code?: string; _tag?: string; message?: string };
           if (tagged?.message === "peer not ready") return;
+          if (tagged?.code === "interrupted_application") {
+            // Keep the existing conflict prefix for older Hubs.
+            socket.send(JSON.stringify({ type: "rpc_result", requestId: message.requestId, ok: false, error: "stale_plan: interrupted_application" }));
+            return;
+          }
           const code = tagged?.code === "invalid_input" ? "invalid_input" : tagged?._tag === "ConflictError" || (tagged?.message ?? "").toLowerCase().includes("plan changed") ? "stale_plan" : "peer_error";
           socket.send(JSON.stringify({ type: "rpc_result", requestId: message.requestId, ok: false, error: `${code}: remote operation failed` }));
         }

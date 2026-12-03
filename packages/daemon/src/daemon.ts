@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { applyPlan, atomicWriteFile, containRoot, planMachine, protectStateDirectory, readProxyEndpoint, rollbackApplication, runDoctor, StorageError, withStateLock, writeProxyEndpoint, type EngineContext, type SyncModeConfig } from "@trousse/core";
+import { applyPlan, atomicWriteFile, containRoot, listApplications, planMachine, protectStateDirectory, readProxyEndpoint, rollbackApplication, runDoctor, StorageError, withStateLock, writeProxyEndpoint, type EngineContext, type SyncModeConfig } from "@trousse/core";
 import { acquireFileLock, startHttpProxy, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
 import type { RefreshLease } from "@trousse/proxy";
 import { HubPeerClient, syncConfigSignature, type HubPeerClientOptions } from "@trousse/sync";
@@ -45,15 +45,23 @@ export class TrousseDaemon {
         const context = this.options.engineContext ?? { storeRoot: hub.cachePath, stateDir: this.options.stateDir, machineId: hub.machineId };
         const allowInsecureRemote = this.options.syncConfig?.mode === "hub" ? this.options.syncConfig.allowInsecureRemote ?? hub.allowInsecureRemote : hub.allowInsecureRemote;
         this.peerClient = new HubPeerClient({ ...hub, allowInsecureRemote, onRpc: {
-          plan: async () => planMachine(context),
+          plan: async (input) => (input as { checkReviewedOperations?: unknown } | null)?.checkReviewedOperations === true
+            ? { planDigest: "", actions: [], reviewedOperations: true }
+            : { ...await planMachine(context), reviewedOperations: true },
+          history: async () => ({ applications: await listApplications(context) }),
+          "apply-reviewed": async (input) => {
+            const digest = (input as { expectedPlanDigest?: unknown } | null)?.expectedPlanDigest;
+            if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) throw Object.assign(new Error("expectedPlanDigest must be a SHA-256 digest"), { code: "invalid_input" });
+            return applyPlan(context, { expectedPlanDigest: digest, force: true });
+          },
           apply: async (input) => {
             if (!input || typeof input !== "object" || Array.isArray(input)) throw Object.assign(new Error("apply input must be an object"), { code: "invalid_input" });
             const body = input as { expectedPlanDigest?: unknown; force?: unknown };
             if (body.force !== undefined && typeof body.force !== "boolean") throw Object.assign(new Error("force must be a boolean"), { code: "invalid_input" });
             const digest = typeof body.expectedPlanDigest === "string" ? body.expectedPlanDigest.trim() : "";
             if (body.force !== true && !digest) throw Object.assign(new Error("expectedPlanDigest is required unless force is true"), { code: "invalid_input" });
-            if (body.force !== true && !/^[a-f0-9]{64}$/i.test(digest)) throw Object.assign(new Error("expectedPlanDigest must be a SHA-256 digest"), { code: "invalid_input" });
-            return applyPlan(context, { expectedPlanDigest: body.force === true ? undefined : digest, force: body.force === true });
+            if ((digest || body.expectedPlanDigest !== undefined) && !/^[a-f0-9]{64}$/i.test(digest)) throw Object.assign(new Error("expectedPlanDigest must be a SHA-256 digest"), { code: "invalid_input" });
+            return applyPlan(context, { expectedPlanDigest: digest || undefined, force: body.force === true });
           },
           rollback: async (input) => { const body = input as { applicationId: string }; await rollbackApplication(context, body.applicationId); return { rolledBack: true }; },
           doctor: async () => runDoctor(context),

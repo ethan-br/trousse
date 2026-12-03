@@ -3,8 +3,8 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import {
   atomicWriteFile, canonicalJsonString, canonicalizePath, containRoot, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta,
-  ID_PATTERN, localDaemonStatus, protectStateDirectory, readDaemonRecord, withStateLock,
-  type MachineLocalConfig, type SyncModeConfig,
+  ID_PATTERN, localDaemonStatus, newTargetMappings, protectStateDirectory, readDaemonRecord, withStateLock,
+  type AdapterTarget, type MachineLocalConfig, type SyncModeConfig,
 } from "@trousse/core";
 import { joinHub } from "./hub/peer-client";
 import { validateHubUrl } from "./hub/url";
@@ -90,13 +90,17 @@ const assertPathsDisjoint = async (firstPath: string, secondPath: string, messag
 };
 
 /** Saved Hub cache path, or undefined when Hub mode is missing or the cache is the Folder store. */
-export const dedicatedHubCachePath = async (sync: SyncModeConfig | undefined): Promise<string | undefined> => {
+export const dedicatedHubCachePath = async (sync: SyncModeConfig | undefined, stateDir: string): Promise<string | undefined> => {
   if (sync?.mode !== "hub" || sync.cachePath.trim() === "") return undefined;
   let cache: string;
   try { cache = await validateStorePath(sync.cachePath); }
   catch { return undefined; }
   const folder = sync.folderPath !== undefined && sync.folderPath.trim() !== "" ? sync.folderPath : defaultFolderStorePath();
-  try { await assertPathsDisjoint(cache, path.resolve(folder), "Hub cache must be separate from the Folder store"); }
+  try {
+    await assertPathsDisjoint(cache, path.resolve(folder), "Hub cache must be separate from the Folder store");
+    const [canonicalCache, canonicalState] = await Promise.all([canonicalizePath(cache), canonicalizePath(stateDir)]);
+    if (isSameOrDescendant(canonicalCache, canonicalState)) return undefined;
+  }
   catch { return undefined; }
   return cache;
 };
@@ -139,7 +143,8 @@ export interface ConfigureHubSyncOptions {
   readonly label?: string;
   readonly cachePath?: string;
   readonly defaultStorePath?: string;
-  readonly initialTargets?: MachineLocalConfig["targets"];
+  readonly discoveredTargets?: readonly AdapterTarget[];
+  readonly configDir?: string;
 }
 
 /** Joins first, then saves Hub mode and its cache path before peer credentials. */
@@ -152,8 +157,9 @@ export const configureHubSync = async (options: ConfigureHubSyncOptions): Promis
   return withStateLock(options.stateDir, async () => {
     await prepareStateDirectory(options.stateDir);
     const current = await readMachineSyncConfig(options.stateDir);
-    const machineBase = machineForChange(current, options.machineId, options.initialTargets, options.defaultStorePath, options.machineIdExplicit ? options.machineId : undefined);
-    const machine: MachineLocalConfig = { ...machineBase, targets: { ...(options.initialTargets ?? {}), ...machineBase.targets } };
+    const machineBase = machineForChange(current, options.machineId, undefined, options.defaultStorePath, options.machineIdExplicit ? options.machineId : undefined);
+    const additions = await newTargetMappings(machineBase.targets, options.discoveredTargets ?? [], options.configDir);
+    const machine: MachineLocalConfig = { ...machineBase, targets: { ...machineBase.targets, ...additions } };
     const previousHub = current?.sync.mode === "hub" ? current.sync : undefined;
     if (previousHub && (previousHub.hubUrl !== hubUrl || current?.machine !== machine.machine ||
         (options.cachePath !== undefined && path.resolve(options.cachePath) !== path.resolve(previousHub.cachePath)))) {

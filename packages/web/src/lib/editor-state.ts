@@ -1,4 +1,5 @@
 import type { McpConfig } from "@trousse/core";
+import { ADAPTER_IDS } from "../api";
 
 export function initialSkillEnabled(machineEnabled?: boolean, inheritedEnabled?: boolean): boolean {
   return machineEnabled ?? inheritedEnabled ?? true;
@@ -6,7 +7,7 @@ export function initialSkillEnabled(machineEnabled?: boolean, inheritedEnabled?:
 
 export function seedMcpDraft(value: McpConfig | undefined, inherited: McpConfig | undefined, machineScoped: boolean): McpConfig {
   if (machineScoped && inherited) return value ? structuredClone(value) : {};
-  return value ? structuredClone(value) : { transport: "stdio", command: "", args: [], targets: ["claude-code", "codex", "cursor", "opencode", "antigravity"], auth: "none" };
+  return value ? structuredClone(value) : { transport: "stdio", command: "", args: [], targets: [...ADAPTER_IDS], auth: "none" };
 }
 
 export function clearMcpTransportFields(draft: McpConfig, target: string): McpConfig {

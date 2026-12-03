@@ -8,9 +8,9 @@ import cliPackage from "../package.json" with { type: "json" };
 import {
   adoptItems, applyPlan, atomicWriteFile, canonicalJsonString, discoverTargets, exportBundle,
   importBundle, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
-  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, ADAPTER_IDS, containRoot, withStateLock, DEFAULT_PROXY_PORT, readProxyEndpoint, type AdapterId, type EngineContext, type MachineLocalConfig,
+  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, ADAPTER_IDS, containRoot, withStateLock, DEFAULT_PROXY_PORT, readProxyEndpoint, newTargetMappings, type AdapterId, type EngineContext,
 } from "@trousse/core";
-import { TrousseDaemon, createUiHandler, generateServiceManifest, protectWindowsState, recoverPendingUiTransactions, startLocalUiServer } from "@trousse/daemon";
+import { TrousseDaemon, createUiHandler, generateServiceManifest, recoverPendingUiTransactions, startLocalUiServer } from "@trousse/daemon";
 import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService, oauthTokenId } from "@trousse/proxy";
 import { HubDatabase, configureFolderSync, configureHubSync, dedicatedHubCachePath, defaultFolderStorePath, getSyncOverview, readMachineSyncConfig, startHubServer, validateFolderStorePath, type HubFallbackContext } from "@trousse/sync";
 
@@ -38,7 +38,7 @@ const parseArgs = (argv: readonly string[]): Args => {
       options[key] = inline === undefined ? true : inline === "true";
     } else {
       const next = inline ?? argv[++i];
-      if (next === undefined || next.startsWith("--")) throw new CliArgumentError(`missing value for --${key}`);
+      if (next === undefined || (inline === undefined && next.startsWith("--"))) throw new CliArgumentError(`missing value for --${key}`);
       options[key] = next;
     }
   }
@@ -57,7 +57,7 @@ const print = (args: Args, result: unknown): void => {
 };
 
 const context = async (args: Args): Promise<EngineContext> => {
-  const home = process.env["HOME"] ?? process.env["USERPROFILE"] ?? process.cwd();
+  const home = homeDir();
   const stateDir = path.resolve(value(args, "state-dir", path.join(home, ".trousse", "state")));
   const machineFile = path.join(stateDir, "machine.json");
   await (await containRoot(stateDir)).assertContained(machineFile);
@@ -67,9 +67,10 @@ const context = async (args: Args): Promise<EngineContext> => {
   if (saved?.sync.mode !== "hub") await validateFolderStorePath(storeRoot, stateDir);
   const machineId = value(args, "machine", saved?.machine ?? "default");
   if (!ID_PATTERN.test(machineId)) throw new CliArgumentError("invalid machine id");
-  const configDir = path.resolve(value(args, "config-dir", home));
+  const configDir = path.resolve(value(args, "config-dir", nativeHomeDir()));
+  const machineHome = typeof args.options["config-dir"] === "string" || ["init", "discover", "adopt"].includes(args.command) ? configDir : undefined;
   const discovered = async () => (await discoverTargets({ homeDir: configDir })).map((target) => ({ ...target, config: target.config }));
-  if (args.command === "discover") return { storeRoot, stateDir, machineId, targets: await discovered(), machineConfigPath: machineFile };
+  if (args.command === "discover") return { storeRoot, stateDir, machineId, homeDir: machineHome, targets: await discovered(), machineConfigPath: machineFile };
   await (await containRoot(stateDir)).assertContained(machineFile);
   let machineExists = false;
   try {
@@ -79,7 +80,7 @@ const context = async (args: Args): Promise<EngineContext> => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   const targets = args.command === "init" || !machineExists ? await discovered() : undefined;
-  return { storeRoot, stateDir, machineId, targets, machineConfigPath: machineFile };
+  return { storeRoot, stateDir, machineId, homeDir: machineHome, targets, machineConfigPath: machineFile };
 };
 
 const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => {
@@ -153,14 +154,9 @@ const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => 
     if (machineMissing) await atomicWriteFile(machinePath, canonicalJsonString(machine), 0o600);
     else if (existingMachine) {
       const discovered = await discoverTargets({ homeDir: configDir });
-      const nextTargets = { ...existingMachine.targets };
-      let added = false;
-      for (const target of discovered) {
-        if (!target.adapter || Object.hasOwn(nextTargets, target.id)) continue;
-        nextTargets[target.id] = { adapter: target.adapter, config: target.config, skills: target.skills };
-        added = true;
-      }
-      if (added) {
+      const additions = await newTargetMappings(existingMachine.targets, discovered, configDir);
+      const nextTargets = { ...existingMachine.targets, ...additions };
+      if (Object.keys(additions).length > 0) {
         const merged = { ...existingMachine, targets: nextTargets };
         decodeMachineLocalConfig(merged);
         await atomicWriteFile(machinePath, canonicalJsonString(merged), 0o600);
@@ -183,6 +179,8 @@ const hubCredentialsFileExists = async (dir: string): Promise<boolean> => {
     throw error;
   }
 };
+
+const nativeHomeDir = (): string => process.platform === "win32" ? process.env.USERPROFILE ?? homeDir() : homeDir();
 const defaults = (args: Args) => ({
   storeRoot: path.resolve(value(args, "store", path.join(homeDir(), ".trousse", "store"))),
   stateDir: path.resolve(value(args, "state-dir", path.join(homeDir(), ".trousse", "state"))),
@@ -231,19 +229,9 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
   const port = Number(value(args, "port", args.command === "ui" ? "3141" : "0"));
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new CliArgumentError("--port must be an integer from 0 to 65535");
   if (args.command === "ui") {
-    const machinePath = path.join(stateDir, "machine.json");
-    await (await containRoot(stateDir)).assertContained(machinePath);
-    const savedRaw = await readJsonIfPresent(machinePath);
-    const savedMachineConfig = savedRaw === undefined ? undefined : decodeMachineLocalConfig(savedRaw);
-    if (typeof args.options.machine !== "string") {
-      if (savedMachineConfig) machineId = savedMachineConfig.machine;
-      else {
-        const credentialsPath = path.join(stateDir, "hub-credentials.json");
-        await (await containRoot(stateDir)).assertContained(credentialsPath);
-        const legacyCredentials = await readJsonIfPresent(credentialsPath) as { machineId?: string } | undefined;
-        if (legacyCredentials?.machineId && ID_PATTERN.test(legacyCredentials.machineId)) machineId = legacyCredentials.machineId;
-      }
-    }
+    const configDir = path.resolve(value(args, "config-dir", nativeHomeDir()));
+    const savedMachineConfig = await readMachineSyncConfig(stateDir);
+    if (typeof args.options.machine !== "string" && savedMachineConfig) machineId = savedMachineConfig.machine;
     if (typeof args.options.store !== "string" && savedMachineConfig) {
       storeRoot = path.resolve(savedMachineConfig.sync.mode === "hub" ? savedMachineConfig.sync.cachePath : savedMachineConfig.sync.storePath);
     }
@@ -253,12 +241,11 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     let metadataExists = false;
     try { decodeStoreMeta(JSON.parse(await fs.readFile(metadataPath, "utf8")) as unknown); metadataExists = true; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    if (!metadataExists || savedRaw === undefined) {
-      const configDir = path.resolve(value(args, "config-dir", homeDir()));
+    if (!metadataExists || !savedMachineConfig) {
       const uiArgs: Args = { ...args, options: { ...args.options, store: storeRoot, machine: machineId, "state-dir": stateDir } };
       await init(await context(uiArgs), configDir);
     }
-    const server = await startLocalUiServer({ storeRoot, stateDir, machineId, port });
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId, ...(typeof args.options["config-dir"] === "string" ? { homeDir: configDir } : {}), port });
     const url = `http://127.0.0.1:${server.port}`; process.stdout.write(`${url}\n`); if (args.options.open) await browserOpen(url);
     await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await server.stop(true); return true;
   }
@@ -273,14 +260,24 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     let hubCachePath: string | undefined;
     if (action === "start" || action === "install") {
       if (sync?.mode === "hub") {
-        hubCachePath = await dedicatedHubCachePath(sync);
-        if (!hubCachePath) throw new CliArgumentError("Local Hub settings are incomplete. The Hub cache must be separate from the Folder store. Join the Hub again before starting or installing the daemon.");
+        hubCachePath = await dedicatedHubCachePath(sync, stateDir);
+        if (!hubCachePath) throw new CliArgumentError("Local Hub settings are incomplete. The Hub cache must be separate from the Folder store and cannot contain local state. Join the Hub again before starting or installing the daemon.");
       } else if (await hubCredentialsFileExists(stateDir)) {
         // Credentials alone have no cache path. Do not treat the Folder store as a Hub cache.
         throw new CliArgumentError("Local Hub settings are incomplete. Join the Hub again before starting or installing the daemon.");
       }
     }
     if ((action === "start" || action === "install") && sync?.mode !== "hub") await validateFolderStorePath(storeRoot, stateDir);
+    let credentials: { hubUrl: string; machineId: string; token: string } | undefined;
+    if (sync?.mode === "hub" && hubCachePath) {
+      const credentialsPath = path.join(stateDir, "hub-credentials.json");
+      await (await containRoot(stateDir)).assertContained(credentialsPath);
+      const storedCredentials = await readJsonIfPresent(credentialsPath) as { hubUrl?: string; machineId?: string; token?: string } | undefined;
+      credentials = storedCredentials?.hubUrl === sync.hubUrl && storedCredentials.machineId === machineId && typeof storedCredentials.token === "string"
+        ? { hubUrl: storedCredentials.hubUrl, machineId, token: storedCredentials.token }
+        : sync.machineToken ? { hubUrl: sync.hubUrl, machineId, token: sync.machineToken } : undefined;
+      if (!credentials) throw new CliArgumentError("Hub mode has no valid saved peer credentials. Join the same Hub again with a fresh invite.");
+    }
     const explicitPort = typeof args.options.port === "string";
     const daemonPort = explicitPort ? port : (await readProxyEndpoint(stateDir))?.port ?? DEFAULT_PROXY_PORT;
     const launchArgs = ["daemon", "start", "--state-dir", stateDir,
@@ -293,17 +290,6 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     if (action === "install") { if (args.options["dry-run"] === true) { print(args, { command, manifest: manifest.contents }); return true; } await fs.mkdir(path.dirname(manifest.path), { recursive: true }); await atomicWriteFile(manifest.path, manifest.contents, 0o600); for (const cmd of manifest.installCommands) await runServiceCommand(cmd); print(args, { installed: manifest.path }); return true; }
     if (action === "uninstall") { for (const cmd of manifest.uninstallCommands) await runServiceCommand(cmd).catch(() => undefined); await fs.rm(manifest.path, { force: true }); print(args, { uninstalled: true }); return true; }
     if (action !== "start") throw new CliArgumentError("daemon expects start, stop, status, install, or uninstall");
-    if (sync?.mode === "hub" && !hubCachePath) throw new CliArgumentError("Local Hub settings are incomplete. The Hub cache must be separate from the Folder store. Join the Hub again before starting or installing the daemon.");
-    let credentials: { hubUrl: string; machineId: string; token: string } | undefined;
-    if (sync?.mode === "hub" && hubCachePath) {
-      const credentialsPath = path.join(stateDir, "hub-credentials.json");
-      await (await containRoot(stateDir)).assertContained(credentialsPath);
-      const storedCredentials = await readJsonIfPresent(credentialsPath) as { hubUrl?: string; machineId?: string; token?: string } | undefined;
-      credentials = storedCredentials?.hubUrl === sync.hubUrl && storedCredentials.machineId === machineId && typeof storedCredentials.token === "string"
-        ? { hubUrl: storedCredentials.hubUrl, machineId, token: storedCredentials.token }
-        : sync.machineToken ? { hubUrl: sync.hubUrl, machineId, token: sync.machineToken } : undefined;
-      if (!credentials) throw new CliArgumentError("Hub mode has no valid saved peer credentials. Join the same Hub again with a fresh invite.");
-    }
     const daemonRoot = sync?.mode === "hub" && hubCachePath ? hubCachePath : storeRoot;
     const vault = await vaultAccess(daemonRoot, stateDir);
     const loadScope = () => resolveScope(daemonRoot, machineId);
@@ -357,9 +343,9 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     if (args.options["token-stdin"] === true) inviteToken = (await Bun.stdin.text()).trim();
     else if (typeof args.options["token-env"] === "string") inviteToken = process.env[args.options["token-env"]] ?? "";
     if (!hubUrl || !inviteToken) throw new CliArgumentError("join requires HUB_URL and --token-env ENV or --token-stdin");
-    await fs.mkdir(stateDir, { recursive: true, mode: 0o700 }); if (process.platform === "win32") await protectWindowsState(stateDir);
-    const discovered = await discoverTargets(); const initialTargets: MachineLocalConfig["targets"] = Object.fromEntries(discovered.map(target => [target.id, { adapter: (target.adapter ?? target.id) as AdapterId, config: target.config, skills: target.skills }]));
-    const result = await configureHubSync({ stateDir, machineId, machineIdExplicit: typeof args.options.machine === "string", hubUrl, inviteToken, allowInsecureRemote: args.options["allow-insecure-remote"] === true, label: typeof args.options.label === "string" ? args.options.label : undefined, defaultStorePath: defaultFolderStorePath(), ...(typeof args.options.store === "string" ? { cachePath: storeRoot } : {}), initialTargets });
+    const configDir = path.resolve(value(args, "config-dir", nativeHomeDir()));
+    const discoveredTargets = await discoverTargets({ homeDir: configDir });
+    const result = await configureHubSync({ stateDir, machineId, machineIdExplicit: typeof args.options.machine === "string", hubUrl, inviteToken, allowInsecureRemote: args.options["allow-insecure-remote"] === true, label: typeof args.options.label === "string" ? args.options.label : undefined, defaultStorePath: defaultFolderStorePath(), ...(typeof args.options.store === "string" ? { cachePath: storeRoot } : {}), discoveredTargets, configDir });
     print(args, { joined: true, hubUrl: result.hubUrl, machineId: result.machineId, cachePath: result.cachePath, folderPath: result.folderPath, restartRequired: true }); return true;
   }
   if (args.command === "sync") {
@@ -409,7 +395,7 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
       sessionToken: request => hubContext?.sessionToken(request),
       sessionValid: token => hubContext?.sessionValid(token) ?? false,
     };
-    const uiHandler = createUiHandler({ storeRoot, stateDir, machineId, mode: "hub", hostname: host, publicOrigin, hub: hubProxy });
+    const uiHandler = createUiHandler({ storeRoot, stateDir, machineId, mode: "hub", hostname: host, publicOrigin, ...(typeof args.options["config-dir"] === "string" ? { homeDir: path.resolve(args.options["config-dir"]) } : {}), hub: hubProxy });
     await recoverPendingUiTransactions(stateDir, storeRoot);
     const hub = await startHubServer({ storeRoot, dbPath, hostname: host, port: port || 0, ownerPassphrase: passphrase, trustLocalhost: args.options["trust-localhost"] === true, publicOrigin, publicUrl: value(args, "public-url", "") || undefined, trustProxy: args.options["trust-proxy"] === true, fallbackHandler: (request, ctx) => { hubContext = ctx; return uiHandler(request); } });
     print(args, { url: `http://${host}:${hub.server.port}`, dbPath }); await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); hub.close(); return true;
@@ -428,11 +414,11 @@ const printVersion = (args: Args): void => {
 const run = async (args: Args): Promise<void> => {
   if (args.command === "help" || args.options["help"] === true) { print(args, helpText.trimEnd()); return; }
   if (args.command === "version" || args.options["version"] === true) { printVersion(args); return; }
-  if (args.command === "discover") { print(args, await discoverTargets({ homeDir: path.resolve(value(args, "config-dir", homeDir())) })); return; }
+  if (args.command === "discover") { print(args, await discoverTargets({ homeDir: path.resolve(value(args, "config-dir", nativeHomeDir())) })); return; }
   if (await runIntegrated(args)) return;
   const ctx = await context(args);
   switch (args.command) {
-    case "init": print(args, await init(ctx, path.resolve(value(args, "config-dir", homeDir())))); return;
+    case "init": print(args, await init(ctx, path.resolve(value(args, "config-dir", nativeHomeDir())))); return;
     case "discover": print(args, ctx.targets ?? []); return;
     case "adopt": print(args, await adoptItems(ctx, { ids: args.positional, scope: args.options["shared"] ? "shared" : "machine" })); return;
     case "remap": {

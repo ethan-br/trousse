@@ -5,9 +5,11 @@ import { mcpFromNative, type HarnessAdapter } from "./types";
 
 export const isCursorAgentCli = (resolvedPath: string | null | undefined): boolean => {
   if (!resolvedPath) return false;
-  const base = path.basename(resolvedPath).toLowerCase();
-  return base === "agent" || base === "agent.exe" ? /cursor/i.test(resolvedPath) : false;
+  const base = path.win32.basename(resolvedPath).toLowerCase().replace(/\.(exe|cmd|bat)$/, "");
+  return base === "cursor-agent" || /(?:^|[\\/])(?:cursor|cursor-agent|\.cursor)(?:[\\/]|$)/i.test(resolvedPath);
 };
+
+const CURSOR_DEFAULT_MCPS = new Set(["cursor-ide-browser", "cursor-browser-extension"]);
 
 export const cursorAdapter: HarnessAdapter = {
   id: "cursor", displayName: "Cursor",
@@ -22,5 +24,6 @@ export const cursorAdapter: HarnessAdapter = {
     ? { url: config.url, headers: config.headers }
     : { command: config.command, args: config.args ?? [], env: config.env, cwd: config.cwd },
   decodeMcp: (_id, value) => mcpFromNative(_id, value),
+  isDefaultMcp: (id) => CURSOR_DEFAULT_MCPS.has(id.toLowerCase()),
   doctorWarnings: (_target, _entries) => [],
 };

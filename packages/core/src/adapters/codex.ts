@@ -2,17 +2,33 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { parse, stringify, type TomlTable, TomlError } from "smol-toml";
 import { AdapterParseError } from "../errors";
-import type { McpConfig } from "../schema";
+import type { AdapterId, McpConfig } from "../schema";
 import { mcpFromNative, objectOrEmpty, type HarnessAdapter, type NativeConfigDoc, type NativeEntry } from "./types";
 
 const tableAt = (value: unknown): TomlTable => value !== null && typeof value === "object" && !Array.isArray(value) ? value as TomlTable : Object.create(null) as TomlTable;
 const quoteKey = (key: string): string => /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
+const CODEX_DEFAULT_MCPS = new Set(["node_repl", "codex_apps", "codex_app"]);
+const CODEX_BUNDLED_COMMAND_SEGMENTS = [
+  "/openai/codex/bin/",
+  "/codex.app/contents/resources/",
+  "/.codex/plugins/cache/openai-bundled/",
+];
 
-class CodexTomlDoc implements NativeConfigDoc {
+const isCodexDefaultMcp = (id: string, value: Readonly<Record<string, unknown>>): boolean => {
+  if (CODEX_DEFAULT_MCPS.has(id.toLowerCase())) return true;
+  if (typeof value["command"] === "string") {
+    const normalized = value["command"].replace(/\\/g, "/").toLowerCase();
+    if (CODEX_BUNDLED_COMMAND_SEGMENTS.some((segment) => normalized.includes(segment))) return true;
+  }
+  return false;
+};
+
+class TomlMcpDoc implements NativeConfigDoc {
   private text: string;
   private parsed: TomlTable;
   private readonly path: string;
-  constructor(pathName: string, text: string, parsed: TomlTable) { this.path = pathName; this.text = text; this.parsed = parsed; }
+  private readonly adapter: AdapterId;
+  constructor(pathName: string, text: string, parsed: TomlTable, adapter: AdapterId) { this.path = pathName; this.text = text; this.parsed = parsed; this.adapter = adapter; }
   readEntries(): readonly NativeEntry[] {
     const entries = tableAt(this.parsed["mcp_servers"]);
     return Object.keys(entries).sort().map((id) => ({ id, value: objectOrEmpty(entries[id]) }));
@@ -64,6 +80,9 @@ class CodexTomlDoc implements NativeConfigDoc {
       cursor = end;
     }
     const start = remove.size ? Math.min(...remove) : -1;
+    if (start < 0 && Object.hasOwn(tableAt(this.parsed["mcp_servers"]), id)) {
+      throw new AdapterParseError({ adapter: this.adapter, path: this.path, message: "MCP entry must use a named TOML table to update or remove it" });
+    }
     if (remove.size) lines.splice(0, lines.length, ...lines.filter((_line, index) => !remove.has(index)));
     if (value !== undefined) {
       const table = { [id]: value };
@@ -76,9 +95,10 @@ class CodexTomlDoc implements NativeConfigDoc {
       if (insertAt > 0 && !lines[insertAt - 1]!.endsWith("\n")) lines[insertAt - 1] += "\n";
       lines.splice(insertAt, 0, block);
     }
-    this.text = lines.join("");
-    try { this.parsed = parse(this.text); }
-    catch { throw new AdapterParseError({ adapter: "codex", path: this.path, message: "failed to update TOML config" }); }
+    const next = lines.join("");
+    try { this.parsed = parse(next); }
+    catch { throw new AdapterParseError({ adapter: this.adapter, path: this.path, message: "failed to update TOML config" }); }
+    this.text = next;
   }
   render(): string { return this.text.endsWith("\n") ? this.text : `${this.text}\n`; }
 }
@@ -98,6 +118,17 @@ const stripTomlComment = (line: string): string => {
   return line;
 };
 
+export const readTomlConfigDoc = async (configPath: string, adapter: AdapterId): Promise<NativeConfigDoc> => {
+  let text = "";
+  try { text = await fs.readFile(configPath, "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  try { return new TomlMcpDoc(configPath, text, parse(text), adapter); }
+  catch (error) {
+    const position = error instanceof TomlError ? error.message.match(/(?:line|row)\s+(\d+)(?:[^\d]+(?:column|col)\s+(\d+))?/i) : null;
+    const where = position ? ` at line ${position[1]}${position[2] ? `, column ${position[2]}` : ""}` : "";
+    throw new AdapterParseError({ adapter, path: configPath, message: `invalid TOML config${where}` });
+  }
+};
+
 
 export const codexAdapter: HarnessAdapter = {
   id: "codex", displayName: "Codex",
@@ -107,16 +138,7 @@ export const codexAdapter: HarnessAdapter = {
     verifyCommand: ["codex", "mcp", "list"],
   },
   defaultPaths: (homeDir) => ({ id: "codex", config: path.join(homeDir, ".codex", "config.toml"), skills: path.join(homeDir, ".codex", "skills") }),
-  async readDocument(configPath) {
-    let text = "";
-    try { text = await fs.readFile(configPath, "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    try { return new CodexTomlDoc(configPath, text, parse(text)); }
-    catch (error) {
-      const position = error instanceof TomlError ? error.message.match(/(?:line|row)\s+(\d+)(?:[^\d]+(?:column|col)\s+(\d+))?/i) : null;
-      const where = position ? ` at line ${position[1]}${position[2] ? `, column ${position[2]}` : ""}` : "";
-      throw new AdapterParseError({ adapter: "codex", path: configPath, message: `invalid TOML config${where}` });
-    }
-  },
+  readDocument: (configPath) => readTomlConfigDoc(configPath, "codex"),
   encodeMcp: (_id, config: McpConfig) => {
     if (config.url === undefined) return { command: config.command, args: config.args ?? [], env: config.env ?? {}, env_vars: config.env_refs ?? [], cwd: config.cwd };
     const remote: Record<string, unknown> = {
@@ -128,4 +150,5 @@ export const codexAdapter: HarnessAdapter = {
     return remote;
   },
   decodeMcp: (_id, value) => mcpFromNative(_id, value),
+  isDefaultMcp: isCodexDefaultMcp,
 };

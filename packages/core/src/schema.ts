@@ -5,8 +5,14 @@ import { ValidationError } from "./errors";
 /* Patterns                                                                   */
 /* -------------------------------------------------------------------------- */
 
-/** Lowercase item, machine and target identifiers. */
+/** Lowercase item and machine identifiers. */
 export const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export const normalizeMachineDisplayName = (value: unknown): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const name = value.trim();
+  return name.length > 0 && name.length <= 128 && !/[\u0000-\u001f\u007f]/.test(name) ? name : undefined;
+};
 
 /** Portable environment variable names (POSIX + Windows shell safe). */
 export const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -19,7 +25,8 @@ export type ItemId = Schema.Schema.Type<typeof ItemId>;
 export const MachineId = idString;
 export type MachineId = Schema.Schema.Type<typeof MachineId>;
 
-export const TargetId = idString;
+export const TARGET_ID_PATTERN = /^[a-zA-Z0-9_-]{1,96}$/;
+export const TargetId = Schema.String.pipe(Schema.pattern(TARGET_ID_PATTERN));
 export type TargetId = Schema.Schema.Type<typeof TargetId>;
 
 export const EnvName = Schema.String.pipe(Schema.pattern(ENV_NAME_PATTERN));
@@ -29,7 +36,7 @@ export type EnvName = Schema.Schema.Type<typeof EnvName>;
 /* Enums                                                                      */
 /* -------------------------------------------------------------------------- */
 
-export const ADAPTER_IDS = ["claude-code", "codex", "cursor", "opencode", "antigravity"] as const;
+export const ADAPTER_IDS = ["claude-code", "codex", "cursor", "grok", "opencode", "antigravity"] as const;
 
 export const AdapterId = Schema.Literal(...ADAPTER_IDS);
 export type AdapterId = Schema.Schema.Type<typeof AdapterId>;
@@ -154,6 +161,7 @@ export const McpAdapterOverrides = Schema.Struct({
   "claude-code": Schema.optional(McpAdapterOverride),
   codex: Schema.optional(McpAdapterOverride),
   cursor: Schema.optional(McpAdapterOverride),
+  grok: Schema.optional(McpAdapterOverride),
   opencode: Schema.optional(McpAdapterOverride),
   antigravity: Schema.optional(McpAdapterOverride),
 });
