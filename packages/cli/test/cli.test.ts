@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { acquireStateLock } from "@trousse/core";
+import cliPackage from "../package.json" with { type: "json" };
 
 const runCli = async (args: readonly string[], env?: NodeJS.ProcessEnv): Promise<{ code: number; stdout: string; stderr: string }> => {
   const child = Bun.spawn([process.execPath, path.resolve("packages/cli/src/index.ts"), ...args], { stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
@@ -178,18 +179,18 @@ test("CLI prints the package version and treats -h as help", async () => {
   for (const flag of ["--version", "-v", "-V"]) {
     const result = await runCli([flag]);
     expect(result.code).toBe(0);
-    expect(result.stdout.trim()).toBe("0.0.1");
+    expect(result.stdout.trim()).toBe(cliPackage.version);
   }
   const json = await runCli(["--version", "--json"]);
   expect(json.code).toBe(0);
-  expect(json.stdout.trim()).toBe('{"version":"0.0.1"}');
+  expect(JSON.parse(json.stdout)).toEqual({ version: cliPackage.version });
   const versionCommand = await runCli(["version"]);
   expect(versionCommand.code).toBe(0);
-  expect(versionCommand.stdout.trim()).toBe("0.0.1");
+  expect(versionCommand.stdout.trim()).toBe(cliPackage.version);
   const disabled = await runCli(["--version=false"]);
   expect(disabled.code).toBe(0);
   expect(disabled.stdout).toContain("Commands:");
-  expect(disabled.stdout).not.toMatch(/^0\.0\.1$/m);
+  expect(disabled.stdout.split(/\r?\n/)).not.toContain(cliPackage.version);
   const execHelp = await runCli(["exec", "--help"]);
   expect(execHelp.code).toBe(0);
   expect(execHelp.stdout).toContain("exec MCP");

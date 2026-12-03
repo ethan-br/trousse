@@ -248,11 +248,21 @@ jobs:
             exit 1
           fi
           rm -f "$view_err"
-          gh api "repos/${repo}/git/ref/tags/${tag}" >/dev/null
+          tag_object=$(gh api "repos/${repo}/git/ref/tags/${tag}" --jq '.object')
+          prerelease=false
+          # Opt in with an annotated tag whose subject is "Prerelease <tag>".
+          if [ "$(jq -r '.type' <<<"$tag_object")" = "tag" ]; then
+            tag_sha=$(jq -r '.sha' <<<"$tag_object")
+            subject=$(gh api "repos/${repo}/git/tags/${tag_sha}" --jq '.message | split("\n")[0]')
+            if [ "$subject" = "Prerelease $tag" ]; then
+              prerelease=true
+            fi
+          fi
           created=$(gh api --method POST "repos/${repo}/releases" \
             -f tag_name="$tag" \
             -f name="$tag" \
             -F draft=true \
+            -F prerelease="$prerelease" \
             -F generate_release_notes=true)
           release_id=$(printf '%s' "$created" | jq -r '.id // empty')
           case "$release_id" in
@@ -285,7 +295,9 @@ jobs:
             exit 1
           fi
           gh api --method PATCH "repos/${repo}/releases/${release_id}" -F draft=false >/dev/null
-          if [ "$(gh api "repos/${repo}/releases/${release_id}" --jq .draft)" != "false" ]; then
-            echo "error: release $release_id is still a draft" >&2
+          published=$(gh api "repos/${repo}/releases/${release_id}")
+          if ! jq -e --argjson prerelease "$prerelease" \
+            '.draft == false and .prerelease == $prerelease' <<<"$published" >/dev/null; then
+            echo "error: release $release_id has an unexpected draft or prerelease status" >&2
             exit 1
           fi
