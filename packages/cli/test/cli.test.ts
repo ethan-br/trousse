@@ -238,13 +238,16 @@ test("init adds Grok Build after an older Cursor-only setup and CLI adoption rea
     expect(upgradedInit.code).toBe(0);
     expect(JSON.parse(upgradedInit.stdout).targets).toBe(2);
     const machine = JSON.parse(await fs.readFile(path.join(state, "machine.json"), "utf8")) as { targets: Record<string, { adapter: string; config: string; skills: string }> };
-    expect(machine.targets.grok).toEqual({ adapter: "grok", config: path.join(grokHome, "config.toml"), skills: path.join(grokHome, "skills") });
+    const grokId = Object.keys(machine.targets).find((id) => machine.targets[id]?.adapter === "grok");
+    if (!grokId) throw new Error("Grok target missing after init");
+    expect(grokId).toMatch(/^grok-/);
+    expect(machine.targets[grokId]).toEqual({ adapter: "grok", config: path.join(grokHome, "config.toml"), skills: path.join(grokHome, "skills") });
     const discovered = await runCli(["--config-dir", home, "--json", "discover"], env);
-    expect((JSON.parse(discovered.stdout) as { id: string }[]).map(target => target.id).sort()).toEqual(["cursor", "grok"]);
+    expect((JSON.parse(discovered.stdout) as { id: string }[]).map(target => target.id).sort()).toEqual(["cursor", grokId]);
 
     const adopted = await runCli(["--store", store, "--state-dir", state, "--json", "adopt", "cursor_demo", "grok_demo", "grok_guide"], env);
     expect(adopted.code).toBe(0);
-    expect(JSON.parse(adopted.stdout).adopted).toEqual(["cursor/cursor_demo", "grok/grok_demo", "grok/grok_guide"]);
+    expect(JSON.parse(adopted.stdout).adopted).toEqual(["cursor/cursor_demo", `${grokId}/grok_demo`, `${grokId}/grok_guide`]);
     const manifest = await fs.readFile(path.join(store, "machines", "default", "config.json"), "utf8");
     expect(manifest).toContain('"grok_demo"');
     expect(manifest).toContain('"grok_guide"');
@@ -289,8 +292,20 @@ test("UI startup refreshes targets saved before Grok Build was installed", async
       firstLine += decoder.decode(chunk.value, { stream: true });
     }
     expect(firstLine.trim()).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-    const machine = JSON.parse(await fs.readFile(path.join(home, ".trousse", "state", "machine.json"), "utf8")) as { targets: Record<string, { adapter: string; config: string; skills: string }> };
+    const machinePath = path.join(home, ".trousse", "state", "machine.json");
+    const machine = JSON.parse(await fs.readFile(machinePath, "utf8")) as { targets: Record<string, { adapter: string; config: string; skills: string }> };
     expect(Object.values(machine.targets)).toContainEqual({ adapter: "grok", config: path.join(grokHome, "config.toml"), skills: path.join(grokHome, "skills") });
+    await stopUi();
+
+    // Preserve a saved target ID even when the same path is discovered automatically.
+    const managed = Object.entries(machine.targets).find(([, target]) => target.adapter === "grok")!;
+    machine.targets["custom-grok"] = managed[1];
+    delete machine.targets[managed[0]];
+    const originalMapping = JSON.stringify(machine);
+    await fs.writeFile(machinePath, originalMapping);
+    const refresh = await runCli(["--config-dir", home, "--json", "init"], { ...env, GROK_HOME: grokHome });
+    expect(refresh.code).toBe(0);
+    expect(await fs.readFile(machinePath, "utf8")).toBe(originalMapping);
   } finally {
     if (stopUi) await stopUi();
     await fs.rm(directory, { recursive: true, force: true });

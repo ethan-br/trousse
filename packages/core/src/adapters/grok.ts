@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { McpConfig } from "../schema";
+import { canonicalizePath } from "../storage";
 import { mcpFromNative, objectOrEmpty, type AdapterTarget, type HarnessAdapter } from "./types";
 import { readTomlConfigDoc } from "./codex";
 
@@ -27,6 +28,12 @@ export const grokTarget = (id: string, home: string, paths: typeof path = path):
 const settingsString = (value: unknown): string | undefined =>
   typeof value === "string" ? value.trim() || undefined : undefined;
 
+export const grokPathIdentity = async (file: string): Promise<string> => {
+  const absolute = path.resolve(file);
+  const canonical = await canonicalizePath(absolute).catch(() => absolute);
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+};
+
 async function readT3GrokProfiles(home: string, env: NodeJS.ProcessEnv, paths: typeof path) {
   const base = expandHome(env.T3CODE_HOME?.trim() || paths.join(home, ".t3"), home, paths);
   let settings: Record<string, unknown>;
@@ -35,20 +42,19 @@ async function readT3GrokProfiles(home: string, env: NodeJS.ProcessEnv, paths: t
   } catch {
     return [];
   }
-  return Object.values(objectOrEmpty(settings.providerInstances)).flatMap((value) => {
+  const profiles = Object.values(objectOrEmpty(settings.providerInstances)).flatMap((value) => {
     const instance = objectOrEmpty(value);
     const legacy = instance.driver === "cursor" && /^grok build$/i.test(settingsString(instance.displayName) ?? "");
     if (instance.enabled === false || !(legacy || instance.driver === "grok")) return [];
 
     // Only use public path metadata. T3 resolves secret references itself.
-    let configuredHome: string | undefined;
-    for (const value of Array.isArray(instance.environment) ? instance.environment : []) {
-      const variable = objectOrEmpty(value);
+    const environment = Array.isArray(instance.environment) ? instance.environment : [];
+    const homeVariable = environment.map(objectOrEmpty).findLast((variable) => {
       const name = paths === path.win32 ? settingsString(variable.name)?.toUpperCase() : variable.name;
-      if (name === "GROK_HOME" && variable.sensitive !== true && variable.valueRedacted !== true && !Object.hasOwn(variable, "secret")) {
-        configuredHome = settingsString(variable.value);
-      }
-    }
+      return name === "GROK_HOME";
+    });
+    if (homeVariable && (homeVariable.sensitive === true || homeVariable.valueRedacted === true || homeVariable.secret != null)) return [];
+    const configuredHome = settingsString(homeVariable?.value);
     const configuredBinary = settingsString(objectOrEmpty(instance.config).binaryPath);
     const binary = configuredBinary ? expandHome(configuredBinary, home, paths) : undefined;
     return [{
@@ -57,16 +63,23 @@ async function readT3GrokProfiles(home: string, env: NodeJS.ProcessEnv, paths: t
       legacy,
     }];
   });
+  return profiles.sort((left, right) => Number(left.legacy) - Number(right.legacy));
 }
 
-export const findT3GrokTargets = async (home: string, env: NodeJS.ProcessEnv, paths: typeof path): Promise<AdapterTarget[]> => {
-  const nativeHome = resolveGrokHome(home, env, paths);
-  const roots = new Set((await readT3GrokProfiles(home, env, paths)).map((profile) => profile.home));
-  roots.delete(nativeHome);
-  return [...roots].sort().map((root) => {
-    const hash = createHash("sha256").update(root).digest("hex").slice(0, 16);
-    return grokTarget(`t3-grok-${hash}`, root, paths);
-  });
+export const findGrokTargets = async (home: string, env: NodeJS.ProcessEnv, paths: typeof path): Promise<AdapterTarget[]> => {
+  const profiles = await readT3GrokProfiles(home, env, paths);
+  const defaultHome = await grokPathIdentity(resolveGrokHome(home, {}, paths));
+  const roots = [resolveGrokHome(home, env, paths), ...profiles.map((profile) => profile.home)];
+  const seen = new Set<string>();
+  const targets: AdapterTarget[] = [];
+  for (const root of roots) {
+    const identity = await grokPathIdentity(root);
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    const id = identity === defaultHome ? "grok" : `grok-${createHash("sha256").update(identity).digest("hex").slice(0, 16)}`;
+    targets.push(grokTarget(id, root, paths));
+  }
+  return targets;
 };
 
 export const grokAdapter: HarnessAdapter = {
@@ -108,7 +121,7 @@ export const resolveGrokExecutable = async (
   resolveOnPath?: (name: string) => Promise<string | null>,
   targetHome?: string,
 ): Promise<string | null> => {
-  const grokHome = targetHome ?? resolveGrokHome(homeDir, env);
+  const grokHome = resolveGrokHome(homeDir, targetHome === undefined ? env : { GROK_HOME: targetHome });
   const executableName = process.platform === "win32" ? "grok.exe" : "grok";
   const executableFile = async (candidate: string) => {
     try {
@@ -117,11 +130,14 @@ export const resolveGrokExecutable = async (
       return await fs.realpath(candidate);
     } catch { return null; }
   };
-  for (const profile of await readT3GrokProfiles(homeDir, env, path)) {
-    if (profile.home !== grokHome || !profile.binary) continue;
-    const resolved = path.isAbsolute(profile.binary)
-      ? await executableFile(profile.binary)
-      : await resolveOnPath?.(profile.binary);
+  const profiles = await readT3GrokProfiles(homeDir, env, path);
+  const identity = await grokPathIdentity(grokHome);
+  for (const profile of profiles) {
+    if (!profile.binary || await grokPathIdentity(profile.home) !== identity) continue;
+    const binary = profile.binary;
+    const resolved = path.isAbsolute(binary)
+      ? await executableFile(binary) ?? (process.platform === "win32" && !path.extname(binary) ? await executableFile(`${binary}.exe`) : null)
+      : await resolveOnPath?.(binary);
     if (!resolved) continue;
     // A legacy alias is ambiguous unless it resolves to a Grok-named executable.
     if (profile.legacy && /^(?:agent|cursor-agent)(?:\.exe)?$/i.test(path.basename(profile.binary)) && !/^grok(?:$|[.-])/i.test(path.basename(resolved))) continue;

@@ -272,8 +272,8 @@ describe("harness adapters", () => {
       await writeTextFile(cursorConfig, '{"mcpServers":{"cursor-native":{"command":"node"}}}\n');
       const { discoverTargets } = await import("../src/adapters/discover");
       const targets = await discoverTargets({ homeDir: home, env: { HOME: home, GROK_HOME: grokHome } });
-      expect(targets.map((target) => target.id).sort()).toEqual(["cursor", "grok"]);
-      expect(targets.find((target) => target.id === "grok")).toEqual({ id: "grok", adapter: "grok", config: grokConfig, skills: path.join(grokHome, "skills") });
+      expect(targets.map((target) => target.adapter).sort()).toEqual(["cursor", "grok"]);
+      expect(targets.find((target) => target.adapter === "grok")).toEqual({ id: expect.stringMatching(/^grok-/), adapter: "grok", config: grokConfig, skills: path.join(grokHome, "skills") });
     });
   });
 
@@ -284,17 +284,19 @@ describe("harness adapters", () => {
       const cursorHome = path.join(home, ".cursor");
       const otherHome = path.join(home, "other-profile");
       const binary = path.join(home, "managed-install", process.platform === "win32" ? "grok.exe" : "grok");
+      const modernBinary = path.join(home, "modern-install", path.basename(binary));
       await writeTextFile(path.join(grokHome, "config.toml"), '[mcp_servers.native]\ncommand = "node"\n');
       await writeTextFile(path.join(cursorHome, "mcp.json"), "{}\n");
       await writeTextFile(path.join(otherHome, "config.toml"), "");
       await writeTextFile(binary, "fixture binary");
-      if (process.platform !== "win32") await fs.chmod(binary, 0o755);
+      await writeTextFile(modernBinary, "fixture binary");
+      if (process.platform !== "win32") await Promise.all([fs.chmod(binary, 0o755), fs.chmod(modernBinary, 0o755)]);
       await writeTextFile(path.join(t3Home, "userdata", "settings.json"), JSON.stringify({
         providerInstances: {
           cursor: { driver: "cursor", displayName: "Grok Build", config: { binaryPath: binary }, environment: [{ name: "GROK_HOME", value: grokHome, sensitive: false }] },
-          native: { driver: "grok", environment: [{ name: "GROK_HOME", value: grokHome }] },
+          native: { driver: "grok", config: { binaryPath: modernBinary.replace(/\.exe$/, "") }, environment: [{ name: "GROK_HOME", value: grokHome }] },
           desktop: { driver: "cursor", displayName: "Cursor", environment: [{ name: "GROK_HOME", value: otherHome }] },
-          private: { driver: "grok", environment: [{ name: "GROK_HOME", value: otherHome, sensitive: true }] },
+          private: { driver: "grok", config: { binaryPath: binary }, environment: [{ name: "GROK_HOME", value: otherHome, sensitive: true }] },
           disabled: { driver: "grok", enabled: false, environment: [{ name: "GROK_HOME", value: otherHome }] },
         },
       }));
@@ -304,12 +306,17 @@ describe("harness adapters", () => {
       const targets = await discoverTargets({ homeDir: home, env });
       expect(targets.map((target) => target.adapter).sort()).toEqual(["cursor", "grok"]);
       expect(targets.find((target) => target.adapter === "grok")).toEqual({
-        id: expect.stringMatching(/^t3-grok-/),
+        id: expect.stringMatching(/^grok-/),
         adapter: "grok",
         config: path.join(grokHome, "config.toml"),
         skills: path.join(grokHome, "skills"),
       });
+      const sameHome = await discoverTargets({ homeDir: home, env: { ...env, GROK_HOME: grokHome } });
+      expect(sameHome).toEqual(targets);
+      expect(await resolveGrokExecutable(home, env, async () => null, "~/grok-profile")).toBe(await fs.realpath(modernBinary));
+      await fs.rm(modernBinary);
       expect(await resolveGrokExecutable(home, env, async () => null, grokHome)).toBe(await fs.realpath(binary));
+      expect(await resolveGrokExecutable(home, env, async () => null)).toBeNull();
     });
   });
 });

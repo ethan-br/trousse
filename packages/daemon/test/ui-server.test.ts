@@ -3,7 +3,7 @@ import { mkdtemp, rm, mkdir, writeFile, readFile, readdir, chmod, stat } from "n
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { computeStoreRevision, snapshotPath } from "@trousse/core";
+import { computeStoreRevision, PROXY_TOKEN_HEADER, snapshotPath } from "@trousse/core";
 import { recoverPendingUiTransactions, startLocalUiServer } from "../src/ui-server";
 
 describe("local UI server", () => {
@@ -79,7 +79,11 @@ describe("local UI server", () => {
     await writeFile(path.join(storeRoot, "machines", "test", "config.json"), "{}\n");
     await mkdir(path.join(grokSkills, "grok_guide"), { recursive: true });
     await mkdir(path.dirname(cursorConfig), { recursive: true });
-    await writeFile(grokConfig, '[mcp_servers.grok_demo]\ncommand = "node"\n');
+    await writeFile(grokConfig, [
+      '[mcp_servers.grok_demo]\ncommand = "node"',
+      `[mcp_servers.managed_proxy]\nurl = "http://127.0.0.1:40142/mcp/grok/managed_proxy"\nheaders = { ${PROXY_TOKEN_HEADER} = "synthetic-proxy-token" }`,
+      '[mcp_servers.managed_exec]\ncommand = "trousse"\nargs = ["exec", "managed_exec", "--trousse-managed", "--adapter", "grok"]\n',
+    ].join("\n\n"));
     await writeFile(path.join(grokSkills, "grok_guide", "SKILL.md"), "---\nname: grok_guide\ndescription: Grok fixture skill.\n---\n# Guide\n");
     await writeFile(cursorConfig, '{"mcpServers":{"cursor_demo":{"command":"node","args":["cursor.js"]}}}\n');
     await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({
@@ -103,6 +107,7 @@ describe("local UI server", () => {
       expect(discovered.harnesses.map((harness) => harness.id).sort()).toEqual(["cursor", "grok"]);
       expect(discovered.skills).toContainEqual(expect.objectContaining({ id: "grok_guide", harness: "grok", targetId: "grok" }));
       expect(discovered.mcps).toContainEqual(expect.objectContaining({ id: "grok_demo", harness: "grok", targetId: "grok" }));
+      expect(discovered.mcps.map((item) => item.id).sort()).toEqual(["cursor_demo", "grok_demo"]);
       expect(JSON.stringify(discovered)).not.toContain("fixture");
       const items = [
         { id: "grok_guide", kind: "skill", harness: "grok", targetId: "grok", scope: "shared" },

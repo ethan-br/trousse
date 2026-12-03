@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { ConflictError, LockError, StorageError, SyncConflictError, ValidationError } from "./errors";
 import { resolveScope } from "./resolver";
-import { ADAPTER_REGISTRY, detectShadowMcps, isCursorAgentCli, resolveGrokExecutable, type AdapterTarget, type HarnessAdapter } from "./adapters";
+import { ADAPTER_REGISTRY, detectShadowMcps, isCursorAgentCli, resolveGrokExecutable, resolveGrokHome, type AdapterTarget, type HarnessAdapter } from "./adapters";
 import { DAEMON_ENDPOINT_MISMATCH, DAEMON_PROXY_WARNING, isTrousseManagedNative, shouldProxyMcp, unmanagedEnvRefs, wiredMcpConfig } from "./mcp-wire";
 import { ensureProxyEndpoint, localDaemonStatus, readProxyEndpoint, type ProxyEndpoint } from "./proxy-state";
 import {
@@ -1158,7 +1158,7 @@ export const runVerify = async (ctx: EngineContext, options: VerifyOptions = {})
         continue;
       }
       const userHome = process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
-      const grokHome = path.dirname(target.config);
+      const grokHome = resolveGrokHome(userHome, { GROK_HOME: path.dirname(target.config) });
       env.HOME = env.USERPROFILE = userHome;
       env.GROK_HOME = grokHome;
       env.GROK_DISABLE_AUTOUPDATER = "1";
