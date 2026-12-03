@@ -65,7 +65,7 @@ describe("identifiers", () => {
 describe("enums", () => {
   test("accepts every adapter", () => {
     const decodeAdapter = Schema.decodeUnknownSync(AdapterId);
-    const adapters = ["claude-code", "codex", "cursor", "opencode", "antigravity"] as const;
+    const adapters = ["claude-code", "codex", "cursor", "grok", "opencode", "antigravity"] as const;
     for (const adapter of adapters) {
       expect(decodeAdapter(adapter)).toBe(adapter);
     }

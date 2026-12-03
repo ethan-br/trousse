@@ -5,8 +5,8 @@ import { ADAPTER_REGISTRY } from "../src/adapters";
 import { withTempDir, writeTextFile } from "./helpers";
 
 describe("harness adapters", () => {
-  test("registers all five adapter ids", () => {
-    expect(Object.keys(ADAPTER_REGISTRY).sort()).toEqual(["antigravity", "claude-code", "codex", "cursor", "opencode"]);
+  test("registers all six adapter ids", () => {
+    expect(Object.keys(ADAPTER_REGISTRY).sort()).toEqual(["antigravity", "claude-code", "codex", "cursor", "grok", "opencode"]);
   });
 
   test("Codex patches one nested table and preserves comments and unrelated settings", async () => {
@@ -83,6 +83,45 @@ describe("harness adapters", () => {
       doc.setEntry("fresh", { command: "new" });
       expect(doc.render()).toContain("[not_a_table]");
       expect(doc.render()).toContain("[other]");
+    });
+  });
+
+  test("Grok Build patches mcp_servers while preserving unrelated TOML and redacting parse details", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "config.toml");
+      await writeTextFile(file, '# Grok settings\nmodel = "grok-1"\n\n[mcp_servers.old]\ncommand = "node"\nargs = ["old.js"]\n\n[features]\nfast = true\n');
+      const doc = await ADAPTER_REGISTRY.grok.readDocument(file);
+      doc.setEntry("fresh", ADAPTER_REGISTRY.grok.encodeMcp("fresh", { command: "node", args: ["new.js"] }));
+      expect(doc.render()).toContain("# Grok settings");
+      expect(doc.render()).toContain('[features]\nfast = true');
+      expect(doc.readEntries().map((entry) => entry.id)).toEqual(["fresh", "old"]);
+      await writeTextFile(file, 'token = "PRIVATE_FIXTURE_VALUE"\ninvalid = [');
+      try { await ADAPTER_REGISTRY.grok.readDocument(file); throw new Error("expected TOML parse failure"); }
+      catch (error) {
+        expect(String(error)).not.toContain("PRIVATE_FIXTURE_VALUE");
+        expect((error as Error).message).toContain("invalid TOML config");
+      }
+    });
+  });
+
+  test("Grok Build encodes and decodes native stdio, HTTP, and SSE MCP entries", () => {
+    const adapter = ADAPTER_REGISTRY.grok;
+    expect(adapter.encodeMcp("local", { command: "node", args: ["server.js"], env: { MODE: "fixture" } })).toEqual({ command: "node", args: ["server.js"], env: { MODE: "fixture" }, enabled: true });
+    expect(adapter.encodeMcp("remote", { url: "https://mcp.example/mcp", headers: { "x-mode": "fixture" } })).toEqual({ url: "https://mcp.example/mcp", headers: { "x-mode": "fixture" }, enabled: true });
+    expect(adapter.encodeMcp("events", { transport: "sse", url: "https://mcp.example/events", headers: { "x-mode": "fixture" } })).toEqual({ type: "sse", url: "https://mcp.example/events", headers: { "x-mode": "fixture" }, enabled: true });
+    expect(adapter.decodeMcp("events", { type: "sse", url: "https://mcp.example/events", headers: { "x-mode": "fixture" }, enabled: false })).toEqual({ transport: "sse", url: "https://mcp.example/events", headers: { "x-mode": "fixture" }, enabled: false });
+  });
+
+  test("Grok Build defaults to GROK_HOME and resolves a binary outside PATH", async () => {
+    await withTempDir(async (home) => {
+      const { resolveGrokExecutable, resolveGrokHome } = await import("../src/adapters/grok");
+      const grokHome = path.join(home, "custom-grok-home");
+      const binary = path.join(grokHome, "bin", process.platform === "win32" ? "grok.exe" : "grok");
+      await fs.mkdir(path.dirname(binary), { recursive: true });
+      await fs.writeFile(binary, "fixture binary");
+      if (process.platform !== "win32") await fs.chmod(binary, 0o755);
+      expect(resolveGrokHome(home, { GROK_HOME: grokHome })).toBe(grokHome);
+      expect((await resolveGrokExecutable(home, { HOME: home, GROK_HOME: grokHome }, async () => null))).toBe(await fs.realpath(binary));
     });
   });
 
@@ -221,6 +260,56 @@ describe("harness adapters", () => {
       const targets = await discoverTargets({ homeDir: home });
       expect(targets.some((target) => target.id === "antigravity")).toBe(true);
       expect(targets.some((target) => target.id === "t3-antigravity-hash-link")).toBe(false);
+    });
+  });
+
+  test("discovers Grok Build and standalone Cursor together using GROK_HOME", async () => {
+    await withTempDir(async (home) => {
+      const grokHome = path.join(home, "grok-data");
+      const grokConfig = path.join(grokHome, "config.toml");
+      const cursorConfig = path.join(home, ".cursor", "mcp.json");
+      await writeTextFile(grokConfig, '[mcp_servers.native]\ncommand = "node"\nargs = ["fixture.js"]\n');
+      await writeTextFile(cursorConfig, '{"mcpServers":{"cursor-native":{"command":"node"}}}\n');
+      const { discoverTargets } = await import("../src/adapters/discover");
+      const targets = await discoverTargets({ homeDir: home, env: { HOME: home, GROK_HOME: grokHome } });
+      expect(targets.map((target) => target.id).sort()).toEqual(["cursor", "grok"]);
+      expect(targets.find((target) => target.id === "grok")).toEqual({ id: "grok", adapter: "grok", config: grokConfig, skills: path.join(grokHome, "skills") });
+    });
+  });
+
+  test("T3 Grok profiles use public settings and their configured executable outside PATH", async () => {
+    await withTempDir(async (home) => {
+      const t3Home = path.join(home, "t3-data");
+      const grokHome = path.join(home, "grok-profile");
+      const cursorHome = path.join(home, ".cursor");
+      const otherHome = path.join(home, "other-profile");
+      const binary = path.join(home, "managed-install", process.platform === "win32" ? "grok.exe" : "grok");
+      await writeTextFile(path.join(grokHome, "config.toml"), '[mcp_servers.native]\ncommand = "node"\n');
+      await writeTextFile(path.join(cursorHome, "mcp.json"), "{}\n");
+      await writeTextFile(path.join(otherHome, "config.toml"), "");
+      await writeTextFile(binary, "fixture binary");
+      if (process.platform !== "win32") await fs.chmod(binary, 0o755);
+      await writeTextFile(path.join(t3Home, "userdata", "settings.json"), JSON.stringify({
+        providerInstances: {
+          cursor: { driver: "cursor", displayName: "Grok Build", config: { binaryPath: binary }, environment: [{ name: "GROK_HOME", value: grokHome, sensitive: false }] },
+          native: { driver: "grok", environment: [{ name: "GROK_HOME", value: grokHome }] },
+          desktop: { driver: "cursor", displayName: "Cursor", environment: [{ name: "GROK_HOME", value: otherHome }] },
+          private: { driver: "grok", environment: [{ name: "GROK_HOME", value: otherHome, sensitive: true }] },
+          disabled: { driver: "grok", enabled: false, environment: [{ name: "GROK_HOME", value: otherHome }] },
+        },
+      }));
+      const { discoverTargets } = await import("../src/adapters/discover");
+      const { resolveGrokExecutable } = await import("../src/adapters/grok");
+      const env = { HOME: home, USERPROFILE: home, T3CODE_HOME: t3Home };
+      const targets = await discoverTargets({ homeDir: home, env });
+      expect(targets.map((target) => target.adapter).sort()).toEqual(["cursor", "grok"]);
+      expect(targets.find((target) => target.adapter === "grok")).toEqual({
+        id: expect.stringMatching(/^t3-grok-/),
+        adapter: "grok",
+        config: path.join(grokHome, "config.toml"),
+        skills: path.join(grokHome, "skills"),
+      });
+      expect(await resolveGrokExecutable(home, env, async () => null, grokHome)).toBe(await fs.realpath(binary));
     });
   });
 });

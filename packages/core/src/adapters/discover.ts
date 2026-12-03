@@ -3,6 +3,7 @@ import path from "node:path";
 import { ADAPTER_IDS, type AdapterId } from "../schema";
 import { ADAPTER_REGISTRY } from "./index";
 import { findT3AntigravityTargets } from "./antigravity";
+import { findT3GrokTargets, grokTarget, resolveGrokHome } from "./grok";
 import type { AdapterTarget, NativeEntry } from "./types";
 import { containRoot } from "../storage";
 
@@ -14,11 +15,12 @@ export interface DiscoverOptions {
 
 const pathFor = (platform: NodeJS.Platform): typeof path => platform === "win32" ? path.win32 : path.posix;
 
-const platformPaths = (id: AdapterId, home: string, paths: typeof path): AdapterTarget => {
+const platformPaths = (id: AdapterId, home: string, paths: typeof path, env: NodeJS.ProcessEnv): AdapterTarget => {
   switch (id) {
     case "claude-code": return { id, adapter: id, config: paths.join(home, ".claude.json"), skills: paths.join(home, ".claude", "skills") };
     case "codex": return { id, adapter: id, config: paths.join(home, ".codex", "config.toml"), skills: paths.join(home, ".codex", "skills") };
     case "cursor": return { id, adapter: id, config: paths.join(home, ".cursor", "mcp.json"), skills: paths.join(home, ".cursor", "skills") };
+    case "grok": return grokTarget(id, resolveGrokHome(home, env, paths), paths);
     case "opencode": return { id, adapter: id, config: paths.join(home, ".config", "opencode", "opencode.json"), skills: paths.join(home, ".config", "opencode", "skills") };
     case "antigravity": return { id, adapter: id, config: paths.join(home, ".gemini", "config", "mcp_config.json"), skills: paths.join(home, ".gemini", "skills") };
   }
@@ -31,9 +33,9 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
   const home = options.homeDir ?? env[platform === "win32" ? "USERPROFILE" : "HOME"] ?? "";
   if (!home) return [];
   const result: AdapterTarget[] = [];
-  for (const id of ADAPTER_IDS) result.push(platformPaths(id, home, paths));
+  for (const id of ADAPTER_IDS) result.push(platformPaths(id, home, paths, env));
   const providers = await findT3AntigravityTargets(home, paths);
-  result.push(...providers);
+  result.push(...providers, ...await findT3GrokTargets(home, env, paths));
   // Suppress standalone Gemini only when a usable provider target exists.
   const candidates = result.filter((target) => target.id !== "antigravity" || providers.length === 0);
   const existing: AdapterTarget[] = [];

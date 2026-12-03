@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { ADAPTER_REGISTRY } from "../src/adapters";
 import { acquireStateLock, adoptItems, applyPlan, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify, type EngineContext } from "../src/engine";
 import { canonicalJsonString, sha256Hex } from "../src/storage";
 import { createStore, withTempDir, writeTextFile } from "./helpers";
@@ -327,6 +328,38 @@ describe("plan/apply/rollback", () => {
     });
   });
 
+  test("manages Grok Build and standalone Cursor side by side", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const cursorConfig = path.join(directory, ".cursor", "mcp.json");
+      const grokConfig = path.join(directory, ".grok", "config.toml");
+      const cursorSkills = path.join(directory, ".cursor", "skills");
+      const grokSkills = path.join(directory, ".grok", "skills");
+      await writeTextFile(cursorConfig, '{"mcpServers":{"cursor-existing":{"command":"node"}}}\n');
+      await writeTextFile(grokConfig, 'model = "grok-test"\n\n[features]\nfast = true\n');
+      const machineId = await createStore(store, {
+        shared: {
+          skills: { shared_guide: { enabled: true } },
+          mcps: { local_tool: { command: "node", args: ["server.js"], env: { MODE: "fixture" }, targets: ["cursor", "grok"] } },
+        },
+        sharedSkills: { shared_guide: "---\nname: shared_guide\ndescription: Shared fixture.\n---\n# Shared\n" },
+      });
+      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [
+        { id: "cursor", adapter: "cursor", config: cursorConfig, skills: cursorSkills },
+        { id: "grok", adapter: "grok", config: grokConfig, skills: grokSkills },
+      ] };
+      await applyPlan(ctx);
+      expect(JSON.parse(await fs.readFile(cursorConfig, "utf8"))).toMatchObject({ mcpServers: { "cursor-existing": { command: "node" }, local_tool: { command: "node", args: ["server.js"] } } });
+      const grokDoc = await ADAPTER_REGISTRY.grok.readDocument(grokConfig);
+      expect(grokDoc.readEntries().map((entry) => entry.id)).toEqual(["local_tool"]);
+      expect(grokDoc.render()).toContain('model = "grok-test"');
+      expect(grokDoc.render()).toContain("[features]\nfast = true");
+      expect(grokDoc.render()).toContain('enabled = true');
+      expect(await fs.readFile(path.join(cursorSkills, "shared_guide", "SKILL.md"), "utf8")).toContain("Shared fixture");
+      expect(await fs.readFile(path.join(grokSkills, "shared_guide", "SKILL.md"), "utf8")).toContain("Shared fixture");
+    });
+  });
+
   test("doctor and verify stay bounded and report missing tools as skipped", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
@@ -338,6 +371,28 @@ describe("plan/apply/rollback", () => {
       const cursor = { ...ctx, targets: [{ id: "cursor", adapter: "cursor" as const, config: path.join(directory, "cursor.json"), skills: path.join(directory, "skills") }] };
       const cursorVerify = await runVerify(cursor, { resolveExecutable: async () => path.join(directory, "Cursor", "agent"), run: async (command) => command[1] === "--version" ? ({ code: 0, output: "Grok agent 1.0" }) : ({ code: 0, output: "should not run" }) });
       expect(cursorVerify[0]?.status).toBe("skipped");
+    });
+  });
+
+  test("verify finds the Grok CLI in its home when it is missing from PATH", async () => {
+    await withTempDir(async (directory) => {
+      const grokHome = path.join(directory, ".grok");
+      const executable = path.join(grokHome, "bin", process.platform === "win32" ? "grok.exe" : "grok");
+      await fs.mkdir(path.dirname(executable), { recursive: true });
+      await fs.writeFile(executable, "fixture executable");
+      if (process.platform !== "win32") await fs.chmod(executable, 0o755);
+      const target = { id: "grok", adapter: "grok" as const, config: path.join(grokHome, "config.toml"), skills: path.join(grokHome, "skills") };
+      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", targets: [target] };
+      let observedCommand: readonly string[] = [];
+      let observedHome: string | undefined;
+      const results = await runVerify(ctx, {
+        resolveExecutable: async () => null,
+        run: async (command, _timeout, env) => { observedCommand = command; observedHome = env?.["GROK_HOME"]; return { code: 0, output: "" }; },
+      });
+      expect(results).toEqual([{ targetId: "grok", status: "verified", message: "native CLI responded" }]);
+      expect(observedCommand[0]).toBe(await fs.realpath(executable));
+      expect(observedCommand.slice(1)).toEqual(["mcp", "list"]);
+      expect(observedHome).toBe(grokHome);
     });
   });
 

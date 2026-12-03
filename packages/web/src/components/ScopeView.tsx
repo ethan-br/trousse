@@ -1,10 +1,10 @@
 import { useMemo,useState } from "react";
 import type { AdapterId,ScopeManifest } from "@trousse/core";
-import { ADAPTER_IDS,type ScopeId } from "../api";
+import { ADAPTER_IDS,ADAPTER_NAMES,type ScopeId } from "../api";
 import { mergeScopeEntry, scopeBadge } from "../lib/scope-resolution";
 interface Props {scopeName:string;scopeId:ScopeId;manifest:ScopeManifest;sharedManifest:ScopeManifest;onChange:(manifest:ScopeManifest)=>void;onReset:(kind:"skill"|"mcp",id:string)=>void;onEditSkill:(id:string)=>void;onEditMcp:(id:string)=>void;onAdd:(kind:"skill"|"mcp")=>void}
-const names:Record<AdapterId,string>={"claude-code":"Claude Code",codex:"Codex",cursor:"Cursor",opencode:"OpenCode",antigravity:"Antigravity"};
-export function HarnessBadge({id}:{id:AdapterId}){return <span className={`harness-badge harness-${id}`} title={names[id]} aria-label={names[id]}><svg viewBox="0 0 16 16" aria-hidden="true"><path d={id==="claude-code"?"M8 1 14 4v8l-6 3-6-3V4z":id==="codex"?"M8 1.5 14 12H2z":id==="cursor"?"M2 2h12v12H2z":id==="opencode"?"M8 1 15 8 8 15 1 8z":"M8 1 10 6l5 2-5 2-2 5-2-5-5-2 5-2z"}/></svg>{names[id]}</span>}
+const names:Record<AdapterId,string>=ADAPTER_NAMES;
+export function HarnessBadge({id}:{id:AdapterId}){return <span className={`harness-badge harness-${id}`} title={names[id]} aria-label={names[id]}><svg viewBox="0 0 16 16" aria-hidden="true"><path d={id==="claude-code"?"M8 1 14 4v8l-6 3-6-3V4z":id==="codex"?"M8 1.5 14 12H2z":id==="cursor"?"M2 2h12v12H2z":id==="grok"?"M8 1 14 4v8l-6 3-6-3V4z":id==="opencode"?"M8 1 15 8 8 15 1 8z":"M8 1 10 6l5 2-5 2-2 5-2-5-5-2 5-2z"}/></svg>{names[id]}</span>}
 export function ScopeView({scopeName,scopeId,manifest,sharedManifest,onChange,onReset,onEditSkill,onEditMcp,onAdd}:Props){
  const [tab,setTab]=useState<"skills"|"mcps">("skills"),[search,setSearch]=useState(""),[filter,setFilter]=useState<AdapterId|"all">("all");
  const local=tab==="skills"?manifest.skills??{}:manifest.mcps??{}, shared=tab==="skills"?sharedManifest.skills??{}:sharedManifest.mcps??{},items=scopeId==="shared"?local:Object.fromEntries([...new Set([...Object.keys(shared),...Object.keys(local)])].map(id=>[id,mergeScopeEntry((shared as Record<string,Record<string,unknown>>)[id],(local as Record<string,Record<string,unknown>>)[id])]));

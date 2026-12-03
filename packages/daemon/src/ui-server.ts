@@ -4,7 +4,7 @@ import path from "node:path";
 import { Effect } from "effect";
 import {
   ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
-  ADAPTER_REGISTRY, adoptItems, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
+  ADAPTER_REGISTRY, adoptSelectionsInStateLock, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath,
 } from "@trousse/core";
 import type { AdapterId, EngineContext, McpConfig, ScopeManifest, PathSnapshot } from "@trousse/core";
@@ -62,6 +62,8 @@ const sanitizeUrl = (value: string): string => {
   for (const [name, entry] of entries) url.searchParams.append(name, secretKey.test(name) || looksSecret(entry) ? "redacted" : entry);
   return url.toString();
 };
+class InlineAdoptionCredentialsError extends Error {}
+
 const manifestHasInlineCredentials = (value: unknown): boolean => {
   if (Array.isArray(value)) return value.some(manifestHasInlineCredentials);
   if (!value || typeof value !== "object") return false;
@@ -528,7 +530,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     if (pathname === "/api/discover" && request.method === "POST") {
       const targets = context.targets ?? await discoverTargets(); const scope = await resolveScope(options.storeRoot, machineId);
-      const harnesses = targets.map(t => ({ id: t.adapter ?? t.id, name: t.id, path: t.config, available: true }));
+      const harnesses = targets.map(t => ({ id: t.adapter ?? t.id, name: t.adapter === "grok" ? ADAPTER_REGISTRY.grok.displayName : t.id, targetId: t.id, path: t.config, available: true }));
       const skills: { id: string; name: string; harness: import("@trousse/core").AdapterId; targetId: string; path: string; adopted: boolean }[] = [];
       const mcps: { id: string; name: string; harness: import("@trousse/core").AdapterId; targetId: string; path: string; adopted: boolean }[] = [];
       for (const target of targets) {
@@ -545,24 +547,20 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       if ((body.items ?? []).some(item => !ID_PATTERN.test(item.id) || !validScope(item.scope) || !["skill", "mcp"].includes(item.kind) || (item.targetId !== undefined && !ID_PATTERN.test(item.targetId)) || (item.scope.startsWith("machine:") && item.scope !== `machine:${machineId}`))) return json({ message: "Invalid adoption item" }, 400);
       const groups = new Map<string, { scope: "shared" | "machine"; targetId: string; kind: "skill" | "mcp"; ids: string[] }>();
       for (const item of body.items ?? []) { const scope = item.scope === "shared" ? "shared" : "machine"; const targetId = item.targetId ?? item.harness; const key = `${scope}\0${targetId}\0${item.kind}`; const group = groups.get(key) ?? { scope, targetId, kind: item.kind, ids: [] }; group.ids.push(item.id); groups.set(key, group); }
-      const adopted: string[] = []; const skipped: string[] = [];
+      const selections = [...groups.values()].map(({ scope, targetId, kind, ids }) => ({ scope, targets: [targetId], kind, ids }));
+      const withAdoptLock = options.hub?.runWriteLock
+        ? <A>(fn: () => Promise<A>) => withStateLock(options.stateDir, () => withWriteLock(fn))
+        : withWriteLock;
       try {
-        await withWriteLock(async () => {
-          const scopeIds = [...new Set((body.items ?? []).map(item => item.scope))]; const oldFiles = new Map<string, Buffer | undefined>();
-          const storeGuard = await containRoot(options.storeRoot);
-          for (const scopeId of scopeIds) { const file = path.join(scopePath(options.storeRoot, scopeId), "config.json"); await storeGuard.assertContained(file); try { oldFiles.set(file, await fs.readFile(file)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; oldFiles.set(file, undefined); } }
-          try {
-            for (const group of groups.values()) { const result = await adoptItems(context, { ids: group.ids, scope: group.scope, targets: [group.targetId], kind: group.kind }); adopted.push(...result.adopted); skipped.push(...result.skipped); }
-            for (const scopeId of scopeIds) { const manifest = await readJson(path.join(scopePath(options.storeRoot, scopeId), "config.json")); if (manifestHasInlineCredentials(manifest)) throw new Error("Adoption contains inline credentials; use credential references"); }
-          } catch (error) {
-            const rollbackErrors: unknown[] = [];
-            for (const [file, bytes] of oldFiles) try { if (bytes) await atomicWriteFile(file, bytes); else await fs.rm(file, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
-            if (rollbackErrors.length) throw new AggregateError([error, ...rollbackErrors], "Adoption failed and rollback was incomplete");
-            throw error;
-          }
-        });
-      } catch { return json({ code: "inline_credentials", message: "Adoption contains inline credentials; use credential references" }, 400); }
-      await broadcast(); return json({ adopted, skipped });
+        const result = await withAdoptLock(() => adoptSelectionsInStateLock(context, selections, (manifest) => {
+          if (manifestHasInlineCredentials(manifest)) throw new InlineAdoptionCredentialsError();
+        }));
+        await broadcast();
+        return json(result);
+      } catch (error) {
+        if (!(error instanceof InlineAdoptionCredentialsError)) throw error;
+        return json({ code: "inline_credentials", message: "Adoption contains inline credentials; use credential references" }, 400);
+      }
     }
     if (pathname === "/api/doctor" && request.method === "GET") {
       const requestedMachine = url.searchParams.get("machineId");

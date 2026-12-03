@@ -62,6 +62,72 @@ describe("local UI server", () => {
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 
+  test("discovers and adopts Grok Build beside Cursor through the UI API", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-grok-"));
+    const home = path.join(dir, "home");
+    const storeRoot = path.join(dir, "store");
+    const stateDir = path.join(dir, "state");
+    const grokHome = path.join(home, ".grok");
+    const grokConfig = path.join(grokHome, "config.toml");
+    const grokSkills = path.join(grokHome, "skills");
+    const cursorConfig = path.join(home, ".cursor", "mcp.json");
+    const cursorSkills = path.join(home, ".cursor", "skills");
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(path.join(storeRoot, "shared"), { recursive: true });
+    await mkdir(path.join(storeRoot, "machines", "test"), { recursive: true });
+    await writeFile(path.join(storeRoot, "shared", "config.json"), "{}\n");
+    await writeFile(path.join(storeRoot, "machines", "test", "config.json"), "{}\n");
+    await mkdir(path.join(grokSkills, "grok_guide"), { recursive: true });
+    await mkdir(path.dirname(cursorConfig), { recursive: true });
+    await writeFile(grokConfig, '[mcp_servers.grok_demo]\ncommand = "node"\n');
+    await writeFile(path.join(grokSkills, "grok_guide", "SKILL.md"), "---\nname: grok_guide\ndescription: Grok fixture skill.\n---\n# Guide\n");
+    await writeFile(cursorConfig, '{"mcpServers":{"cursor_demo":{"command":"node","args":["cursor.js"]}}}\n');
+    await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({
+      machine: "test",
+      sync: { mode: "folder", storePath: storeRoot },
+      targets: {
+        grok: { adapter: "grok", config: grokConfig, skills: grokSkills },
+        cursor: { adapter: "cursor", config: cursorConfig, skills: cursorSkills },
+      },
+    }));
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 });
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`);
+      const auth = await authResponse.json() as { csrfToken: string };
+      const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const discoveredResponse = await fetch(`${origin}/api/discover`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" });
+      expect(discoveredResponse.status).toBe(200);
+      const discovered = await discoveredResponse.json() as { harnesses: { id: string; name: string }[]; skills: { id: string; harness: string; targetId: string }[]; mcps: { id: string; harness: string; targetId: string }[] };
+      expect(discovered.harnesses.map((harness) => [harness.id, harness.name])).toContainEqual(["grok", "Grok Build"]);
+      expect(discovered.harnesses.map((harness) => harness.id).sort()).toEqual(["cursor", "grok"]);
+      expect(discovered.skills).toContainEqual(expect.objectContaining({ id: "grok_guide", harness: "grok", targetId: "grok" }));
+      expect(discovered.mcps).toContainEqual(expect.objectContaining({ id: "grok_demo", harness: "grok", targetId: "grok" }));
+      expect(JSON.stringify(discovered)).not.toContain("fixture");
+      const items = [
+        { id: "grok_guide", kind: "skill", harness: "grok", targetId: "grok", scope: "shared" },
+        { id: "grok_demo", kind: "mcp", harness: "grok", targetId: "grok", scope: "shared" },
+      ];
+      const adopt = () => fetch(`${origin}/api/adopt`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ items }) });
+      await writeFile(grokConfig, '[mcp_servers.grok_demo]\nurl = "https://example.invalid/mcp"\nheaders = { Authorization = "synthetic" }\n');
+      const rejected = await adopt();
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({ code: "inline_credentials" });
+      expect(await readFile(path.join(storeRoot, "shared", "config.json"), "utf8")).toBe("{}\n");
+      await expect(readFile(path.join(storeRoot, "shared", "skills", "grok_guide", "SKILL.md"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(readFile(path.join(stateDir, "ownership.json"))).rejects.toMatchObject({ code: "ENOENT" });
+
+      await writeFile(grokConfig, '[mcp_servers.grok_demo]\ncommand = "node"\n');
+      const adoptedResponse = await adopt();
+      if (adoptedResponse.status !== 200) throw new Error(JSON.stringify(await adoptedResponse.json()));
+      expect(await adoptedResponse.json()).toMatchObject({ adopted: ["grok/grok_demo", "grok/grok_guide"] });
+      const manifest = await readFile(path.join(storeRoot, "shared", "config.json"), "utf8");
+      expect(manifest).toContain('"grok_demo"');
+      expect(manifest).toContain('"grok_guide"');
+      expect(manifest).toContain('"grok"');
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
   test("saves and reloads a skill from its configured custom path", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-custom-skill-")); const storeRoot = path.join(dir, "store");
     const server = await startLocalUiServer({ storeRoot, stateDir: path.join(dir, "state"), machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;

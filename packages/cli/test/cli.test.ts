@@ -216,6 +216,87 @@ test("discover scans harnesses installed after init instead of the saved machine
   }
 });
 
+test("init adds Grok Build after an older Cursor-only setup and CLI adoption reads both", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-grok-upgrade-"));
+  const home = path.join(directory, "home");
+  const grokHome = path.join(directory, "grok-home");
+  const store = path.join(directory, "store");
+  const state = path.join(directory, "state");
+  const env = { HOME: home, USERPROFILE: home, GROK_HOME: grokHome };
+  try {
+    await fs.mkdir(path.join(home, ".cursor"), { recursive: true });
+    await fs.writeFile(path.join(home, ".cursor", "mcp.json"), '{"mcpServers":{"cursor_demo":{"command":"node","args":["cursor.js"]}}}\n');
+    const firstInit = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "--json", "init"], env);
+    expect(firstInit.code).toBe(0);
+    expect(JSON.parse(await fs.readFile(path.join(state, "machine.json"), "utf8")).targets).toHaveProperty("cursor");
+
+    await fs.mkdir(path.join(grokHome, "skills", "grok_guide"), { recursive: true });
+    await fs.writeFile(path.join(grokHome, "skills", "grok_guide", "SKILL.md"), "---\nname: grok_guide\ndescription: Grok fixture skill.\n---\n# Guide\n");
+    await fs.mkdir(grokHome, { recursive: true });
+    await fs.writeFile(path.join(grokHome, "config.toml"), '[mcp_servers.grok_demo]\ncommand = "node"\nargs = ["grok.js"]\nenv = { MODE = "fixture" }\n');
+    const upgradedInit = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "--json", "init"], env);
+    expect(upgradedInit.code).toBe(0);
+    expect(JSON.parse(upgradedInit.stdout).targets).toBe(2);
+    const machine = JSON.parse(await fs.readFile(path.join(state, "machine.json"), "utf8")) as { targets: Record<string, { adapter: string; config: string; skills: string }> };
+    expect(machine.targets.grok).toEqual({ adapter: "grok", config: path.join(grokHome, "config.toml"), skills: path.join(grokHome, "skills") });
+    const discovered = await runCli(["--config-dir", home, "--json", "discover"], env);
+    expect((JSON.parse(discovered.stdout) as { id: string }[]).map(target => target.id).sort()).toEqual(["cursor", "grok"]);
+
+    const adopted = await runCli(["--store", store, "--state-dir", state, "--json", "adopt", "cursor_demo", "grok_demo", "grok_guide"], env);
+    expect(adopted.code).toBe(0);
+    expect(JSON.parse(adopted.stdout).adopted).toEqual(["cursor/cursor_demo", "grok/grok_demo", "grok/grok_guide"]);
+    const manifest = await fs.readFile(path.join(store, "machines", "default", "config.json"), "utf8");
+    expect(manifest).toContain('"grok_demo"');
+    expect(manifest).toContain('"grok_guide"');
+    expect(adopted.stdout).not.toContain('"fixture"');
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("UI startup refreshes targets saved before Grok Build was installed", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-ui-grok-refresh-"));
+  const home = path.join(directory, "home");
+  const grokHome = path.join(directory, "grok-home");
+  const t3Home = path.join(home, ".t3");
+  const env = { HOME: home, USERPROFILE: home, GROK_HOME: "", T3CODE_HOME: t3Home };
+  let stopUi: (() => Promise<number>) | undefined;
+  try {
+    await fs.mkdir(path.join(home, ".cursor"), { recursive: true });
+    await fs.writeFile(path.join(home, ".cursor", "mcp.json"), "{}\n");
+    const init = await runCli(["--config-dir", home, "--json", "init"], env);
+    expect(init.code).toBe(0);
+    expect(JSON.parse(await fs.readFile(path.join(home, ".trousse", "state", "machine.json"), "utf8")).targets).not.toHaveProperty("grok");
+
+    await fs.mkdir(grokHome, { recursive: true });
+    await fs.writeFile(path.join(grokHome, "config.toml"), "model = \"fixture\"\n");
+    const settingsDir = path.join(t3Home, "userdata");
+    await fs.mkdir(settingsDir, { recursive: true });
+    await fs.writeFile(path.join(settingsDir, "settings.json"), JSON.stringify({
+      providerInstances: {
+        cursor: { driver: "cursor", displayName: "Grok Build", environment: [{ name: "GROK_HOME", value: grokHome }] },
+      },
+    }));
+    const uiProcess = Bun.spawn([process.execPath, path.resolve("packages/cli/src/index.ts"), "--config-dir", home, "--port", "0", "ui"], { stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
+    const stderr = new Response(uiProcess.stderr).text();
+    stopUi = async () => { if (uiProcess.exitCode === null) uiProcess.kill("SIGTERM"); return await uiProcess.exited; };
+    const reader = uiProcess.stdout.getReader();
+    const decoder = new TextDecoder();
+    let firstLine = "";
+    while (!firstLine.includes("\n")) {
+      const chunk = await reader.read();
+      if (chunk.done) throw new Error(`UI exited before listening: ${await stderr}`);
+      firstLine += decoder.decode(chunk.value, { stream: true });
+    }
+    expect(firstLine.trim()).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    const machine = JSON.parse(await fs.readFile(path.join(home, ".trousse", "state", "machine.json"), "utf8")) as { targets: Record<string, { adapter: string; config: string; skills: string }> };
+    expect(Object.values(machine.targets)).toContainEqual({ adapter: "grok", config: path.join(grokHome, "config.toml"), skills: path.join(grokHome, "skills") });
+  } finally {
+    if (stopUi) await stopUi();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}, 15_000);
+
 test("discover ignores a non-directory state dir and scans config-dir", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-discover-state-"));
   const home = path.join(directory, "home");

@@ -78,7 +78,7 @@ const context = async (args: Args): Promise<EngineContext> => {
   return { storeRoot, stateDir, machineId, targets, machineConfigPath: machineFile };
 };
 
-const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => {
+const init = async (ctx: EngineContext, configDir: string, refreshOnly?: AdapterId): Promise<unknown> => {
   const storeGuard = await containRoot(ctx.storeRoot);
   const stateGuard = await containRoot(ctx.stateDir);
   for (const target of [path.join(ctx.storeRoot, "shared", "skills"), path.join(ctx.storeRoot, "machines", ctx.machineId, "skills"), path.join(ctx.storeRoot, "shared", "config.json"), path.join(ctx.storeRoot, "machines", ctx.machineId, "config.json"), path.join(ctx.storeRoot, "trousse.json")]) await storeGuard.assertContained(target);
@@ -148,7 +148,7 @@ const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => 
       const nextTargets = { ...existingMachine.targets };
       let added = false;
       for (const target of discovered) {
-        if (!target.adapter || Object.hasOwn(nextTargets, target.id)) continue;
+        if (!target.adapter || (refreshOnly && target.adapter !== refreshOnly) || Object.hasOwn(nextTargets, target.id)) continue;
         nextTargets[target.id] = { adapter: target.adapter, config: target.config, skills: target.skills };
         added = true;
       }
@@ -229,10 +229,15 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     let metadataExists = false;
     try { decodeStoreMeta(JSON.parse(await fs.readFile(metadataPath, "utf8")) as unknown); metadataExists = true; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    if (!metadataExists || savedRaw === undefined) {
-      const configDir = path.resolve(value(args, "config-dir", homeDir()));
-      const uiArgs: Args = { ...args, options: { ...args.options, store: storeRoot, machine: machineId, "state-dir": stateDir } };
+    const configDir = path.resolve(value(args, "config-dir", homeDir()));
+    const uiArgs: Args = { ...args, options: { ...args.options, store: storeRoot, machine: machineId, "state-dir": stateDir } };
+    if (!metadataExists || !savedMachineConfig) {
       await init(await context(uiArgs), configDir);
+    } else {
+      const discovered = await discoverTargets({ homeDir: configDir });
+      if (discovered.some((target) => target.adapter === "grok" && !Object.hasOwn(savedMachineConfig.targets, target.id))) {
+        await init(await context(uiArgs), configDir, "grok");
+      }
     }
     const server = await startLocalUiServer({ storeRoot, stateDir, machineId, port });
     const url = `http://127.0.0.1:${server.port}`; process.stdout.write(`${url}\n`); if (args.options.open) await browserOpen(url);
