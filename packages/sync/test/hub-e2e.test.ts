@@ -103,8 +103,29 @@ describe("Hub peer protocol", () => {
       expect((await fetch(new URL("/api/hub/invites", hubUrl), { method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify({ machineId: "blocked" }) })).status).toBe(401);
       const inviteA = await createInvite("peer-a");
       const inviteB = await createInvite("peer-b");
-      const credA = await joinHub({ hubUrl, inviteToken: inviteA, machineId: "peer-a" });
+      const credA = await joinHub({ hubUrl, inviteToken: inviteA, machineId: "peer-a", label: " peer-a " });
       expect(credA.hubUrl).toBe(hubUrl);
+      expect(hub.db.peer("peer-a")?.label).toBe("peer-a");
+      hub.db.db.query("UPDATE peers SET label=? WHERE machine_id=?").run(" ", "peer-a");
+      const renameResponse = await fetch(new URL("/api/hub/peers/peer-a/name", hubUrl), { method: "PUT", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ displayName: "Primary laptop", expectedName: "peer-a" }) });
+      expect(renameResponse.status).toBe(200); expect(hub.db.peer("peer-a")?.label).toBe("Primary laptop"); expect(hub.db.peerForToken("peer-a", credA.token)).toBe(true);
+      const staleRename = await fetch(new URL("/api/hub/peers/peer-a/name", hubUrl), { method: "PUT", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ displayName: "Stale name", expectedName: "peer-a" }) });
+      expect(staleRename.status).toBe(409);
+
+      const reservedInvite = await fetch(new URL("/api/hub/invites", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ machineId: "con", preventExisting: true }) });
+      expect(reservedInvite.status).toBe(400);
+      const strictInviteResponse = await fetch(new URL("/api/hub/invites", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-race", preventExisting: true }) });
+      expect(strictInviteResponse.status).toBe(200);
+      const { token: strictInvite, hubUrl: advertisedHubUrl } = await strictInviteResponse.json() as { token: string; hubUrl: string };
+      expect(advertisedHubUrl).toBe("https://advertised.example");
+      const competingJoin = await joinHub({ hubUrl, inviteToken: await createInvite("peer-race"), machineId: "peer-race" });
+      await expect(joinHub({ hubUrl, inviteToken: strictInvite, machineId: "peer-race" })).rejects.toThrow("hub join failed");
+      expect(hub.db.peerForToken("peer-race", competingJoin.token)).toBe(true);
+      const occupiedInvite = await fetch(new URL("/api/hub/invites", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-race", preventExisting: true }) });
+      expect(occupiedInvite.status).toBe(409);
+      const intentionalRejoin = await joinHub({ hubUrl, inviteToken: await createInvite("peer-race"), machineId: "peer-race" });
+      expect(hub.db.peerForToken("peer-race", competingJoin.token)).toBe(false); expect(hub.db.peerForToken("peer-race", intentionalRejoin.token)).toBe(true);
+
       await expect(joinHub({ hubUrl, inviteToken: inviteA, machineId: "peer-x" })).rejects.toThrow("hub join failed");
       const credB = await joinHub({ hubUrl, inviteToken: inviteB, machineId: "peer-b" });
       let updateSeen = false;
@@ -234,6 +255,32 @@ describe("Hub peer protocol", () => {
       const plainHttp = await fetch(`http://127.0.0.1:${hub.server.port}/api/auth/login`, { method: "POST", headers: { host: "hub.example", origin: "https://hub.example", "content-type": "application/json" }, body: JSON.stringify({ passphrase: "passphrase" }) });
       expect(plainHttp.status).toBe(400);
     } finally { hub.close(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  test("returns a secure pairing URL from a trusted proxy when no public URL is configured", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-invite-origin-"));
+    const options = { storeRoot: path.join(root, "store"), dbPath: path.join(root, "hub.sqlite"), hostname: "127.0.0.1", port: 0, trustProxy: true };
+    try {
+      await expect(startHubServer({ ...options, publicUrl: "not a URL" })).rejects.toThrow("publicUrl must be");
+      const hub = await startHubServer(options);
+      try {
+        const origin = `http://127.0.0.1:${hub.server.port}`;
+        const session = hub.db.createSession();
+        const response = await fetch(new URL("/api/hub/invites", origin), {
+          method: "POST",
+          headers: {
+            cookie: `trousse_session=${session.token}`,
+            origin,
+            "x-csrf-token": session.csrfToken,
+            "x-forwarded-proto": "https",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ machineId: "new-peer", preventExisting: true }),
+        });
+        expect(response.status).toBe(200);
+        expect((await response.json() as { hubUrl: string }).hubUrl).toBe(`https://127.0.0.1:${hub.server.port}`);
+      } finally { hub.close(); }
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
   test("rejects combining trustLocalhost with publicOrigin/trustProxy, Unicode path aliases, and nonportable snapshot paths", async () => {

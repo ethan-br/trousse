@@ -42,8 +42,9 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
   const existing: AdapterTarget[] = [];
   for (const target of candidates) {
     let present = false;
-    for (const candidate of [target.config, target.skills]) {
-      try { await fs.access(candidate); present = true; break; } catch { /* Not installed here. */ }
+    try { present = (await fs.stat(target.config)).isFile(); } catch { /* Not installed here. */ }
+    if (!present) {
+      try { present = (await fs.stat(target.skills)).isDirectory(); } catch { /* Not installed here. */ }
     }
     if (present) existing.push(target);
   }
@@ -55,6 +56,12 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
   }
   return existing;
 };
+
+export const isProviderDefaultMcp = (
+  adapterId: AdapterId,
+  entry: NativeEntry,
+  targetId: string = adapterId,
+): boolean => ADAPTER_REGISTRY[adapterId].isDefaultMcp?.(entry.id, entry.value, targetId) ?? false;
 
 export interface ShadowMcp {
   readonly targetId: string;
@@ -84,6 +91,7 @@ export const detectShadowMcps = async (
       } catch { entries = []; }
     }
     for (const entry of entries) {
+      if (isProviderDefaultMcp(adapterId, entry, target.id)) continue;
       const targetIds = owners.get(entry.id) ?? [];
       targetIds.push(target.id);
       owners.set(entry.id, targetIds);

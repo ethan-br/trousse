@@ -38,7 +38,7 @@ const parseArgs = (argv: readonly string[]): Args => {
       options[key] = inline === undefined ? true : inline === "true";
     } else {
       const next = inline ?? argv[++i];
-      if (next === undefined || next.startsWith("--")) throw new CliArgumentError(`missing value for --${key}`);
+      if (next === undefined || (inline === undefined && next.startsWith("--"))) throw new CliArgumentError(`missing value for --${key}`);
       options[key] = next;
     }
   }
@@ -214,6 +214,7 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
   const port = Number(value(args, "port", args.command === "ui" ? "3141" : "0"));
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new CliArgumentError("--port must be an integer from 0 to 65535");
   if (args.command === "ui") {
+    const configDir = path.resolve(value(args, "config-dir", nativeHomeDir()));
     const machinePath = path.join(stateDir, "machine.json");
     await (await containRoot(stateDir)).assertContained(machinePath);
     const legacyCredentials = await readJsonIfPresent(path.join(stateDir, "hub-credentials.json")) as { machineId?: string } | undefined;
@@ -232,11 +233,10 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     try { decodeStoreMeta(JSON.parse(await fs.readFile(metadataPath, "utf8")) as unknown); metadataExists = true; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     if (!metadataExists || savedRaw === undefined) {
-      const configDir = path.resolve(value(args, "config-dir", nativeHomeDir()));
       const uiArgs: Args = { ...args, options: { ...args.options, store: storeRoot, machine: machineId, "state-dir": stateDir } };
       await init(await context(uiArgs), configDir);
     }
-    const server = await startLocalUiServer({ storeRoot, stateDir, machineId, ...(typeof args.options["config-dir"] === "string" ? { homeDir: path.resolve(value(args, "config-dir", nativeHomeDir())) } : {}), port });
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId, ...(typeof args.options["config-dir"] === "string" ? { homeDir: configDir } : {}), port });
     const url = `http://127.0.0.1:${server.port}`; process.stdout.write(`${url}\n`); if (args.options.open) await browserOpen(url);
     await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await server.stop(true); return true;
   }
@@ -345,7 +345,7 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
       sessionToken: request => hubContext?.sessionToken(request),
       sessionValid: token => hubContext?.sessionValid(token) ?? false,
     };
-    const uiHandler = createUiHandler({ storeRoot, stateDir, machineId, mode: "hub", hostname: host, publicOrigin, hub: hubProxy });
+    const uiHandler = createUiHandler({ storeRoot, stateDir, machineId, mode: "hub", hostname: host, publicOrigin, ...(typeof args.options["config-dir"] === "string" ? { homeDir: path.resolve(args.options["config-dir"]) } : {}), hub: hubProxy });
     await recoverPendingUiTransactions(stateDir, storeRoot);
     const hub = await startHubServer({ storeRoot, dbPath, hostname: host, port: port || 0, ownerPassphrase: passphrase, trustLocalhost: args.options["trust-localhost"] === true, publicOrigin, publicUrl: value(args, "public-url", "") || undefined, trustProxy: args.options["trust-proxy"] === true, fallbackHandler: (request, ctx) => { hubContext = ctx; return uiHandler(request); } });
     print(args, { url: `http://${host}:${hub.server.port}`, dbPath }); await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); hub.close(); return true;

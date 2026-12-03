@@ -3,6 +3,14 @@ import type { McpConfig } from "../schema";
 import { JsonConfigDoc } from "./json-doc";
 import { mcpFromNative, type AdapterTarget, type HarnessAdapter } from "./types";
 
+const CLAUDE_CODE_DEFAULT_MCPS = new Set([
+  "claude-in-chrome",
+  "computer-use",
+  "workspace",
+  "claude preview",
+  "claude browser",
+]);
+
 export const claudeCodeAdapter: HarnessAdapter = {
   id: "claude-code",
   displayName: "Claude Code",
@@ -21,4 +29,5 @@ export const claudeCodeAdapter: HarnessAdapter = {
       : { command: config.command, args: config.args ?? [], env: config.env, cwd: config.cwd };
   },
   decodeMcp: (_id, value) => mcpFromNative(_id, value),
+  isDefaultMcp: (id) => CLAUDE_CODE_DEFAULT_MCPS.has(id.toLowerCase()),
 };

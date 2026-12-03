@@ -243,4 +243,65 @@ describe("harness adapters", () => {
       expect(targets.some((target) => target.id === "t3-antigravity-hash-link")).toBe(false);
     });
   });
+
+  test("discoverTargets requires config files to be files and skills paths to be directories", async () => {
+    await withTempDir(async (home) => {
+      await fs.mkdir(path.join(home, ".claude.json"), { recursive: true });
+      await writeTextFile(path.join(home, ".claude", "skills"), "not a directory\n");
+      await fs.mkdir(path.join(home, ".codex", "skills"), { recursive: true });
+      const { discoverTargets } = await import("../src/adapters/discover");
+      const targets = await discoverTargets({ homeDir: home, sourcesOnly: true });
+      expect(targets.map((target) => target.id)).toEqual(["codex"]);
+    });
+  });
+
+  test("identifies provider-default MCPs per adapter without matching user-added MCPs", async () => {
+    const { detectShadowMcps, isProviderDefaultMcp } = await import("../src/adapters/discover");
+
+    // Codex built-ins and bundled binaries
+    expect(isProviderDefaultMcp("codex", { id: "node_repl", value: { command: "C:\\Users\\Ethan\\AppData\\Local\\OpenAI\\Codex\\bin\\abc123\\node_repl.exe", args: [] } })).toBe(true);
+    expect(isProviderDefaultMcp("codex", { id: "node_repl", value: { enabled: false } })).toBe(true);
+    expect(isProviderDefaultMcp("codex", { id: "codex_apps", value: { url: "https://example.test/apps" } })).toBe(true);
+    expect(isProviderDefaultMcp("codex", { id: "codex_app", value: { command: "codex" } })).toBe(true);
+    expect(isProviderDefaultMcp("codex", { id: "bundled_helper", value: { command: "/Applications/Codex.app/Contents/Resources/helper" } })).toBe(true);
+    expect(isProviderDefaultMcp("codex", { id: "bundled_plugin", value: { command: "/home/user/.codex/plugins/cache/openai-bundled/browser/run" } })).toBe(true);
+    expect(isProviderDefaultMcp("codex", { id: "github", value: { command: "npx", args: ["-y", "@modelcontextprotocol/server-github"] } })).toBe(false);
+    expect(isProviderDefaultMcp("codex", { id: "openaiDeveloperDocs", value: { url: "https://developers.openai.com/mcp" } })).toBe(false);
+
+    // Claude Code reserved built-ins
+    expect(isProviderDefaultMcp("claude-code", { id: "claude-in-chrome", value: { command: "claude" } })).toBe(true);
+    expect(isProviderDefaultMcp("claude-code", { id: "computer-use", value: { command: "claude" } })).toBe(true);
+    expect(isProviderDefaultMcp("claude-code", { id: "workspace", value: { command: "claude" } })).toBe(true);
+    expect(isProviderDefaultMcp("claude-code", { id: "Claude Preview", value: { command: "claude" } })).toBe(true);
+    expect(isProviderDefaultMcp("claude-code", { id: "Claude Browser", value: { command: "claude" } })).toBe(true);
+    expect(isProviderDefaultMcp("claude-code", { id: "node_repl", value: { command: "node" } })).toBe(false);
+    expect(isProviderDefaultMcp("claude-code", { id: "linear", value: { url: "https://mcp.linear.app/mcp" } })).toBe(false);
+
+    // Cursor built-ins
+    expect(isProviderDefaultMcp("cursor", { id: "cursor-ide-browser", value: { command: "cursor" } })).toBe(true);
+    expect(isProviderDefaultMcp("cursor", { id: "cursor-browser-extension", value: { command: "cursor" } })).toBe(true);
+    expect(isProviderDefaultMcp("cursor", { id: "playwright", value: { command: "npx", args: ["@playwright/mcp"] } })).toBe(false);
+
+    // Antigravity / OpenCode
+    const entry = { id: "t3-code", value: { command: "node" } };
+    expect(isProviderDefaultMcp("antigravity", entry, "t3-antigravity-test")).toBe(true);
+    expect(isProviderDefaultMcp("antigravity", entry, "antigravity")).toBe(false);
+    expect(isProviderDefaultMcp("antigravity", { id: "github", value: { httpUrl: "https://api.githubcopilot.com/mcp/" } })).toBe(false);
+    expect(isProviderDefaultMcp("opencode", { id: "node_repl", value: { type: "local", command: ["node"] } })).toBe(false);
+
+    // Shadow MCP detection ignores provider defaults across targets while still flagging duplicate user MCPs
+    const shadows = await detectShadowMcps(
+      [
+        { id: "t3-antigravity-a", adapter: "antigravity", config: "/tmp/a.json", skills: "/tmp/a-skills" },
+        { id: "t3-antigravity-b", adapter: "antigravity", config: "/tmp/b.json", skills: "/tmp/b-skills" },
+      ],
+      {
+        entriesByTarget: new Map([
+          ["t3-antigravity-a", [{ id: "t3-code", value: { command: "node" } }, { id: "shared-user", value: { command: "node" } }]],
+          ["t3-antigravity-b", [{ id: "t3-code", value: { command: "node" } }, { id: "shared-user", value: { command: "node" } }]],
+        ]),
+      },
+    );
+    expect(shadows.map((item) => item.mcpId)).toEqual(["shared-user", "shared-user"]);
+  });
 });
