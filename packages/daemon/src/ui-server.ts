@@ -4,7 +4,7 @@ import path from "node:path";
 import { Effect } from "effect";
 import {
   ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
-  ADAPTER_REGISTRY, adoptItems, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
+  ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath,
 } from "@trousse/core";
 import type { AdapterId, EngineContext, McpConfig, ScopeManifest, PathSnapshot } from "@trousse/core";
@@ -31,6 +31,7 @@ export interface UiServerOptions {
   readonly writeSkillFile?: (file: string, data: string | Uint8Array, mode?: number) => Promise<void>;
 }
 type LocalSession = { token: string; csrf: string; expires: number };
+class AdoptionInlineCredentialsError extends Error {}
 const json = (body: unknown, status = 200, headers?: Record<string, string>) => Response.json(body, { status, headers });
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const validScope = (scope: string): boolean => scope === "shared" || /^machine:[a-z0-9][a-z0-9_-]{0,63}$/.test(scope);
@@ -329,11 +330,15 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     const context = await getContext();
     const revision = () => computeStoreRevision(options.storeRoot);
-    const baseWriteLock = options.hub?.runWriteLock
-      ? <A>(fn: () => Promise<A>) => options.hub!.runWriteLock!(() => withUiTransactionLock(options.stateDir, fn))
-      : <A>(fn: () => Promise<A>) => withStateLock(options.stateDir, () => withUiTransactionLock(options.stateDir, fn));
-    const withWriteLock = <A>(fn: () => Promise<A>) => baseWriteLock(async () => { await recoverPendingUiTransactionsUnlocked(options.stateDir, options.storeRoot); return fn(); });
-    await withWriteLock(async () => {});
+    const withWriteLock = <A>(fn: () => Promise<A>, requireStateLock = !options.hub?.runWriteLock): Promise<A> => {
+      const run = () => withUiTransactionLock(options.stateDir, async () => {
+        await recoverPendingUiTransactionsUnlocked(options.stateDir, options.storeRoot);
+        return fn();
+      });
+      const runWithLocks = () => requireStateLock ? withStateLock(options.stateDir, run) : run();
+      return options.hub?.runWriteLock ? options.hub.runWriteLock(runWithLocks) : runWithLocks();
+    };
+    const recoverBeforeOperation = () => withWriteLock(async () => {});
     const conditionalWrite = async <T>(expected: string | undefined, operation: () => Promise<T>): Promise<{ conflict?: string; value?: T }> => withWriteLock(async () => {
       const current = await revision(); if (expected !== current) return { conflict: current };
       return { value: await operation() };
@@ -475,6 +480,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       await broadcast(); return json({ id, revision: write });
     }
     if (pathname === "/api/bundle/export" && request.method === "GET") {
+      await recoverBeforeOperation();
       const temp = path.join(options.stateDir, `export-${randomBytes(8).toString("hex")}.json`); await (await containRoot(options.stateDir)).assertContained(temp);
       try {
         await exportBundle(options.storeRoot, temp); const document = JSON.parse(await fs.readFile(temp, "utf8")) as { version: 1; files: { path: string; data: string; sha256: string }[]; integrity: string };
@@ -503,6 +509,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     if (pathname === "/api/plan" && request.method === "POST") {
       const body = await request.json().catch(() => ({})) as { machineId?: string };
       if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "plan", {}); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); const result = envelope.result; if (!isValidPeerRpcResult("plan", result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid plan" }, 502); return json(uiPlan(result, body.machineId, await revision())); }
+      await recoverBeforeOperation();
       const result = await planMachine(context);
       return json(uiPlan(result, machineId, await revision()));
     }
@@ -512,6 +519,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const force = body.force === true;
       if (!force && (typeof body.expectedPlanDigest !== "string" || !/^[a-f0-9]{64}$/i.test(body.expectedPlanDigest.trim()))) return json({ code: "plan_digest_required", message: "A valid expectedPlanDigest is required" }, 400);
       if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "apply", { expectedPlanDigest: force ? undefined : body.expectedPlanDigest!.trim(), force }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); const result = envelope.result; if (!isValidPeerRpcResult("apply", result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid apply result" }, 502); const plan = result.plan as { planDigest: string; actions: readonly unknown[] }; return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: plan.planDigest, summary: `${plan.actions.length} changes` }); }
+      await recoverBeforeOperation();
       const plan = await planMachine(context); if (!force && body.expectedPlanDigest!.trim() !== plan.planDigest) return json({ code: "plan_digest_mismatch", message: "Plan changed; review it before applying" }, 409);
       const result = await applyPlan(context, { expectedPlanDigest: force ? undefined : body.expectedPlanDigest!.trim(), force }); await broadcast(); return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: result.plan.planDigest, summary: `${result.plan.actions.length} changes` });
     }
@@ -524,7 +532,9 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     if (pathname === "/api/rollback" && request.method === "POST") {
       const body = await request.json() as { applicationId?: string; machineId?: string }; if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "rollback", { applicationId: body.applicationId }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (!isValidPeerRpcResult("rollback", envelope.result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid rollback result" }, 502); return json(envelope.result); }
-      if (typeof body.applicationId !== "string") return json({ message: "applicationId is required" }, 400); await rollbackApplication(context, body.applicationId); await broadcast(); return json({ applicationId: body.applicationId, rolledBack: true });
+      if (typeof body.applicationId !== "string") return json({ message: "applicationId is required" }, 400);
+      await recoverBeforeOperation();
+      await rollbackApplication(context, body.applicationId); await broadcast(); return json({ applicationId: body.applicationId, rolledBack: true });
     }
     if (pathname === "/api/discover" && request.method === "POST") {
       const targets = context.targets ?? await discoverTargets(); const scope = await resolveScope(options.storeRoot, machineId);
@@ -542,27 +552,21 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     if (pathname === "/api/adopt" && request.method === "POST") {
       const body = await request.json() as { items?: readonly { id: string; kind: "skill" | "mcp"; harness: string; targetId?: string; scope: string }[] };
-      if ((body.items ?? []).some(item => !ID_PATTERN.test(item.id) || !validScope(item.scope) || !["skill", "mcp"].includes(item.kind) || (item.targetId !== undefined && !ID_PATTERN.test(item.targetId)) || (item.scope.startsWith("machine:") && item.scope !== `machine:${machineId}`))) return json({ message: "Invalid adoption item" }, 400);
+      const items = body.items ?? [];
+      if (!Array.isArray(items) || items.some(item => !item || !ID_PATTERN.test(item.id) || !validScope(item.scope) || (item.kind !== "skill" && item.kind !== "mcp") || (item.targetId !== undefined && !ID_PATTERN.test(item.targetId)) || (item.scope.startsWith("machine:") && item.scope !== `machine:${machineId}`))) return json({ message: "Invalid adoption item" }, 400);
       const groups = new Map<string, { scope: "shared" | "machine"; targetId: string; kind: "skill" | "mcp"; ids: string[] }>();
-      for (const item of body.items ?? []) { const scope = item.scope === "shared" ? "shared" : "machine"; const targetId = item.targetId ?? item.harness; const key = `${scope}\0${targetId}\0${item.kind}`; const group = groups.get(key) ?? { scope, targetId, kind: item.kind, ids: [] }; group.ids.push(item.id); groups.set(key, group); }
-      const adopted: string[] = []; const skipped: string[] = [];
+      for (const item of items) { const scope = item.scope === "shared" ? "shared" : "machine"; const targetId = item.targetId ?? item.harness; const key = `${scope}\0${targetId}\0${item.kind}`; const group: { scope: "shared" | "machine"; targetId: string; kind: "skill" | "mcp"; ids: string[] } = groups.get(key) ?? { scope, targetId, kind: item.kind, ids: [] }; group.ids.push(item.id); groups.set(key, group); }
+      if (groups.size === 0) return json({ adopted: [], skipped: [] });
       try {
-        await withWriteLock(async () => {
-          const scopeIds = [...new Set((body.items ?? []).map(item => item.scope))]; const oldFiles = new Map<string, Buffer | undefined>();
-          const storeGuard = await containRoot(options.storeRoot);
-          for (const scopeId of scopeIds) { const file = path.join(scopePath(options.storeRoot, scopeId), "config.json"); await storeGuard.assertContained(file); try { oldFiles.set(file, await fs.readFile(file)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; oldFiles.set(file, undefined); } }
-          try {
-            for (const group of groups.values()) { const result = await adoptItems(context, { ids: group.ids, scope: group.scope, targets: [group.targetId], kind: group.kind }); adopted.push(...result.adopted); skipped.push(...result.skipped); }
-            for (const scopeId of scopeIds) { const manifest = await readJson(path.join(scopePath(options.storeRoot, scopeId), "config.json")); if (manifestHasInlineCredentials(manifest)) throw new Error("Adoption contains inline credentials; use credential references"); }
-          } catch (error) {
-            const rollbackErrors: unknown[] = [];
-            for (const [file, bytes] of oldFiles) try { if (bytes) await atomicWriteFile(file, bytes); else await fs.rm(file, { force: true }); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
-            if (rollbackErrors.length) throw new AggregateError([error, ...rollbackErrors], "Adoption failed and rollback was incomplete");
-            throw error;
-          }
-        });
-      } catch { return json({ code: "inline_credentials", message: "Adoption contains inline credentials; use credential references" }, 400); }
-      await broadcast(); return json({ adopted, skipped });
+        const result = await withWriteLock(() => adoptItemsWithStateLockHeld(context, {
+          groups: [...groups.values()].map(group => ({ ids: group.ids, scope: group.scope, targets: [group.targetId], kind: group.kind })),
+          validateManifest: manifest => { if (manifestHasInlineCredentials(manifest)) throw new AdoptionInlineCredentialsError("inline credentials"); },
+        }), true);
+        await broadcast(); return json(result);
+      } catch (error) {
+        if (error instanceof AdoptionInlineCredentialsError) return json({ code: "inline_credentials", message: "Adoption contains inline credentials; use credential references" }, 400);
+        throw error;
+      }
     }
     if (pathname === "/api/doctor" && request.method === "GET") {
       const requestedMachine = url.searchParams.get("machineId");
