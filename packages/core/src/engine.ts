@@ -13,7 +13,7 @@ import {
   decodeBackupJournal, decodeOwnershipState, type OwnershipState,
   type OwnershipEntry, type AdapterId,
 } from "./schema";
-import { decodeMachineLocalConfig, decodeScopeManifest, ID_PATTERN, type McpConfig, type ScopeManifest, type SkillConfig } from "./schema";
+import { decodeMachineLocalConfig, decodeScopeManifest, ID_PATTERN, TARGET_ID_PATTERN, type McpConfig, type ScopeManifest, type SkillConfig } from "./schema";
 import {
   atomicWriteFile, canonicalJsonString, canonicalizePath, containRoot, detectSyncConflicts, isPortableRelativePath, restoreSnapshot,
   sha256Hex, snapshotPath, type PathSnapshot,
@@ -70,7 +70,6 @@ interface JournalV1 {
 }
 
 const now = (): string => new Date().toISOString();
-const safeId = (id: string): boolean => /^[a-zA-Z0-9_-]{1,96}$/.test(id);
 const textHash = (value: string | null): string | undefined => value === null ? undefined : sha256Hex(value);
 const readJson = async (filePath: string): Promise<unknown> => {
   try { return JSON.parse(await fs.readFile(filePath, "utf8")) as unknown; }
@@ -704,87 +703,105 @@ const validateSnapshot = (snapshot: PathSnapshot | null, filePath: string): void
   }
 };
 
-export interface AdoptOptions { readonly ids?: readonly string[]; readonly scope?: "shared" | "machine"; readonly targets?: readonly string[]; readonly kind?: "skill" | "mcp"; }
+export interface AdoptGroupOptions { readonly ids?: readonly string[]; readonly scope?: "shared" | "machine"; readonly targets?: readonly string[]; readonly kind?: "skill" | "mcp"; }
+export interface AdoptOptions extends AdoptGroupOptions {
+  /** Adopt several scope/target/kind groups under one state lock and journal. */
+  readonly groups?: readonly AdoptGroupOptions[];
+  /** Validate each staged manifest before any adoption output is committed. */
+  readonly validateManifest?: (manifest: ScopeManifest) => void | Promise<void>;
+}
 
-export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {}): Promise<{ adopted: readonly string[]; skipped: readonly string[] }> => {
-  return withStateLock(ctx.stateDir, async () => {
+/**
+ * Runs adoption while the caller already holds `withStateLock(ctx.stateDir)`.
+ * UI callers can use this inside the shared state/UI transaction lock order.
+ */
+export const adoptItemsWithStateLockHeld = async (ctx: EngineContext, options: AdoptOptions = {}): Promise<{ adopted: readonly string[]; skipped: readonly string[] }> => {
   await assertNoInterruptedJournals(ctx);
   const syncConflicts = await detectSyncConflicts(ctx.storeRoot);
   if (syncConflicts.length > 0) throw new SyncConflictError({ message: "resolve sync conflicts before adopting", files: syncConflicts });
-    const machinePath = ctx.machineConfigPath ?? path.join(ctx.stateDir, "machine.json");
-    const capturedMachine = await snapshotPath(machinePath);
-    const targets = await defaultTargets(ctx, capturedMachine);
-    const wanted = options.ids ? new Set(options.ids) : undefined;
-    const adopted: string[] = [];
-    const skipped: string[] = [];
-    const targetManifests = new Map<string, ScopeManifest>();
-    const { ownership, snapshot: ownershipStatePreimage } = await readOwnershipCaptured(ctx.stateDir);
-    const ownershipEntries: OwnershipEntry[] = [...ownership.entries];
-    const skillCopies: { destination: string; snapshot: PathSnapshot }[] = [];
-    const nativePreimages = new Map<string, PathSnapshot | null>();
-    nativePreimages.set(machinePath, capturedMachine);
-  for (const target of targets) {
-    if (options.targets && !options.targets.includes(target.id)) continue;
-    const adapterId = target.adapter ?? target.id as AdapterId;
-    const adapter = ADAPTER_REGISTRY[adapterId];
-    if (!adapter) continue;
-    const layer = options.scope === "shared" ? path.join(ctx.storeRoot, "shared", "config.json") : path.join(ctx.storeRoot, "machines", ctx.machineId, "config.json");
-    let manifest = targetManifests.get(layer);
-    if (!manifest) {
-      manifest = decodeScopeManifest((await readJson(layer)) ?? {});
-      targetManifests.set(layer, manifest);
-    }
-    let skillNames: string[] = [];
-    try { if (options.kind !== "mcp") skillNames = await fs.readdir(target.skills); } catch { /* No native skills folder. */ }
-    for (const id of skillNames.sort()) {
-      if (wanted && !wanted.has(id)) continue;
-      if (!ID_PATTERN.test(id)) { skipped.push(`${target.id}/${id}: invalid id`); continue; }
-      if (Object.hasOwn(manifest.skills ?? {}, id)) { skipped.push(`${target.id}/${id}: manifest already contains id`); continue; }
-      const source = path.join(target.skills, id);
-      await (await containRoot(target.skills)).assertContained(source);
-      const tree = await snapshotPath(source);
-      nativePreimages.set(source, tree);
-      if (tree === null || tree.kind !== "dir" || !Object.hasOwn(tree.files, "SKILL.md")) { skipped.push(`${target.id}/${id}: invalid or missing SKILL.md`); continue; }
-      const destination = path.join(path.dirname(layer), "skills", id);
-      await (await containRoot(path.dirname(layer))).assertContained(destination);
-      if (await snapshotPath(destination) !== null) { skipped.push(`${target.id}/${id}: store skill destination already exists`); continue; }
-      skillCopies.push({ destination, snapshot: tree });
-      const skills: Record<string, SkillConfig> = Object.assign(Object.create(null) as Record<string, SkillConfig>, manifest.skills ?? {});
-      skills[id] = { enabled: true, targets: [adapter.id] };
-      manifest = { ...manifest, skills };
-      targetManifests.set(layer, manifest);
-      ownershipEntries.push({ id, targetId: target.id, kind: "skill", adapter: adapter.id, path: source, sha256: skillSnapshotHash(tree), installedAt: now() });
-      adopted.push(`${target.id}/${id}`);
-    }
-    if (options.kind === "skill") continue;
-    let doc;
-    try {
-      await (await containRoot(path.dirname(target.config))).assertContained(target.config);
-      if (!nativePreimages.has(target.config)) nativePreimages.set(target.config, await snapshotPath(target.config));
-      doc = await adapter.readDocument(target.config);
-    } catch { continue; }
-    for (const entry of doc.readEntries()) {
-      if (wanted && !wanted.has(entry.id)) continue;
-      if (!ID_PATTERN.test(entry.id)) { skipped.push(`${target.id}/${entry.id}: invalid id`); continue; }
-      if (isTrousseManagedNative(entry.value, ctx.trousseExecutable)) { skipped.push(`${target.id}/${entry.id}: already managed by Trousse proxy/exec`); continue; }
-      const config = adapter.decodeMcp(entry.id, entry.value);
-      if (config === null) { skipped.push(`${target.id}/${entry.id}: unsupported native shape`); continue; }
-      manifest = targetManifests.get(layer) ?? manifest;
-      const current = { ...(manifest.mcps ?? Object.create(null) as Record<string, typeof config>) };
-      if (Object.hasOwn(current, entry.id)) { skipped.push(`${target.id}/${entry.id}: manifest already contains id`); continue; }
-      current[entry.id] = { ...config, targets: [adapter.id] };
-      targetManifests.set(layer, { ...manifest, mcps: current });
-      ownershipEntries.push({ id: entry.id, targetId: target.id, kind: "mcp", adapter: adapter.id, path: target.config, sha256: sha256Hex(canonicalJsonString(entry.value)), installedAt: now() });
-      adopted.push(`${target.id}/${entry.id}`);
+  const machinePath = ctx.machineConfigPath ?? path.join(ctx.stateDir, "machine.json");
+  const capturedMachine = await snapshotPath(machinePath);
+  const targets = await defaultTargets(ctx, capturedMachine);
+  const groups = options.groups ?? [options];
+  const adopted: string[] = [];
+  const skipped: string[] = [];
+  const targetManifests = new Map<string, ScopeManifest>();
+  const manifestPreimages = new Map<string, PathSnapshot | null>();
+  const storeGuard = await containRoot(ctx.storeRoot);
+  const { ownership, snapshot: ownershipStatePreimage } = await readOwnershipCaptured(ctx.stateDir);
+  const ownershipEntries: OwnershipEntry[] = [...ownership.entries];
+  const skillCopies: { destination: string; snapshot: PathSnapshot }[] = [];
+  const nativePreimages = new Map<string, PathSnapshot | null>();
+  nativePreimages.set(machinePath, capturedMachine);
+  for (const group of groups) {
+    const wanted = group.ids ? new Set(group.ids) : undefined;
+    const scope = group.scope ?? options.scope ?? "machine";
+    const layer = scope === "shared" ? path.join(ctx.storeRoot, "shared", "config.json") : path.join(ctx.storeRoot, "machines", ctx.machineId, "config.json");
+    for (const target of targets) {
+      if (group.targets && !group.targets.includes(target.id)) continue;
+      const adapterId = target.adapter ?? target.id as AdapterId;
+      const adapter = ADAPTER_REGISTRY[adapterId];
+      if (!adapter) continue;
+      let manifest = targetManifests.get(layer);
+      if (!manifest) {
+        await storeGuard.assertContained(layer);
+        const before = await snapshotPath(layer);
+        if (before && before.kind !== "file") throw new ValidationError({ message: "adoption manifest must be a file", path: layer });
+        const raw: unknown = before ? JSON.parse(Buffer.from(before.bytes, "base64").toString("utf8")) : undefined;
+        manifest = decodeScopeManifest(raw ?? {});
+        manifestPreimages.set(layer, before);
+        targetManifests.set(layer, manifest);
+      }
+      let skillNames: string[] = [];
+      try { if (group.kind !== "mcp") skillNames = await fs.readdir(target.skills); } catch { /* No native skills folder. */ }
+      for (const id of skillNames.sort()) {
+        if (wanted && !wanted.has(id)) continue;
+        if (!ID_PATTERN.test(id)) { skipped.push(`${target.id}/${id}: invalid id`); continue; }
+        if (Object.hasOwn(manifest.skills ?? {}, id)) { skipped.push(`${target.id}/${id}: manifest already contains id`); continue; }
+        const source = path.join(target.skills, id);
+        await (await containRoot(target.skills)).assertContained(source);
+        if (!nativePreimages.has(source)) nativePreimages.set(source, await snapshotPath(source));
+        const tree = nativePreimages.get(source);
+        if (!tree || tree.kind !== "dir" || !Object.hasOwn(tree.files, "SKILL.md")) { skipped.push(`${target.id}/${id}: invalid or missing SKILL.md`); continue; }
+        const destination = path.join(path.dirname(layer), "skills", id);
+        await (await containRoot(path.dirname(layer))).assertContained(destination);
+        if (await snapshotPath(destination) !== null) { skipped.push(`${target.id}/${id}: store skill destination already exists`); continue; }
+        skillCopies.push({ destination, snapshot: tree });
+        const skills: Record<string, SkillConfig> = Object.assign(Object.create(null) as Record<string, SkillConfig>, manifest.skills ?? {});
+        skills[id] = { enabled: true, targets: [adapter.id] };
+        manifest = { ...manifest, skills };
+        targetManifests.set(layer, manifest);
+        ownershipEntries.push({ id, targetId: target.id, kind: "skill", adapter: adapter.id, path: source, sha256: skillSnapshotHash(tree), installedAt: now() });
+        adopted.push(`${target.id}/${id}`);
+      }
+      if (group.kind === "skill") continue;
+      let doc;
+      try {
+        await (await containRoot(path.dirname(target.config))).assertContained(target.config);
+        if (!nativePreimages.has(target.config)) nativePreimages.set(target.config, await snapshotPath(target.config));
+        doc = await adapter.readDocument(target.config);
+      } catch { continue; }
+      for (const entry of doc.readEntries()) {
+        if (wanted && !wanted.has(entry.id)) continue;
+        if (!ID_PATTERN.test(entry.id)) { skipped.push(`${target.id}/${entry.id}: invalid id`); continue; }
+        if (isTrousseManagedNative(entry.value, ctx.trousseExecutable)) { skipped.push(`${target.id}/${entry.id}: already managed by Trousse proxy/exec`); continue; }
+        const config = adapter.decodeMcp(entry.id, entry.value);
+        if (config === null) { skipped.push(`${target.id}/${entry.id}: unsupported native shape`); continue; }
+        manifest = targetManifests.get(layer) ?? manifest;
+        const current = { ...(manifest.mcps ?? Object.create(null) as Record<string, typeof config>) };
+        if (Object.hasOwn(current, entry.id)) { skipped.push(`${target.id}/${entry.id}: manifest already contains id`); continue; }
+        current[entry.id] = { ...config, targets: [adapter.id] };
+        targetManifests.set(layer, { ...manifest, mcps: current });
+        ownershipEntries.push({ id: entry.id, targetId: target.id, kind: "mcp", adapter: adapter.id, path: target.config, sha256: sha256Hex(canonicalJsonString(entry.value)), installedAt: now() });
+        adopted.push(`${target.id}/${entry.id}`);
+      }
     }
   }
-  const storeGuard = await containRoot(ctx.storeRoot);
   const manifestOutputs = new Map<string, string>();
-  const manifestPreimages = new Map<string, PathSnapshot | null>();
   for (const [filePath, manifest] of targetManifests) {
-    await storeGuard.assertContained(filePath);
-    manifestOutputs.set(filePath, canonicalJsonString(decodeScopeManifest(manifest)));
-    manifestPreimages.set(filePath, await snapshotPath(filePath));
+    const validated = decodeScopeManifest(manifest);
+    await options.validateManifest?.(validated);
+    manifestOutputs.set(filePath, canonicalJsonString(validated));
   }
   const ownershipPath = path.join(ctx.stateDir, "ownership.json");
   const writeOwnership = ownershipEntries.length !== ownership.entries.length;
@@ -823,6 +840,7 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
       mutatedPaths.add(copy.destination); await restoreSnapshot(copy.destination, copy.snapshot);
     }
     for (const [filePath, contents] of manifestOutputs) {
+      await storeGuard.assertContained(filePath);
       if (snapshotDigest(await snapshotPath(filePath)) !== snapshotDigest(manifestPreimages.get(filePath) ?? null)) throw new ConflictError({ message: `manifest changed during adoption: ${filePath}`, conflicts: [filePath] });
       mutatedPaths.add(filePath); await atomicWriteFile(filePath, contents, 0o600);
     }
@@ -847,11 +865,13 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
     throw error;
   }
   return { adopted: adopted.sort(), skipped: skipped.sort() };
-  });
 };
 
+export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {}): Promise<{ adopted: readonly string[]; skipped: readonly string[] }> =>
+  withStateLock(ctx.stateDir, () => adoptItemsWithStateLockHeld(ctx, options));
+
 export const remapTarget = async (ctx: EngineContext, targetId: string, nextPaths: { readonly config?: string; readonly skills?: string }): Promise<void> => {
-  if (!safeId(targetId)) throw new ValidationError({ message: "invalid target id" });
+  if (!TARGET_ID_PATTERN.test(targetId)) throw new ValidationError({ message: "invalid target id" });
   await withStateLock(ctx.stateDir, async () => {
     await assertNoInterruptedJournals(ctx);
     const machinePath = ctx.machineConfigPath ?? path.join(ctx.stateDir, "machine.json");
