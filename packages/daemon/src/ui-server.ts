@@ -473,8 +473,12 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const diagnostics = doctor.findings;
       const machines = options.mode === "hub" ? peers.filter(peer => peer.revoked_at === null).map(peer => ({ id: peer.machine_id, name: normalizeMachineDisplayName(peer.label) ?? peer.machine_id, kind: "peer" as const, online: peer.online === 1, drifted: Boolean(peer.drift_summary_json), ...(peer.last_seen_at ? { lastSeen: peer.last_seen_at } : {}) })) : folderScopes.map(({ id, name }) => ({ id, name, kind: id === machineId ? "local" as const : "scope" as const, online: id === machineId, drifted: false }));
       const localMachine = options.mode === "hub" ? peerIds[0] ?? machineId : machineId;
-      const machineOnboardingNeeded = Object.values(machineManifests).every(m => !Object.keys(m.skills ?? {}).length && !Object.keys(m.mcps ?? {}).length);
-      return json({ mode: options.mode === "hub" ? "hub" : "folder", localMachine, revision: rev, vaultRevision: vault?.revision ?? "empty", vaultUnlocked: Boolean(vault), machines, scopes: { shared: sanitizeManifestForClient(sharedManifest), machines: sanitizeManifestForClient(machineManifests) }, effective, targets: Object.fromEntries(targets.map(t => [t.id, t])), doctorSummary: { errors: diagnostics.filter(x => x.level === "error").length, warnings: diagnostics.filter(x => x.level === "warning").length }, onboardingNeeded: !(Object.keys(sharedManifest.skills ?? {}).length || Object.keys(sharedManifest.mcps ?? {}).length) && machineOnboardingNeeded });
+      const adoptionManifest = Object.hasOwn(machineManifests, machineId)
+        ? machineManifests[machineId]!
+        : await readJson(path.join(options.storeRoot, "machines", machineId, "config.json")) as ScopeManifest;
+      const onboardingNeeded = [sharedManifest, adoptionManifest, ...Object.values(machineManifests)].every(manifest =>
+        Object.keys(manifest.skills ?? {}).length === 0 && Object.keys(manifest.mcps ?? {}).length === 0);
+      return json({ mode: options.mode === "hub" ? "hub" : "folder", localMachine, revision: rev, vaultRevision: vault?.revision ?? "empty", vaultUnlocked: Boolean(vault), machines, scopes: { shared: sanitizeManifestForClient(sharedManifest), machines: sanitizeManifestForClient(machineManifests) }, effective, targets: Object.fromEntries(targets.map(t => [t.id, t])), doctorSummary: { errors: diagnostics.filter(x => x.level === "error").length, warnings: diagnostics.filter(x => x.level === "warning").length }, onboardingNeeded, onboardingWorkspace: hash(JSON.stringify([path.resolve(options.storeRoot), options.mode, machineId])), adoptionMachine: machineId });
       });
     }
     if (pathname === "/api/events" && request.method === "GET") {
