@@ -324,7 +324,8 @@ test("init does not add a second Grok target when the saved config uses a tilde"
     const machinePath = path.join(home, ".trousse", "state", "machine.json");
     const machine = JSON.parse(await fs.readFile(machinePath, "utf8")) as { targets: Record<string, { adapter: string; config: string; skills: string }> };
     const saved = machine.targets.grok;
-    expect(saved?.config).toBe(path.join(home, ".grok", "config.toml"));
+    if (!saved) throw new Error("expected the default Grok target");
+    expect(saved.config).toBe(path.join(home, ".grok", "config.toml"));
     delete machine.targets.grok;
     machine.targets["custom-grok"] = { ...saved, config: "~/.grok/config.toml", skills: "~/.grok/skills" };
     await fs.writeFile(machinePath, JSON.stringify(machine));
