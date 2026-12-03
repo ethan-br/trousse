@@ -22,11 +22,22 @@ export const resolveExecutableOnPath = async (
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): Promise<string | null> => {
-  const paths = platform === "win32" ? path.win32 : path;
-  const searchPath = env["PATH"] ?? "";
-  const directories = searchPath.split(paths.delimiter).filter(Boolean);
-  const extensions = platform === "win32" && !path.win32.extname(command)
-    ? (env["PATHEXT"] ?? ".EXE;.CMD;.BAT").split(";")
+  const windows = platform === "win32";
+  const paths = windows ? path.win32 : path.posix;
+  const readEnv = (key: string): string | undefined =>
+    env[key] ?? (windows ? Object.entries(env).find(([name]) => name.toUpperCase() === key)?.[1] : undefined);
+  const seen = new Set<string>();
+  const directories = (readEnv("PATH") ?? "").split(paths.delimiter)
+    .map((directory) => windows ? directory.replace(/^"(.*)"$/, "$1") : directory)
+    .filter((directory) => {
+      const key = windows ? paths.normalize(directory).toLowerCase() : directory;
+      if (!directory || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  const pathExt = (readEnv("PATHEXT") ?? "").split(";").map((extension) => extension.trim()).filter(Boolean);
+  const extensions = windows && !paths.extname(command)
+    ? (pathExt.length ? pathExt : [".EXE", ".CMD", ".BAT"])
     : [""];
   const candidates = directories.flatMap((directory) =>
     extensions.map((extension) => `${paths.join(directory, command)}${extension}`));

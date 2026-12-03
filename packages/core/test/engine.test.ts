@@ -333,7 +333,7 @@ describe("plan/apply/rollback", () => {
       const machineId = await createStore(store, {});
       const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "config.toml"), skills: path.join(directory, "skills") }] };
       expect((await runDoctor(ctx)).ok).toBe(true);
-      const verified = await runVerify(ctx, { resolveExecutable: async () => path.join(directory, "codex"), run: async (command, _timeout, env) => ({ code: command[0] === path.join(directory, "codex") && env?.["CODEX_HOME"] === path.dirname(path.join(directory, "config.toml")) ? 0 : 1, output: "ok" }) });
+      const verified = await runVerify(ctx, { resolveExecutable: async (name) => name === "codex" ? path.join(directory, "codex") : null, run: async (command, _timeout, env) => ({ code: command[0] === path.join(directory, "codex") && env?.["CODEX_HOME"] === path.dirname(path.join(directory, "config.toml")) ? 0 : 1, output: "ok" }) });
       expect(verified[0]?.status).toBe("verified");
       const cursor = { ...ctx, targets: [{ id: "cursor", adapter: "cursor" as const, config: path.join(directory, "cursor.json"), skills: path.join(directory, "skills") }] };
       const cursorVerify = await runVerify(cursor, { resolveExecutable: async (name) => name === "agent" ? path.join(directory, "Cursor", "agent") : null, run: async (command) => command[1] === "--version" ? ({ code: 0, output: "Grok agent 1.0" }) : ({ code: 0, output: "should not run" }) });
@@ -418,6 +418,26 @@ describe("plan/apply/rollback", () => {
     });
   });
 
+  test("verify discovers a new CLI through its resolver and looks up its executable once", async () => {
+    await withTempDir(async (directory) => {
+      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", homeDir: directory, env: { PATH: "" } };
+      const lookups: string[] = [];
+      const results = await runVerify(ctx, {
+        resolveExecutable: async (name) => {
+          lookups.push(name);
+          return name === "codex" ? "/tools/codex" : null;
+        },
+        run: async (command, _timeout, env) => {
+          expect(command[0]).toBe("/tools/codex");
+          expect(env?.CODEX_HOME).toBe(path.join(directory, ".codex"));
+          return { code: 0, output: "ok" };
+        },
+      });
+      expect(results).toEqual([{ targetId: "codex", status: "verified", message: "native CLI responded" }]);
+      expect(lookups.filter((name) => name === "codex")).toHaveLength(1);
+    });
+  });
+
   test("verify stays quiet for a configured adapter whose CLI is not installed", async () => {
     await withTempDir(async (directory) => {
       const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", homeDir: directory, env: { PATH: "" }, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, ".codex", "config.toml"), skills: path.join(directory, ".codex", "skills") }] };
@@ -447,7 +467,7 @@ describe("plan/apply/rollback", () => {
         { id: "cursor-custom", adapter: "cursor", config: path.join(directory, "mcp.json"), skills: path.join(directory, "skills") },
         { id: "antigravity", adapter: "antigravity", config: path.join(directory, "mcp_config.json"), skills: path.join(directory, "skills") },
       ] };
-      const result = await runVerify(ctx, { resolveExecutable: async () => "/bin/tool", run: async () => ({ code: 0, output: "ok" }) });
+      const result = await runVerify(ctx, { resolveExecutable: async (name) => ["codex", "opencode", "cursor-agent", "agy"].includes(name) ? "/bin/tool" : null, run: async () => ({ code: 0, output: "ok" }) });
       expect(result.map((item) => item.status)).toEqual(["skipped", "skipped", "skipped", "skipped"]);
     });
   });
@@ -461,7 +481,7 @@ describe("plan/apply/rollback", () => {
         { id: "opencode", adapter: "opencode", config: opencodeConfig, skills: path.join(directory, "opencode-skills") },
       ] };
       let openCodeCwd = "";
-      const result = await runVerify(ctx, { resolveExecutable: async () => "/bin/tool", run: async (_command, _timeout, _env, cwd) => {
+      const result = await runVerify(ctx, { resolveExecutable: async (name) => ["claude", "opencode"].includes(name) ? "/bin/tool" : null, run: async (_command, _timeout, _env, cwd) => {
         openCodeCwd = cwd ?? "";
         expect(cwd).toBeTruthy();
         expect(await fs.readdir(cwd!)).toEqual([]);

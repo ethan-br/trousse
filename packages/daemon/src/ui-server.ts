@@ -4,7 +4,7 @@ import path from "node:path";
 import { Effect } from "effect";
 import {
   ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
-  ADAPTER_REGISTRY, adoptItems, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
+  ADAPTER_REGISTRY, adoptItems, discoverTargets, exportBundle, importBundle, listAdoptionTargets, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath,
 } from "@trousse/core";
 import type { AdapterId, EngineContext, McpConfig, ScopeManifest, PathSnapshot } from "@trousse/core";
@@ -298,12 +298,12 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     try { await fs.access(vaultPath); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return { api: options.vault ?? makeVaultService(vaultPath, key), revision: "empty", unlocked: true }; throw e; }
     return { api: options.vault ?? makeVaultService(vaultPath, key), revision: hash(await fs.readFile(vaultPath)), unlocked: true };
   };
-  const getContext = async (): Promise<EngineContext> => {
+  const getContext = async (discoverWhenUnsaved = false): Promise<EngineContext> => {
     const machineConfigPath = path.join(options.stateDir, "machine.json");
     await (await containRoot(options.stateDir)).assertContained(machineConfigPath);
     const rawConfig = await readJson(machineConfigPath, null);
     const config = rawConfig === null ? undefined : decodeMachineLocalConfig(rawConfig);
-    const targets = config ? Object.entries(config.targets).map(([id, t]) => ({ id, ...t })) : await discoverTargets({ homeDir: options.homeDir, env: options.env });
+    const targets = config ? Object.entries(config.targets).map(([id, t]) => ({ id, ...t })) : discoverWhenUnsaved ? await discoverTargets({ homeDir: options.homeDir, env: options.env }) : undefined;
     return { storeRoot: options.storeRoot, stateDir: options.stateDir, machineId, homeDir: options.homeDir, env: options.env, targets, machineConfigPath };
   };
   const apiGate = async (request: Request): Promise<Response | undefined> => {
@@ -329,7 +329,6 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const session = csrfByCookie(request); if (session) sessions.delete(session.token);
       return json({ ok: true }, 200, { "set-cookie": "trousse_ui=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" });
     }
-    const context = await getContext();
     const revision = () => computeStoreRevision(options.storeRoot);
     const baseWriteLock = options.hub?.runWriteLock
       ? <A>(fn: () => Promise<A>) => options.hub!.runWriteLock!(() => withUiTransactionLock(options.stateDir, fn))
@@ -341,9 +340,11 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       return { value: await operation() };
     });
     if (pathname === "/api/inventory" && request.method === "GET") {
+      const context = await getContext();
       const { findings: diagnostics } = await runDoctor(context).catch(() => ({ findings: [] }));
+      const targets = context.targets ?? await listAdoptionTargets(context);
       return withWriteLock(async () => {
-      const [scope, rev, targets, vault] = await Promise.all([resolveScope(options.storeRoot, machineId), revision(), context.targets ?? [], getVault()]);
+      const [scope, rev, vault] = await Promise.all([resolveScope(options.storeRoot, machineId), revision(), getVault()]);
       const sharedManifest = await readJson(path.join(options.storeRoot, "shared", "config.json")) as ScopeManifest;
       const peers = options.mode === "hub" ? options.hub?.listPeers?.() ?? [] : [];
       const peerIds = peers.map(peer => peer.machine_id);
@@ -504,7 +505,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     if (pathname === "/api/plan" && request.method === "POST") {
       const body = await request.json().catch(() => ({})) as { machineId?: string };
       if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "plan", {}); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); const result = envelope.result; if (!isValidPeerRpcResult("plan", result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid plan" }, 502); return json(uiPlan(result, body.machineId, await revision())); }
-      const result = await planMachine(context);
+      const result = await planMachine(await getContext(true));
       return json(uiPlan(result, machineId, await revision()));
     }
     if (pathname === "/api/apply" && request.method === "POST") {
@@ -513,6 +514,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const force = body.force === true;
       if (!force && (typeof body.expectedPlanDigest !== "string" || !/^[a-f0-9]{64}$/i.test(body.expectedPlanDigest.trim()))) return json({ code: "plan_digest_required", message: "A valid expectedPlanDigest is required" }, 400);
       if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "apply", { expectedPlanDigest: force ? undefined : body.expectedPlanDigest!.trim(), force }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); const result = envelope.result; if (!isValidPeerRpcResult("apply", result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid apply result" }, 502); const plan = result.plan as { planDigest: string; actions: readonly unknown[] }; return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: plan.planDigest, summary: `${plan.actions.length} changes` }); }
+      const context = await getContext(true);
       const plan = await planMachine(context); if (!force && body.expectedPlanDigest!.trim() !== plan.planDigest) return json({ code: "plan_digest_mismatch", message: "Plan changed; review it before applying" }, 409);
       const result = await applyPlan(context, { expectedPlanDigest: force ? undefined : body.expectedPlanDigest!.trim(), force }); await broadcast(); return json({ id: result.applicationId, appliedAt: new Date().toISOString(), planDigest: result.plan.planDigest, summary: `${result.plan.actions.length} changes` });
     }
@@ -525,10 +527,10 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     }
     if (pathname === "/api/rollback" && request.method === "POST") {
       const body = await request.json() as { applicationId?: string; machineId?: string }; if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(body.machineId, "rollback", { applicationId: body.applicationId }); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (!isValidPeerRpcResult("rollback", envelope.result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid rollback result" }, 502); return json(envelope.result); }
-      if (typeof body.applicationId !== "string") return json({ message: "applicationId is required" }, 400); await rollbackApplication(context, body.applicationId); await broadcast(); return json({ applicationId: body.applicationId, rolledBack: true });
+      if (typeof body.applicationId !== "string") return json({ message: "applicationId is required" }, 400); await rollbackApplication(await getContext(), body.applicationId); await broadcast(); return json({ applicationId: body.applicationId, rolledBack: true });
     }
     if (pathname === "/api/discover" && request.method === "POST") {
-      const targets = context.targets ?? await discoverTargets(); const scope = await resolveScope(options.storeRoot, machineId);
+      const targets = await listAdoptionTargets(await getContext()); const scope = await resolveScope(options.storeRoot, machineId);
       const harnesses = targets.map(t => ({ id: t.adapter ?? t.id, name: t.id, path: t.config, available: true }));
       const skills: { id: string; name: string; harness: import("@trousse/core").AdapterId; targetId: string; path: string; adopted: boolean }[] = [];
       const mcps: { id: string; name: string; harness: import("@trousse/core").AdapterId; targetId: string; path: string; adopted: boolean }[] = [];
@@ -553,7 +555,8 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
           const storeGuard = await containRoot(options.storeRoot);
           for (const scopeId of scopeIds) { const file = path.join(scopePath(options.storeRoot, scopeId), "config.json"); await storeGuard.assertContained(file); try { oldFiles.set(file, await fs.readFile(file)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; oldFiles.set(file, undefined); } }
           try {
-            for (const group of groups.values()) { const result = await adoptItems(context, { ids: group.ids, scope: group.scope, targets: [group.targetId], kind: group.kind }); adopted.push(...result.adopted); skipped.push(...result.skipped); }
+            const context = await getContext();
+            for (const group of groups.values()) { const result = await adoptItems(context, { ids: group.ids, scope: group.scope, targets: [group.targetId], kind: group.kind, discoverSources: true }); adopted.push(...result.adopted); skipped.push(...result.skipped); }
             for (const scopeId of scopeIds) { const manifest = await readJson(path.join(scopePath(options.storeRoot, scopeId), "config.json")); if (manifestHasInlineCredentials(manifest)) throw new Error("Adoption contains inline credentials; use credential references"); }
           } catch (error) {
             const rollbackErrors: unknown[] = [];
@@ -568,12 +571,12 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     if (pathname === "/api/doctor" && request.method === "GET") {
       const requestedMachine = url.searchParams.get("machineId");
       if (options.mode === "hub" && requestedMachine && isPeerMachine(requestedMachine)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(requestedMachine, "doctor"); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (!isValidPeerRpcResult("doctor", envelope.result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid doctor result" }, 502); const result = envelope.result as { findings: readonly { level: string; message: string }[] }; return json({ diagnostics: result.findings.map(item => ({ severity: item.level, message: item.message })) }); }
-      const result = await runDoctor(context); return json({ diagnostics: result.findings.map(x => ({ severity: x.level, message: x.message })) });
+      const result = await runDoctor(await getContext()); return json({ diagnostics: result.findings.map(x => ({ severity: x.level, message: x.message })) });
     }
     if (pathname === "/api/verify" && request.method === "POST") {
       const body = await request.json().catch(() => ({})) as { machineId?: string };
       if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) return json({ code: "not_supported_for_remote_peer", message: "Verification is not available for remote peers" }, 501);
-      const results = await runVerify(context); const checked = results.filter(x => x.status !== "skipped").length; const diagnostics = results.map(x => ({ severity: x.status === "failed" ? "error" : "notice", message: `${x.targetId}: ${x.message}` })); return json({ ok: results.every(x => x.status !== "failed"), checked, diagnostics });
+      const results = await runVerify(await getContext()); const checked = results.filter(x => x.status !== "skipped").length; const diagnostics = results.map(x => ({ severity: x.status === "failed" ? "error" : "notice", message: `${x.targetId}: ${x.message}` })); return json({ ok: results.every(x => x.status !== "failed"), checked, diagnostics });
     }
     if (pathname === "/api/vault/status" && request.method === "GET") {
       const [vault, scope] = await Promise.all([getVault(), resolveScope(options.storeRoot, options.localMachine ?? machineId)]);

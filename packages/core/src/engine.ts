@@ -217,13 +217,16 @@ const isInstalledTarget = async (target: AdapterTarget, installed: ReadonlySet<A
   return installed.has(adapter) || (adapter === "antigravity" && await hasTargetProfile(target));
 };
 
-const inspectionTargets = async (ctx: EngineContext, configured: readonly AdapterTarget[], installedAdapters?: ReadonlySet<AdapterId>): Promise<readonly AdapterTarget[]> => {
+const inspectionTargets = async (ctx: EngineContext, configured: readonly AdapterTarget[], options: { installedAdapters?: ReadonlySet<AdapterId>; sourcesOnly?: boolean } = {}): Promise<readonly AdapterTarget[]> => {
   const env = ctx.env ?? process.env;
   const homeDir = machineHome(ctx, configured);
   const configuredAdapters = new Set(configured.map((target) => target.adapter ?? target.id));
-  const discovered = await discoverTargets({ homeDir, env, installedAdapters });
+  const discovered = await discoverTargets({ homeDir, env, ...options });
   return [...configured, ...discovered.filter((target) => !configuredAdapters.has(target.adapter ?? target.id))];
 };
+
+export const listAdoptionTargets = async (ctx: EngineContext): Promise<readonly AdapterTarget[]> =>
+  inspectionTargets(ctx, await defaultTargets(ctx), { sourcesOnly: true });
 
 const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
   const syncConflicts = await detectSyncConflicts(ctx.storeRoot);
@@ -753,7 +756,7 @@ const validateSnapshot = (snapshot: PathSnapshot | null, filePath: string): void
   }
 };
 
-export interface AdoptOptions { readonly ids?: readonly string[]; readonly scope?: "shared" | "machine"; readonly targets?: readonly string[]; readonly kind?: "skill" | "mcp"; }
+export interface AdoptOptions { readonly ids?: readonly string[]; readonly scope?: "shared" | "machine"; readonly targets?: readonly string[]; readonly kind?: "skill" | "mcp"; readonly discoverSources?: boolean; }
 
 export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {}): Promise<{ adopted: readonly string[]; skipped: readonly string[] }> => {
   return withStateLock(ctx.stateDir, async () => {
@@ -762,7 +765,8 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
   if (syncConflicts.length > 0) throw new SyncConflictError({ message: "resolve sync conflicts before adopting", files: syncConflicts });
     const machinePath = ctx.machineConfigPath ?? path.join(ctx.stateDir, "machine.json");
     const capturedMachine = await snapshotPath(machinePath);
-    const targets = await defaultTargets(ctx, capturedMachine);
+    const configured = await defaultTargets(ctx, capturedMachine);
+    const targets = options.discoverSources ? await inspectionTargets(ctx, configured, { sourcesOnly: true }) : configured;
     const wanted = options.ids ? new Set(options.ids) : undefined;
     const adopted: string[] = [];
     const skipped: string[] = [];
@@ -1071,7 +1075,7 @@ export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {})
     env,
     resolveExecutable: options.resolveExecutable,
   });
-  const targets = await inspectionTargets(ctx, await defaultTargets(ctx), installedAdapters);
+  const targets = await inspectionTargets(ctx, await defaultTargets(ctx), { installedAdapters });
   const resolve = options.resolveExecutable ?? ((command: string) => resolveExecutableOnPath(command, env));
   const scope = await resolveScope(ctx.storeRoot, ctx.machineId);
   let proxiedMcp = false;
@@ -1160,17 +1164,22 @@ export const runVerify = async (ctx: EngineContext, options: VerifyOptions = {})
   const run = options.run ?? defaultRunner;
   const baseEnv = ctx.env ?? process.env;
   const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000);
-  const resolveExecutable = options.resolveExecutable ?? ((name: string) => resolveExecutableOnPath(name, baseEnv));
-  let installed: ReadonlySet<AdapterId> | undefined;
-  for (const target of await inspectionTargets(ctx, await defaultTargets(ctx))) {
+  const lookup = options.resolveExecutable ?? ((name: string) => resolveExecutableOnPath(name, baseEnv));
+  const cache = new Map<string, Promise<string | null>>();
+  const resolveExecutable = (name: string): Promise<string | null> => {
+    const pending = cache.get(name) ?? lookup(name);
+    cache.set(name, pending);
+    return pending;
+  };
+  const installedAdapters = await detectInstalledAdapters({ resolveExecutable });
+  for (const target of await inspectionTargets(ctx, await defaultTargets(ctx), { installedAdapters })) {
     const adapterId = target.adapter ?? target.id as AdapterId;
     const adapter = ADAPTER_REGISTRY[adapterId];
     if (!adapter) { results.push({ targetId: target.id, status: "skipped", message: "unknown adapter" }); continue; }
     const command = adapter.capabilities.verifyCommand;
     const env: NodeJS.ProcessEnv = { ...baseEnv };
     if (adapterId === "antigravity") {
-      installed ??= await detectInstalledAdapters({ resolveExecutable });
-      if (await isInstalledTarget(target, installed)) results.push({ targetId: target.id, status: "skipped", message: "Native verification is unavailable for Antigravity." });
+      if (await isInstalledTarget(target, installedAdapters)) results.push({ targetId: target.id, status: "skipped", message: "Native verification is unavailable for Antigravity." });
       continue;
     }
     const cursorAgent = adapterId === "cursor" ? await resolveExecutable("cursor-agent") : null;

@@ -25,6 +25,15 @@ describe("installed harness detection", () => {
     });
   });
 
+  test.skipIf(process.platform !== "win32")("uses case-insensitive Windows environment keys and ignores blank PATHEXT entries", async () => {
+    await withTempDir(async (directory) => {
+      await fs.writeFile(path.join(directory, "codex"), "shell shim");
+      const cmd = path.join(directory, "codex.cmd");
+      await fs.writeFile(cmd, "@exit /b 0");
+      expect(await resolveExecutableOnPath("codex", { Path: `"${directory}"`, PathExt: ";.CMD;" })).toBe(await fs.realpath(cmd));
+    });
+  });
+
   test("does not identify another product's shared agent binary as Cursor", async () => {
     const installed = await detectInstalledAdapters({
       resolveExecutable: async (name) => ({ claude: "/tools/claude", codex: "/tools/codex", agent: "/tools/grok/agent" }[name] ?? null),
@@ -39,5 +48,9 @@ describe("installed harness detection", () => {
     expect([...installed]).toEqual(["cursor", "antigravity"]);
     const cursor = await detectInstalledAdapters({ resolveExecutable: async (name) => name === "cursor-agent" ? "/tools/cursor-agent" : null });
     expect([...cursor]).toEqual(["cursor"]);
+    for (const target of ["C:/Apps/Cursor/agent.cmd", "/tools/cursor-agent/versions/1/cursor-agent"]) {
+      const installed = await detectInstalledAdapters({ resolveExecutable: async (name) => name === "agent" ? target : null });
+      expect([...installed]).toEqual(["cursor"]);
+    }
   });
 });

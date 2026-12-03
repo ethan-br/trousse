@@ -3,7 +3,7 @@ import { mkdtemp, rm, mkdir, writeFile, readFile, readdir, chmod, stat } from "n
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { computeStoreRevision, snapshotPath } from "@trousse/core";
+import { adoptItems, computeStoreRevision, snapshotPath } from "@trousse/core";
 import { recoverPendingUiTransactions, startLocalUiServer } from "../src/ui-server";
 
 describe("local UI server", () => {
@@ -81,6 +81,30 @@ describe("local UI server", () => {
       expect(await doctor.json()).toEqual({ diagnostics: [] });
       const verify = await fetch(`${origin}/api/verify`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" });
       expect(await verify.json()).toEqual({ ok: true, checked: 0, diagnostics: [] });
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
+  test("discovers sources that appeared after the machine was initialized", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-late-target-"));
+    const storeRoot = path.join(dir, "store");
+    const stateDir = path.join(dir, "state");
+    const homeDir = path.join(dir, "home");
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "test", sync: { mode: "folder", storePath: storeRoot }, targets: {} }));
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", homeDir, env: { PATH: "" }, port: 0 });
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`);
+      const auth = await authResponse.json() as { csrfToken: string };
+      const headers = { cookie: authResponse.headers.get("set-cookie")!.split(";")[0]!, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" };
+      const mcp = path.join(homeDir, ".cursor", "mcp.json");
+      await mkdir(path.dirname(mcp), { recursive: true });
+      await writeFile(mcp, JSON.stringify({ mcpServers: { example: { command: "example", args: [] } } }));
+      const discover = await fetch(`${origin}/api/discover`, { method: "POST", headers, body: "{}" });
+      const discovery = await discover.json() as { mcps: { id: string; targetId: string }[] };
+      expect(discovery.mcps).toContainEqual(expect.objectContaining({ id: "example", targetId: "cursor" }));
+      const result = await adoptItems({ storeRoot, stateDir, homeDir, machineId: "test", env: { PATH: "" } }, { discoverSources: true, ids: ["example"], targets: ["cursor"], kind: "mcp" });
+      expect(result.adopted).toEqual(["cursor/example"]);
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 

@@ -11,6 +11,7 @@ export interface DiscoverOptions {
   readonly homeDir?: string;
   readonly platform?: NodeJS.Platform;
   readonly env?: NodeJS.ProcessEnv;
+  readonly sourcesOnly?: boolean;
   readonly installedAdapters?: ReadonlySet<AdapterId>;
 }
 
@@ -46,6 +47,7 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
     }
     if (present) existing.push(target);
   }
+  if (options.sourcesOnly) return existing;
   const installed = options.installedAdapters ?? await detectInstalledAdapters({ env, platform });
   for (const id of installed) {
     if (existing.some((target) => target.adapter === id || target.id === id)) continue;
