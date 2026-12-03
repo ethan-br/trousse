@@ -13,7 +13,7 @@ import {
   decodeBackupJournal, decodeOwnershipState, type OwnershipState,
   type OwnershipEntry, type AdapterId,
 } from "./schema";
-import { decodeMachineLocalConfig, decodeScopeManifest, ID_PATTERN, type McpConfig, type ScopeManifest, type SkillConfig } from "./schema";
+import { decodeMachineLocalConfig, decodeScopeManifest, ID_PATTERN, TARGET_ID_PATTERN, type McpConfig, type ScopeManifest, type SkillConfig } from "./schema";
 import {
   atomicWriteFile, canonicalJsonString, canonicalizePath, containRoot, detectSyncConflicts, isPortableRelativePath, restoreSnapshot,
   sha256Hex, snapshotPath, type PathSnapshot,
@@ -70,7 +70,6 @@ interface JournalV1 {
 }
 
 const now = (): string => new Date().toISOString();
-const safeId = (id: string): boolean => /^[a-zA-Z0-9_-]{1,96}$/.test(id);
 const textHash = (value: string | null): string | undefined => value === null ? undefined : sha256Hex(value);
 const readJson = async (filePath: string): Promise<unknown> => {
   try { return JSON.parse(await fs.readFile(filePath, "utf8")) as unknown; }
@@ -872,7 +871,7 @@ export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {})
   withStateLock(ctx.stateDir, () => adoptItemsWithStateLockHeld(ctx, options));
 
 export const remapTarget = async (ctx: EngineContext, targetId: string, nextPaths: { readonly config?: string; readonly skills?: string }): Promise<void> => {
-  if (!safeId(targetId)) throw new ValidationError({ message: "invalid target id" });
+  if (!TARGET_ID_PATTERN.test(targetId)) throw new ValidationError({ message: "invalid target id" });
   await withStateLock(ctx.stateDir, async () => {
     await assertNoInterruptedJournals(ctx);
     const machinePath = ctx.machineConfigPath ?? path.join(ctx.stateDir, "machine.json");

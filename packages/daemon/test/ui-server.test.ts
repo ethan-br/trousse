@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { computeStoreRevision, snapshotPath } from "@trousse/core";
 import { recoverPendingUiTransactions, startLocalUiServer } from "../src/ui-server";
 
-const makeAdoptionFixture = async (dir: string, withInlineCredentials = false) => {
+const makeAdoptionFixture = async (dir: string, withInlineCredentials = false, targetId = "cursor") => {
   const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
   const config = path.join(dir, "config", ".cursor", "mcp.json"); const skills = path.join(dir, "config", ".cursor", "skills");
   await mkdir(path.join(skills, "fixture-skill"), { recursive: true }); await mkdir(path.dirname(config), { recursive: true });
@@ -15,7 +15,7 @@ const makeAdoptionFixture = async (dir: string, withInlineCredentials = false) =
     ? { url: "https://fixture.test/mcp", headers: { Authorization: "Bearer inline-fixture-token" } }
     : { command: "node", args: ["fixture-mcp"] } } }));
   await mkdir(stateDir, { recursive: true });
-  await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "test", sync: { mode: "folder", storePath: storeRoot }, targets: { cursor: { adapter: "cursor", config, skills } } }));
+  await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "test", sync: { mode: "folder", storePath: storeRoot }, targets: { [targetId]: { adapter: "cursor", config, skills } } }));
   return { storeRoot, stateDir, skills };
 };
 
@@ -109,18 +109,24 @@ describe("local UI server", () => {
   test("adopts skills and MCPs into This machine and Shared through one scoped transaction", async () => {
     for (const scope of ["machine:test", "shared"] as const) {
       const dir = await mkdtemp(path.join(os.tmpdir(), `trousse-ui-adopt-${scope === "shared" ? "shared" : "machine"}-`));
-      const { storeRoot, stateDir } = await makeAdoptionFixture(dir);
+      const targetId = scope === "shared" ? `T3-Antigravity-${"a".repeat(64)}` : "cursor";
+      const { storeRoot, stateDir } = await makeAdoptionFixture(dir, false, targetId);
       const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
       try {
         const session = await establishUiSession(origin); const headers = { ...browserHeaders(origin, session.cookie, session.csrfToken), "content-type": "application/json" };
         const discovery = await fetch(`${origin}/api/discover`, { method: "POST", headers, body: "{}" });
         expect(discovery.status).toBe(200);
-        const adopted = await fetch(`${origin}/api/adopt`, { method: "POST", headers, body: JSON.stringify({ items: [
-          { id: "fixture-skill", kind: "skill", harness: "cursor", targetId: "cursor", scope },
-          { id: "fixture-mcp", kind: "mcp", harness: "cursor", scope },
-        ] }) });
+        const items = [
+          { id: "fixture-skill", kind: "skill", harness: "cursor", targetId, scope },
+          { id: "fixture-mcp", kind: "mcp", harness: "cursor", ...(targetId === "cursor" ? {} : { targetId }), scope },
+        ];
+        const adopt = () => fetch(`${origin}/api/adopt`, { method: "POST", headers, body: JSON.stringify({ items }) });
+        const adopted = await adopt();
         expect(adopted.status).toBe(200);
-        expect(await adopted.json()).toEqual({ adopted: ["cursor/fixture-mcp", "cursor/fixture-skill"], skipped: [] });
+        expect(await adopted.json()).toEqual({ adopted: [`${targetId}/fixture-mcp`, `${targetId}/fixture-skill`], skipped: [] });
+        const repeated = await adopt();
+        expect(repeated.status).toBe(200);
+        expect(await repeated.json()).toMatchObject({ adopted: [] });
         const refreshes = await Promise.all([fetch(`${origin}/api/inventory`, { headers }), fetch(`${origin}/api/inventory`, { headers })]);
         expect(refreshes.map(response => response.status)).toEqual([200, 200]);
         const layer = scope === "shared" ? path.join(storeRoot, "shared") : path.join(storeRoot, "machines", "test");
@@ -132,6 +138,28 @@ describe("local UI server", () => {
       } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
     }
   }, 30_000);
+
+  test("discovers against the recovered store before scanning native items", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-discovery-recovery-"));
+    const { storeRoot, stateDir } = await makeAdoptionFixture(dir);
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 });
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const session = await establishUiSession(origin);
+      const manifestPath = path.join(storeRoot, "shared", "config.json");
+      const treePath = path.join(storeRoot, "shared", "skills", "fixture-skill");
+      await mkdir(path.dirname(manifestPath), { recursive: true });
+      await writeFile(manifestPath, JSON.stringify({ skills: { "fixture-skill": { enabled: true } } }));
+      const journal = path.join(stateDir, "ui-tx", "0123456789abcdef01234567.json");
+      await writeFile(journal, JSON.stringify({ treePath, tree: null, manifestPath, manifest: null }));
+      const response = await fetch(`${origin}/api/discover`, {
+        method: "POST", headers: browserHeaders(origin, session.cookie, session.csrfToken), body: "{}",
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ skills: [{ id: "fixture-skill", adopted: false }] });
+      expect(await Bun.file(journal).exists()).toBe(false);
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  });
 
   test("rejects invalid adoption IDs and targets without creating store or journal files", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-adopt-invalid-")); const { storeRoot, stateDir } = await makeAdoptionFixture(dir);

@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { Effect } from "effect";
 import {
-  ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
+  ID_PATTERN, TARGET_ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
   ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath,
 } from "@trousse/core";
@@ -555,7 +555,10 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       await broadcast(); return json({ applicationId, rolledBack: true });
     }
     if (pathname === "/api/discover" && request.method === "POST") {
-      const targets = context.targets ?? await discoverTargets(); const scope = await resolveScope(options.storeRoot, machineId);
+      const { targets, scope } = await withWriteLock(async () => {
+        const [currentContext, scope] = await Promise.all([getContext(), resolveScope(options.storeRoot, machineId)]);
+        return { targets: currentContext.targets ?? [], scope };
+      });
       const pathIsFile = async (filePath: string): Promise<boolean> => { try { return (await fs.stat(filePath)).isFile(); } catch { return false; } };
       const pathIsDirectory = async (dirPath: string): Promise<boolean> => { try { return (await fs.stat(dirPath)).isDirectory(); } catch { return false; } };
       const targetStates = await Promise.all(targets.map(async target => {
@@ -591,7 +594,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
             (item.scope !== "shared" && item.scope !== `machine:${machineId}`) ||
             (item.kind !== "skill" && item.kind !== "mcp")) return json({ message: "Invalid adoption item" }, 400);
         const targetId = item.targetId === undefined ? item.harness : item.targetId;
-        if (typeof targetId !== "string" || !ID_PATTERN.test(targetId)) return json({ message: "Invalid adoption item" }, 400);
+        if (typeof targetId !== "string" || !TARGET_ID_PATTERN.test(targetId)) return json({ message: "Invalid adoption item" }, 400);
         const scope = item.scope === "shared" ? "shared" : "machine";
         const key = `${scope}\0${targetId}\0${item.kind}`;
         const group = groups.get(key);
