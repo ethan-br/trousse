@@ -105,6 +105,23 @@ describe("Hub peer protocol", () => {
       const inviteB = await createInvite("peer-b");
       const credA = await joinHub({ hubUrl, inviteToken: inviteA, machineId: "peer-a" });
       expect(credA.hubUrl).toBe(hubUrl);
+      const renameResponse = await fetch(new URL("/api/hub/peers/peer-a/name", hubUrl), { method: "PUT", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ displayName: "Primary laptop", expectedName: "peer-a" }) });
+      expect(renameResponse.status).toBe(200); expect(hub.db.peer("peer-a")?.label).toBe("Primary laptop"); expect(hub.db.peerForToken("peer-a", credA.token)).toBe(true);
+      const staleRename = await fetch(new URL("/api/hub/peers/peer-a/name", hubUrl), { method: "PUT", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ displayName: "Stale name", expectedName: "peer-a" }) });
+      expect(staleRename.status).toBe(409);
+
+      const strictInviteResponse = await fetch(new URL("/api/hub/invites", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-race", preventExisting: true }) });
+      expect(strictInviteResponse.status).toBe(200);
+      const { token: strictInvite, hubUrl: advertisedHubUrl } = await strictInviteResponse.json() as { token: string; hubUrl: string };
+      expect(advertisedHubUrl).toBe("https://advertised.example");
+      const competingJoin = await joinHub({ hubUrl, inviteToken: await createInvite("peer-race"), machineId: "peer-race" });
+      await expect(joinHub({ hubUrl, inviteToken: strictInvite, machineId: "peer-race" })).rejects.toThrow("hub join failed");
+      expect(hub.db.peerForToken("peer-race", competingJoin.token)).toBe(true);
+      const occupiedInvite = await fetch(new URL("/api/hub/invites", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-race", preventExisting: true }) });
+      expect(occupiedInvite.status).toBe(409);
+      const intentionalRejoin = await joinHub({ hubUrl, inviteToken: await createInvite("peer-race"), machineId: "peer-race" });
+      expect(hub.db.peerForToken("peer-race", competingJoin.token)).toBe(false); expect(hub.db.peerForToken("peer-race", intentionalRejoin.token)).toBe(true);
+
       await expect(joinHub({ hubUrl, inviteToken: inviteA, machineId: "peer-x" })).rejects.toThrow("hub join failed");
       const credB = await joinHub({ hubUrl, inviteToken: inviteB, machineId: "peer-b" });
       let updateSeen = false;

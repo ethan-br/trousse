@@ -43,4 +43,22 @@ describe("web API client", () => {
     await api.auth.logout();
     expect(calls).toBe(2);
   });
+
+  test("adds and renames folder scopes with revisions and creates guarded Hub invites", async () => {
+    const calls: { url: string; method: string; body: unknown }[] = [];
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), method: String(init?.method), body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      return Response.json({ revision: "r2", token: "invite", expiresAt: "later", machineId: "laptop", displayName: "Studio laptop" });
+    }) as unknown as typeof fetch;
+    await api.machines.addScope("scope-laptop", "Studio laptop", "r1");
+    await api.machines.renameScope("scope-laptop", "Studio Mac", "r2");
+    await api.hub.invite("remote-laptop");
+    await api.hub.renamePeer("remote-laptop", "Studio laptop", "default");
+    expect(calls).toEqual([
+      { url: "/api/machines", method: "POST", body: { id: "scope-laptop", displayName: "Studio laptop", expectedRevision: "r1" } },
+      { url: "/api/machines/scope-laptop/name", method: "PUT", body: { displayName: "Studio Mac", expectedRevision: "r2" } },
+      { url: "/api/hub/invites", method: "POST", body: { machineId: "remote-laptop", preventExisting: true } },
+      { url: "/api/hub/peers/remote-laptop/name", method: "PUT", body: { displayName: "Studio laptop", expectedName: "default" } },
+    ]);
+  });
 });

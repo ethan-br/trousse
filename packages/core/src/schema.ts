@@ -167,7 +167,14 @@ export const McpConfig = Schema.Struct({
 });
 export type McpConfig = Schema.Schema.Type<typeof McpConfig>;
 
+const MachineDisplayName = Schema.String.pipe(Schema.filter(
+  (value) => value.trim().length > 0 && value.length <= 128 && !/[\u0000-\u001f\u007f]/.test(value),
+  { message: () => "must be a non-empty display name up to 128 characters" },
+));
+
 export const ScopeManifest = Schema.Struct({
+  /** Optional user-facing label for a machine scope; the machine ID remains its stable identity. */
+  displayName: Schema.optional(MachineDisplayName),
   skills: Schema.optional(Schema.Record({ key: Schema.String, value: SkillConfig })),
   mcps: Schema.optional(Schema.Record({ key: Schema.String, value: McpConfig })),
 });

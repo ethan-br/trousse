@@ -4,7 +4,7 @@ import type { AdapterId, AuthMode, McpConfig, ScopeManifest, SkillConfig } from 
 
 export type ScopeId = "shared" | `machine:${string}`;
 export const ADAPTER_IDS = ["claude-code", "codex", "cursor", "opencode", "antigravity"] as const;
-export interface MachineSummary { id: string; name: string; online: boolean; drifted: boolean; lastSeen?: string }
+export interface MachineSummary { id: string; name: string; kind?: "local" | "scope" | "peer"; online: boolean; drifted: boolean; lastSeen?: string }
 export interface EffectiveSummary { skills: Readonly<Record<string, { enabled: boolean; targets: readonly AdapterId[] }>>; mcps: Readonly<Record<string, { enabled: boolean; targets: readonly AdapterId[] }>> }
 export interface DoctorSummary { errors: number; warnings: number; notices?: number }
 export interface Inventory {
@@ -85,6 +85,10 @@ export const api = {
   adopt: (items: readonly { id: string; kind: "skill" | "mcp"; harness: AdapterId; targetId?: string; scope: ScopeId }[]): Promise<unknown> => post("/api/adopt", { items }),
   doctor: (machineId?: string): Promise<{ diagnostics: readonly Diagnostic[] }> => get(`/api/doctor${query("machineId", machineId)}`),
   verify: (machineId?: string): Promise<{ ok: boolean; diagnostics: readonly Diagnostic[] }> => post("/api/verify", machineId ? { machineId } : {}),
+  machines: {
+    addScope: (id: string, displayName: string, expectedRevision: string): Promise<{ revision: string }> => post("/api/machines", { id, displayName, expectedRevision }),
+    renameScope: (id: string, displayName: string, expectedRevision: string): Promise<{ revision: string }> => put(`/api/machines/${segment(id)}/name`, { displayName, expectedRevision }),
+  },
   vault: {
     status: (): Promise<VaultStatus> => get("/api/vault/status"),
     setSecret: (name: string, value: string): Promise<{ name: string }> => post("/api/vault/secrets", { name, value }),
@@ -92,7 +96,8 @@ export const api = {
     authenticateMcp: (id: string): Promise<{ mode: "oauth" | "native-fallback"; url?: string; instructions?: string }> => post(`/api/auth/mcp/${segment(id)}`),
   },
   hub: {
-    invite: (machineId: string): Promise<unknown> => post("/api/hub/invites", { machineId }),
+    invite: (machineId: string): Promise<{ token: string; expiresAt: string; hubUrl: string }> => post("/api/hub/invites", { machineId, preventExisting: true }),
+    renamePeer: (machineId: string, displayName: string, expectedName: string): Promise<{ machineId: string; displayName: string }> => put(`/api/hub/peers/${segment(machineId)}/name`, { displayName, expectedName }),
     revoke: (machineId: string): Promise<void> => post(`/api/hub/peers/${segment(machineId)}/revoke`),
   },
   events(onEvent: (event: MessageEvent<string>) => void, onError?: (event: Event) => void): EventSource {

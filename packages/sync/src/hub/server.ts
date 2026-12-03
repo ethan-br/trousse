@@ -247,6 +247,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         const joined = db.consumeInvite(body.inviteToken, body.machineId, typeof body.label === "string" ? body.label : body.machineId);
         if (!joined) return json({ error: "invalid or expired invite" }, 401);
         const oldSocket = peers.get(joined.machineId); if (oldSocket) { peers.delete(joined.machineId); oldSocket.close(4001, "peer re-paired"); rejectSocketRpcs(oldSocket, "peer re-paired"); }
+        publishEvent({ type: "peer_updated", machineId: joined.machineId, online: false });
         return json({ ...(options.publicUrl === undefined ? {} : { hubUrl: options.publicUrl }), machineId: joined.machineId, token: joined.bearerToken });
       }
 
@@ -369,14 +370,45 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         return json({ error: "unauthorized" }, 401);
       }
       if (url.pathname === "/api/hub/invites" && request.method === "POST") {
-        let body: { machineId?: unknown }; try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
-        const invite = db.createInvite(typeof body.machineId === "string" ? body.machineId : null); return json(invite);
+        const body = await request.json().catch(() => null) as { machineId?: unknown; preventExisting?: unknown } | null;
+        if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "invalid request" }, 400);
+        if (body.preventExisting !== undefined && typeof body.preventExisting !== "boolean") return json({ code: "invalid_request", message: "preventExisting must be a boolean" }, 400);
+        const preventExisting = body.preventExisting === true;
+        if ((body.machineId !== undefined && (typeof body.machineId !== "string" || !ID_PATTERN.test(body.machineId))) || (preventExisting && typeof body.machineId !== "string")) return json({ code: "invalid_machine_id", message: "A valid machine ID is required" }, 400);
+        const machineId = typeof body.machineId === "string" ? body.machineId : null;
+        const invite = await writes.run(async () => {
+          if (preventExisting && machineId && db.peer(machineId)?.revoked_at === null) return null;
+          return db.createInvite(machineId, 10 * 60 * 1000, { allowExisting: !preventExisting });
+        });
+        if (!invite) return json({ code: "machine_already_connected", message: "A machine with this ID is already connected. Choose a different ID." }, 409);
+        return json(preventExisting ? { ...invite, hubUrl: options.publicUrl ?? publicOrigin?.origin ?? url.origin } : invite);
       }
       if (url.pathname === "/api/hub/peers" && request.method === "GET") return json({ peers: db.listPeers() });
+      const renameMatch = /^\/api\/hub\/peers\/([^/]+)\/name$/.exec(url.pathname);
+      if (renameMatch && request.method === "PUT") {
+        let machineId: string;
+        try { machineId = decodeURIComponent(renameMatch[1]!); } catch { return json({ code: "invalid_machine_id", message: "Invalid machine ID" }, 400); }
+        const body = await request.json().catch(() => null) as { displayName?: unknown; expectedName?: unknown } | null;
+        if (!body || typeof body !== "object" || Array.isArray(body)) return json({ code: "invalid_request", message: "Invalid request" }, 400);
+        const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
+        if (!ID_PATTERN.test(machineId) || !displayName || displayName.length > 128 || /[\u0000-\u001f\u007f]/.test(displayName) || typeof body.expectedName !== "string") return json({ code: "invalid_machine_name", message: "Enter a valid display name" }, 400);
+        const outcome = await writes.run(async () => {
+          const peer = db.peer(machineId);
+          if (!peer || peer.revoked_at !== null) return "missing" as const;
+          if (peer.label !== body.expectedName) return "conflict" as const;
+          if (!db.renamePeer(machineId, displayName, body.expectedName)) return "conflict" as const;
+          publishEvent({ type: "peer_updated", machineId, label: displayName });
+          return "renamed" as const;
+        });
+        if (outcome === "missing") return json({ code: "machine_not_registered", message: "This machine is no longer connected" }, 404);
+        if (outcome === "conflict") return json({ code: "machine_name_conflict", message: "The machine name changed. Reload and try again." }, 409);
+        return json({ machineId, displayName });
+      }
       const revokeMatch = /^\/api\/hub\/peers\/([^/]+)\/revoke$/.exec(url.pathname);
       if (revokeMatch && request.method === "POST") {
         const machineId = decodeURIComponent(revokeMatch[1]!); db.revokePeer(machineId);
         const socket = peers.get(machineId); if (socket) { peers.delete(machineId); socket.close(4001, "revoked"); rejectSocketRpcs(socket, "peer revoked"); }
+        publishEvent({ type: "peer_updated", machineId, online: false });
         return json({ revoked: true });
       }
       const rpcMatch = /^\/api\/hub\/peers\/([^/]+)\/rpc$/.exec(url.pathname);
