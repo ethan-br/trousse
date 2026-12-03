@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useModalFocusTrap } from "../lib/use-modal-focus-trap";
 import { api, type AdoptionResult, type DiscoveryResult, type ScopeId } from "../api";
-import { adoptionKey, defaultAdoptionKeys } from "../lib/onboarding-selection";
+import { groupAdoptionItems, selectedAdoptionItems, type AdoptionItem } from "../lib/onboarding-selection";
 
 interface Props {
   onClose: (adoptedScope?: ScopeId) => void;
@@ -13,13 +13,12 @@ interface Props {
 type Scan =
   | { status: "loading" }
   | { status: "failed"; message: string }
-  | { status: "ready"; result: DiscoveryResult };
+  | { status: "ready"; harnesses: DiscoveryResult["harnesses"]; items: AdoptionItem[] };
 
 export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: Props) {
   const dialogRef = useRef<HTMLElement>(null);
   const [scan, setScan] = useState<Scan>({ status: "loading" });
   const [scanAttempt, setScanAttempt] = useState(0);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
   const machineScope = !isHub && machine ? `machine:${machine.id}` as const : undefined;
   const [selectedScope, setSelectedScope] = useState<ScopeId>(machineScope ?? "shared");
   const scope: ScopeId = machineScope === selectedScope ? selectedScope : "shared";
@@ -34,8 +33,7 @@ export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: 
     let active = true;
     void api.discover().then(result => {
       if (!active) return;
-      setSelected(defaultAdoptionKeys(result));
-      setScan({ status: "ready", result });
+      setScan({ status: "ready", harnesses: result.harnesses, items: groupAdoptionItems(result) });
     }).catch(cause => {
       if (active) setScan({ status: "failed", message: cause instanceof Error ? cause.message : "Discovery failed." });
     });
@@ -49,27 +47,21 @@ export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: 
     setScanAttempt(current => current + 1);
   };
 
-  const toggle = (key: string) => {
+  const updateItem = (key: string, changes: Partial<Pick<AdoptionItem, "selected" | "source">>) => {
     setAdoptionError("");
-    setSelected(current => {
-      const next = new Set(current);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
+    setScan(current => current.status === "ready" ? {
+      ...current,
+      items: current.items.map(item => item.key === key ? { ...item, ...changes } : item),
+    } : current);
   };
 
-  const result = scan.status === "ready" ? scan.result : null;
-  const items = result ? [
-    ...result.skills.map(item => ({ ...item, kind: "skill" as const })),
-    ...result.mcps.map(item => ({ ...item, kind: "mcp" as const })),
-  ] : [];
+  const result = scan.status === "ready" ? scan : null;
+  const items = result?.items ?? [];
+  const payload = selectedAdoptionItems(items, scope);
   const hasAdoptableItems = items.some(item => !item.adopted);
 
   const adopt = async () => {
     if (busy || !result || adoptionResult) return;
-    const payload = items.filter(item => !item.adopted && selected.has(adoptionKey(item.kind, item)))
-      .map(({ id, kind, harness, targetId }) => ({ id, kind, harness, targetId, scope }));
     if (!payload.length) return;
     setBusy(true);
     setAdoptionError("");
@@ -112,18 +104,34 @@ export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: 
           <h3 id="onboarding-items-title">1. Choose what to adopt</h3>
           {items.length ? <>
             <p>{hasAdoptableItems ? "New items start selected. Already adopted items are shown for reference." : "Everything found is already managed by Trousse."}</p>
-            {items.map(item => {
-              const key = adoptionKey(item.kind, item);
-              return <label className="adopt-item" key={key}>
-                <input type="checkbox" checked={Boolean(item.adopted) || selected.has(key)} disabled={Boolean(item.adopted) || busy || Boolean(adoptionResult)}
-                  onChange={() => toggle(key)} aria-label={`${item.name}, ${item.kind === "skill" ? "skill" : "MCP server"}, ${item.targetId ?? item.harness}${item.adopted ? ", already adopted" : ""}`} />
-                <span className="onboarding-item-copy">
-                  <strong>{item.name}</strong>
-                  <small>{item.kind === "skill" ? "Skill" : "MCP server"} · {item.targetId ?? item.harness}</small>
-                  <code>{item.path}</code>
-                </span>
-                {item.adopted && <span className="tag neutral">Already adopted</span>}
-              </label>;
+            {items.map(({ key, kind, source, sources, adopted, selected }) => {
+              const itemLabel = `${source.name}, ${kind === "skill" ? "skill" : "MCP server"}`;
+              const disabled = busy || Boolean(adoptionResult);
+              return <div className="adopt-item" key={key}>
+                <label className="adopt-item-main">
+                  <input type="checkbox" checked={adopted || selected} disabled={adopted || disabled}
+                    onChange={event => updateItem(key, { selected: event.target.checked })}
+                    aria-label={adopted ? `${itemLabel}, already adopted` : itemLabel} />
+                  <span className="onboarding-item-copy">
+                    <strong>{source.name}</strong>
+                    <small>{kind === "skill" ? "Skill" : "MCP server"} · {source.targetId ?? source.harness}</small>
+                    <code>{source.path}</code>
+                  </span>
+                </label>
+                {adopted ? <span className="tag neutral">Already adopted</span> : sources.length > 1 && (
+                  <select className="adopt-source" aria-label={`Source for ${itemLabel}`}
+                    value={source.targetId ?? source.harness} disabled={disabled}
+                    onChange={event => {
+                      const nextSource = sources[event.target.selectedIndex];
+                      if (nextSource) updateItem(key, { source: nextSource });
+                    }}>
+                    {sources.map(option => {
+                      const id = option.targetId ?? option.harness;
+                      return <option key={id} value={id}>{id}</option>;
+                    })}
+                  </select>
+                )}
+              </div>;
             })}
           </> : <div className="onboarding-message">
             <strong>No skills or MCP servers found</strong>
@@ -178,8 +186,8 @@ export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: 
         <button className="quiet-button" onClick={close} disabled={busy}>{adoptionResult || adoptedScope ? "Done" : hasExistingConfig ? "Close" : "Skip for now"}</button>
         {hasAdoptableItems && !adoptionResult && <div>
           <p>Use <strong>Review &amp; apply</strong> when you’re ready to update your tools.</p>
-          <button className="primary-button" disabled={busy || selected.size === 0} onClick={() => void adopt()}>
-            {busy ? "Adopting…" : `Adopt ${selected.size} item${selected.size === 1 ? "" : "s"}`}
+          <button className="primary-button" disabled={busy || payload.length === 0} onClick={() => void adopt()}>
+            {busy ? "Adopting…" : `Adopt ${payload.length} item${payload.length === 1 ? "" : "s"}`}
           </button>
         </div>}
       </div>

@@ -685,7 +685,9 @@ describe("local UI server", () => {
       codexConfig,
       '[mcp_servers.node_repl]\ncommand = "C:\\\\Users\\\\Ethan\\\\AppData\\\\Local\\\\OpenAI\\\\Codex\\\\bin\\\\abc\\\\node_repl.exe"\nargs = []\n\n'
       + '[mcp_servers.codex_apps]\nurl = "https://chatgpt.com/mcp"\n\n'
-      + '[mcp_servers.github]\ncommand = "npx"\nargs = ["-y", "@modelcontextprotocol/server-github"]\n',
+      + '[mcp_servers.github]\ncommand = "npx"\nargs = ["-y", "@modelcontextprotocol/server-github"]\n\n'
+      + '[mcp_servers.filesystem]\ncommand = "trousse"\nargs = ["exec", "filesystem", "--trousse-managed"]\n\n'
+      + '[mcp_servers.unsupported]\nname = "No transport"\n',
     );
     await writeFile(
       claudeConfig,

@@ -1983,6 +1983,17 @@ input[type="checkbox"] {
   padding: 10px 0;
   border-top: 1px solid var(--line);
 }
+.adopt-item-main {
+  display: flex;
+  flex: 1;
+  gap: 11px;
+  min-width: 0;
+}
+
+.adopt-source {
+  max-width: 40%;
+}
+
 .onboarding-drawer .adopt-item:first-of-type {
   margin-top: 10px;
 }
@@ -2119,6 +2130,12 @@ input[type="checkbox"] {
 @media (max-width: 560px) {
   .onboarding-drawer {
     gap: 12px;
+  }
+  .adopt-item {
+    flex-wrap: wrap;
+  }
+  .adopt-source {
+    max-width: 100%;
   }
   .onboarding-scope-options {
     grid-template-columns: 1fr;
