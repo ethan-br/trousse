@@ -112,6 +112,8 @@ describe("Hub peer protocol", () => {
       const staleRename = await fetch(new URL("/api/hub/peers/peer-a/name", hubUrl), { method: "PUT", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ displayName: "Stale name", expectedName: "peer-a" }) });
       expect(staleRename.status).toBe(409);
 
+      const reservedInvite = await fetch(new URL("/api/hub/invites", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ machineId: "con", preventExisting: true }) });
+      expect(reservedInvite.status).toBe(400);
       const strictInviteResponse = await fetch(new URL("/api/hub/invites", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ machineId: "peer-race", preventExisting: true }) });
       expect(strictInviteResponse.status).toBe(200);
       const { token: strictInvite, hubUrl: advertisedHubUrl } = await strictInviteResponse.json() as { token: string; hubUrl: string };

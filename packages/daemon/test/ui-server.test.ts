@@ -70,6 +70,9 @@ describe("local UI server", () => {
     await mkdir(localScope, { recursive: true });
     await writeFile(localManifest, manifestBytes);
     await mkdir(path.join(storeRoot, "machines", "z-existing"), { recursive: true });
+    const unreadableScope = path.join(storeRoot, "machines", "bad-scope");
+    await mkdir(unreadableScope, { recursive: true });
+    await writeFile(path.join(unreadableScope, "config.json"), "{");
     const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "default", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
     try {
       const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
@@ -84,6 +87,8 @@ describe("local UI server", () => {
 
       const namedInventory = await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as typeof inventory;
       expect(namedInventory.machines.find(machine => machine.id === "default")?.name).toBe("Ethan’s workstation");
+      const reserved = await fetch(`${origin}/api/machines`, { method: "POST", headers, body: JSON.stringify({ id: "con", displayName: "Reserved", expectedRevision: namedInventory.revision }) });
+      expect(reserved.status).toBe(400);
       const added = await fetch(`${origin}/api/machines`, { method: "POST", headers, body: JSON.stringify({ id: "scope-laptop", displayName: "Studio laptop", expectedRevision: namedInventory.revision }) });
       expect(added.status).toBe(200);
       const withScope = await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as typeof inventory;

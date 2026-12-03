@@ -381,7 +381,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "invalid request" }, 400);
         if (body.preventExisting !== undefined && typeof body.preventExisting !== "boolean") return json({ code: "invalid_request", message: "preventExisting must be a boolean" }, 400);
         const preventExisting = body.preventExisting === true;
-        if ((body.machineId !== undefined && (typeof body.machineId !== "string" || !ID_PATTERN.test(body.machineId))) || (preventExisting && typeof body.machineId !== "string")) return json({ code: "invalid_machine_id", message: "A valid machine ID is required" }, 400);
+        if ((body.machineId !== undefined && (typeof body.machineId !== "string" || !ID_PATTERN.test(body.machineId))) || (preventExisting && (typeof body.machineId !== "string" || !isPortableRelativePath(body.machineId)))) return json({ code: "invalid_machine_id", message: "A valid machine ID is required" }, 400);
         const machineId = typeof body.machineId === "string" ? body.machineId : null;
         const invite = await writes.run(async () => {
           if (preventExisting && machineId && db.peer(machineId)?.revoked_at === null) return null;

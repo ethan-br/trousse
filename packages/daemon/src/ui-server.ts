@@ -175,19 +175,24 @@ const folderMachineScopes = async (storeRoot: string, localMachine: string) => {
   }
   const scopes: { id: string; name: string; manifest: ScopeManifest }[] = [];
   for (const id of [...ids].sort()) {
-    const scopeDir = path.join(root, id);
-    const configFile = path.join(scopeDir, "config.json");
-    const nameFile = machineNamePath(scopeDir);
-    await guard.assertContained(configFile);
-    await guard.assertContained(nameFile);
-    const metadata = await readJson(nameFile, null).catch((error: unknown) => {
-      if (error instanceof SyntaxError) return null;
-      throw error;
-    });
-    const displayName = metadata && typeof metadata === "object" && "displayName" in metadata
-      ? normalizeMachineDisplayName(metadata.displayName)
-      : undefined;
-    scopes.push({ id, name: displayName ?? id, manifest: decodeUiManifest(await readJson(configFile)) });
+    try {
+      const scopeDir = path.join(root, id);
+      const configFile = path.join(scopeDir, "config.json");
+      const nameFile = machineNamePath(scopeDir);
+      await guard.assertContained(configFile);
+      await guard.assertContained(nameFile);
+      const metadata = await readJson(nameFile, null).catch((error: unknown) => {
+        if (error instanceof SyntaxError) return null;
+        throw error;
+      });
+      const displayName = metadata && typeof metadata === "object" && "displayName" in metadata
+        ? normalizeMachineDisplayName(metadata.displayName)
+        : undefined;
+      scopes.push({ id, name: displayName ?? id, manifest: decodeUiManifest(await readJson(configFile)) });
+    } catch (error) {
+      if (id === localMachine) throw error;
+      // An unreadable sibling scope must not block access to the local workspace.
+    }
   }
   return scopes;
 };
@@ -389,7 +394,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const body = ((await request.json().catch(() => null)) ?? {}) as { id?: unknown; displayName?: unknown; expectedRevision?: unknown };
       const id = typeof body.id === "string" ? body.id.trim() : "";
       const displayName = normalizeMachineDisplayName(body.displayName);
-      if (!ID_PATTERN.test(id) || !displayName || typeof body.expectedRevision !== "string") return json({ code: "invalid_machine_scope", message: "Enter a valid machine ID and display name" }, 400);
+      if (!ID_PATTERN.test(id) || !isPortableRelativePath(id) || !displayName || typeof body.expectedRevision !== "string") return json({ code: "invalid_machine_scope", message: "Enter a valid machine ID and display name" }, 400);
       if (id === machineId) return json({ code: "machine_already_registered", message: "This ID is already the local machine registration" }, 409);
       const scopeDir = scopePath(options.storeRoot, `machine:${id}`);
       const file = machineNamePath(scopeDir);
