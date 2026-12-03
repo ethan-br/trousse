@@ -4,7 +4,7 @@ import path from "node:path";
 import { Effect } from "effect";
 import {
   ID_PATTERN, TARGET_ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
-  ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, importBundle, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
+  ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, importBundle, isProviderDefaultMcp, planMachine, applyPlan, rollbackApplication, runDoctor, runVerify, VaultLockedError,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath,
 } from "@trousse/core";
 import type { AdapterId, EngineContext, McpConfig, ScopeManifest, PathSnapshot } from "@trousse/core";
@@ -575,7 +575,10 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         const adapterId = target.adapter ?? target.id as keyof typeof ADAPTER_REGISTRY; const adapter = ADAPTER_REGISTRY[adapterId]; if (!adapter) continue;
         if (hasConfig) {
           let document; try { document = await adapter.readDocument(target.config); } catch { document = undefined; }
-          for (const entry of document?.readEntries() ?? []) mcps.push({ id: entry.id, name: entry.id, harness: adapter.id, targetId: target.id, path: target.config, adopted: Boolean(scope.mcps[entry.id]) });
+          for (const entry of document?.readEntries() ?? []) {
+            if (isProviderDefaultMcp(adapter.id, entry, target.id)) continue;
+            mcps.push({ id: entry.id, name: entry.id, harness: adapter.id, targetId: target.id, path: target.config, adopted: Boolean(scope.mcps[entry.id]) });
+          }
         }
         if (hasSkills) {
           let dirs: string[] = []; try { dirs = await fs.readdir(target.skills); } catch {}

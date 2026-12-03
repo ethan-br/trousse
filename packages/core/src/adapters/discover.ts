@@ -48,6 +48,12 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
   return existing;
 };
 
+export const isProviderDefaultMcp = (
+  adapterId: AdapterId,
+  entry: NativeEntry,
+  targetId: string = adapterId,
+): boolean => ADAPTER_REGISTRY[adapterId].isDefaultMcp?.(entry.id, entry.value, targetId) ?? false;
+
 export interface ShadowMcp {
   readonly targetId: string;
   readonly mcpId: string;
@@ -76,6 +82,7 @@ export const detectShadowMcps = async (
       } catch { entries = []; }
     }
     for (const entry of entries) {
+      if (isProviderDefaultMcp(adapterId, entry, target.id)) continue;
       const targetIds = owners.get(entry.id) ?? [];
       targetIds.push(target.id);
       owners.set(entry.id, targetIds);
