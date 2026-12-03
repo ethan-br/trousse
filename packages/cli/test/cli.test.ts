@@ -312,6 +312,31 @@ test("UI startup refreshes targets saved before Grok Build was installed", async
   }
 }, 15_000);
 
+test("init does not add a second Grok target when the saved config uses a tilde", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-grok-tilde-"));
+  const home = path.join(directory, "home");
+  const env = { HOME: home, USERPROFILE: home, GROK_HOME: "", T3CODE_HOME: path.join(home, "no-t3") };
+  try {
+    await fs.mkdir(path.join(home, ".grok"), { recursive: true });
+    await fs.writeFile(path.join(home, ".grok", "config.toml"), "model = \"fixture\"\n");
+    const first = await runCli(["--config-dir", home, "--json", "init"], env);
+    expect(first.code).toBe(0);
+    const machinePath = path.join(home, ".trousse", "state", "machine.json");
+    const machine = JSON.parse(await fs.readFile(machinePath, "utf8")) as { targets: Record<string, { adapter: string; config: string; skills: string }> };
+    const saved = machine.targets.grok;
+    expect(saved?.config).toBe(path.join(home, ".grok", "config.toml"));
+    delete machine.targets.grok;
+    machine.targets["custom-grok"] = { ...saved, config: "~/.grok/config.toml", skills: "~/.grok/skills" };
+    await fs.writeFile(machinePath, JSON.stringify(machine));
+    const second = await runCli(["--config-dir", home, "--json", "init"], env);
+    expect(second.code).toBe(0);
+    const refreshed = JSON.parse(await fs.readFile(machinePath, "utf8")) as { targets: Record<string, { adapter: string }> };
+    expect(Object.keys(refreshed.targets).filter((id) => refreshed.targets[id]?.adapter === "grok")).toEqual(["custom-grok"]);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("discover ignores a non-directory state dir and scans config-dir", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-discover-state-"));
   const home = path.join(directory, "home");

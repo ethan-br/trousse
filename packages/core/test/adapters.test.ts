@@ -112,6 +112,27 @@ describe("harness adapters", () => {
     expect(adapter.decodeMcp("events", { type: "sse", url: "https://mcp.example/events", headers: { "x-mode": "fixture" }, enabled: false })).toEqual({ transport: "sse", url: "https://mcp.example/events", headers: { "x-mode": "fixture" }, enabled: false });
   });
 
+  test("Grok path identity treats a tilde config as the same file as its absolute path", async () => {
+    await withTempDir(async (home) => {
+      const { grokPathIdentity } = await import("../src/adapters/grok");
+      const config = path.join(home, ".grok", "config.toml");
+      await fs.mkdir(path.dirname(config), { recursive: true });
+      await fs.writeFile(config, "model = \"fixture\"\n");
+      const previousHome = process.env.HOME;
+      const previousProfile = process.env.USERPROFILE;
+      process.env.HOME = home;
+      process.env.USERPROFILE = home;
+      try {
+        expect(await grokPathIdentity("~/.grok/config.toml")).toBe(await grokPathIdentity(config));
+      } finally {
+        if (previousHome === undefined) delete process.env.HOME;
+        else process.env.HOME = previousHome;
+        if (previousProfile === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = previousProfile;
+      }
+    });
+  });
+
   test("Grok Build defaults to GROK_HOME and resolves a binary outside PATH", async () => {
     await withTempDir(async (home) => {
       const { resolveGrokExecutable, resolveGrokHome } = await import("../src/adapters/grok");

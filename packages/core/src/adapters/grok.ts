@@ -29,7 +29,8 @@ const settingsString = (value: unknown): string | undefined =>
   typeof value === "string" ? value.trim() || undefined : undefined;
 
 export const grokPathIdentity = async (file: string): Promise<string> => {
-  const absolute = path.resolve(file);
+  const homeDir = process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
+  const absolute = path.resolve(expandHome(file, homeDir, path));
   const canonical = await canonicalizePath(absolute).catch(() => absolute);
   return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 };
