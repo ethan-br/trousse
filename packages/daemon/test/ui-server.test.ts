@@ -117,10 +117,12 @@ describe("local UI server", () => {
         expect(discovery.status).toBe(200);
         const adopted = await fetch(`${origin}/api/adopt`, { method: "POST", headers, body: JSON.stringify({ items: [
           { id: "fixture-skill", kind: "skill", harness: "cursor", targetId: "cursor", scope },
-          { id: "fixture-mcp", kind: "mcp", harness: "cursor", targetId: "cursor", scope },
+          { id: "fixture-mcp", kind: "mcp", harness: "cursor", scope },
         ] }) });
         expect(adopted.status).toBe(200);
         expect(await adopted.json()).toEqual({ adopted: ["cursor/fixture-mcp", "cursor/fixture-skill"], skipped: [] });
+        const refreshes = await Promise.all([fetch(`${origin}/api/inventory`, { headers }), fetch(`${origin}/api/inventory`, { headers })]);
+        expect(refreshes.map(response => response.status)).toEqual([200, 200]);
         const layer = scope === "shared" ? path.join(storeRoot, "shared") : path.join(storeRoot, "machines", "test");
         const manifest = JSON.parse(await readFile(path.join(layer, "config.json"), "utf8")) as { skills: Record<string, unknown>; mcps: Record<string, unknown> };
         expect(manifest.skills["fixture-skill"]).toBeDefined(); expect(manifest.mcps["fixture-mcp"]).toBeDefined();
@@ -130,6 +132,25 @@ describe("local UI server", () => {
       } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
     }
   }, 30_000);
+
+  test("rejects invalid adoption IDs and targets without creating store or journal files", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-adopt-invalid-")); const { storeRoot, stateDir } = await makeAdoptionFixture(dir);
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const session = await establishUiSession(origin);
+      const headers = { ...browserHeaders(origin, session.cookie, session.csrfToken), "content-type": "application/json" };
+      const item = { id: "fixture-skill", kind: "skill", harness: "cursor", scope: "shared" };
+      for (const invalid of [
+        { ...item, id: undefined }, { ...item, id: 123 }, { ...item, harness: "../cursor" },
+        { ...item, targetId: 123 }, { ...item, scope: "machine:other" },
+      ]) {
+        const response = await fetch(`${origin}/api/adopt`, { method: "POST", headers, body: JSON.stringify({ items: [item, invalid] }) });
+        expect(response.status).toBe(400);
+      }
+      expect(await Bun.file(path.join(storeRoot, "shared", "config.json")).exists()).toBe(false);
+      expect((await readdir(stateDir)).sort()).toEqual(["machine.json", "ui-tx"]);
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
 
   test("rejects later inline credentials without partially adopting earlier groups", async () => {
     for (const scope of ["machine:test", "shared"] as const) {
@@ -237,18 +258,28 @@ describe("local UI server", () => {
     finally { await rm(dir, { recursive: true, force: true }); }
   });
 
-  test("serializes skill reads behind the complete skill save", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-skill-read-lock-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state"); let signalWrite!: () => void; let releaseWrite!: () => void;
+  test("queues local skill reads, inventory refreshes, and planning behind a skill save", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-skill-read-lock-")); const { storeRoot, stateDir } = await makeAdoptionFixture(dir); let signalWrite!: () => void; let releaseWrite!: () => void;
     const writeStarted = new Promise<void>(resolve => { signalWrite = resolve; }); const writeGate = new Promise<void>(resolve => { releaseWrite = resolve; }); let first = true;
-    let lockTail = Promise.resolve(); const runWriteLock = async <A>(fn: () => Promise<A>): Promise<A> => { const previous = lockTail; let unlock!: () => void; lockTail = new Promise(resolve => { unlock = resolve; }); await previous; try { return await fn(); } finally { unlock(); } };
-    const hub = { ownerAuthorized: () => true, invokePeerRpc: async () => ({}), broadcastStoreUpdated: async () => {}, subscribeEvents: () => () => {}, runWriteLock };
-    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0, hub, writeSkillFile: async (file, data) => { if (first) { first = false; signalWrite(); await writeGate; } await writeFile(file, data); } }); const origin = `http://127.0.0.1:${server.port}`;
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0, writeSkillFile: async (file, data) => { if (first) { first = false; signalWrite(); await writeGate; } await writeFile(file, data); } }); const origin = `http://127.0.0.1:${server.port}`;
     try {
       const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
       const revision = (await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string }).revision; const markdown = "---\nname: sample\ndescription: New.\n---\n# New\n";
       const put = fetch(`${origin}/api/scopes/shared/skills/sample`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ spec: { enabled: true }, markdown, expectedRevision: revision }) });
-      await writeStarted; let readDone = false; const get = fetch(`${origin}/api/skills/shared/sample`, { headers: { cookie } }).then(async response => { readDone = true; return response.json(); }); await new Promise(resolve => setTimeout(resolve, 25)); expect(readDone).toBe(false);
-      releaseWrite(); expect((await put).status).toBe(200); expect((await get as { skillMd: string }).skillMd).toBe(markdown);
+      await writeStarted;
+      let completed = 0;
+      const headers = browserHeaders(origin, cookie, auth.csrfToken);
+      const pending = [
+        fetch(`${origin}/api/skills/shared/sample`, { headers }),
+        fetch(`${origin}/api/inventory`, { headers }),
+        fetch(`${origin}/api/inventory`, { headers }),
+        fetch(`${origin}/api/plan`, { method: "POST", headers }),
+      ].map(request => request.then(response => { completed += 1; return response; }));
+      await Bun.sleep(25); expect(completed).toBe(0);
+      releaseWrite(); expect((await put).status).toBe(200);
+      const responses = await Promise.all(pending);
+      expect(responses.map(response => response.status)).toEqual([200, 200, 200, 200]);
+      expect(await responses[0]!.json()).toMatchObject({ skillMd: markdown });
     } finally { releaseWrite(); await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 
