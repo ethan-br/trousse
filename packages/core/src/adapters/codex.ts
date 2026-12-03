@@ -7,6 +7,21 @@ import { mcpFromNative, objectOrEmpty, type HarnessAdapter, type NativeConfigDoc
 
 const tableAt = (value: unknown): TomlTable => value !== null && typeof value === "object" && !Array.isArray(value) ? value as TomlTable : Object.create(null) as TomlTable;
 const quoteKey = (key: string): string => /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
+const CODEX_DEFAULT_MCPS = new Set(["node_repl", "codex_apps", "codex_app"]);
+const CODEX_BUNDLED_COMMAND_SEGMENTS = [
+  "/openai/codex/bin/",
+  "/codex.app/contents/resources/",
+  "/.codex/plugins/cache/openai-bundled/",
+];
+
+const isCodexDefaultMcp = (id: string, value: Readonly<Record<string, unknown>>): boolean => {
+  if (CODEX_DEFAULT_MCPS.has(id.toLowerCase())) return true;
+  if (typeof value["command"] === "string") {
+    const normalized = value["command"].replace(/\\/g, "/").toLowerCase();
+    if (CODEX_BUNDLED_COMMAND_SEGMENTS.some((segment) => normalized.includes(segment))) return true;
+  }
+  return false;
+};
 
 class CodexTomlDoc implements NativeConfigDoc {
   private text: string;
@@ -128,4 +143,5 @@ export const codexAdapter: HarnessAdapter = {
     return remote;
   },
   decodeMcp: (_id, value) => mcpFromNative(_id, value),
+  isDefaultMcp: isCodexDefaultMcp,
 };

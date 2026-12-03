@@ -4,7 +4,7 @@ import type { AdapterId, AuthMode, McpConfig, ScopeManifest, SkillConfig } from 
 
 export type ScopeId = "shared" | `machine:${string}`;
 export const ADAPTER_IDS = ["claude-code", "codex", "cursor", "opencode", "antigravity"] as const;
-export interface MachineSummary { id: string; name: string; online: boolean; drifted: boolean; lastSeen?: string }
+export interface MachineSummary { id: string; name: string; kind?: "local" | "scope" | "peer"; online: boolean; drifted: boolean; lastSeen?: string }
 export interface EffectiveSummary { skills: Readonly<Record<string, { enabled: boolean; targets: readonly AdapterId[] }>>; mcps: Readonly<Record<string, { enabled: boolean; targets: readonly AdapterId[] }>> }
 export interface DoctorSummary { errors: number; warnings: number; notices?: number }
 export interface Inventory {
@@ -12,7 +12,7 @@ export interface Inventory {
   vaultUnlocked: boolean; machines: readonly MachineSummary[];
   scopes: { shared: ScopeManifest; machines: Readonly<Record<string, ScopeManifest>> };
   effective: Readonly<Record<string, EffectiveSummary>>; targets: Readonly<Record<string, TargetMapping>>;
-  doctorSummary: DoctorSummary; onboardingNeeded: boolean;
+  doctorSummary: DoctorSummary; onboardingNeeded: boolean; onboardingWorkspace?: string; adoptionMachine?: string;
 }
 export interface AuthState { authenticated: boolean; mode?: "local" | "hub"; csrfToken?: string }
 export interface ApiErrorBody { error?: string; message?: string; code?: string; [key: string]: unknown }
@@ -30,6 +30,7 @@ export interface EffectiveConfig {
   skills: Readonly<Record<string, { id: string; enabled: boolean; config: Readonly<Record<string, unknown>>; sources: Readonly<Record<string, string>> }>>;
   mcps: Readonly<Record<string, { id: string; enabled: boolean; config: Readonly<Record<string, unknown>>; sources: Readonly<Record<string, string>> }>>;
 }
+export interface AdoptionResult { adopted: readonly string[]; skipped: readonly string[] }
 
 let csrfToken: string | undefined;
 export const setCsrfToken = (token: string | undefined): void => { csrfToken = token; };
@@ -89,12 +90,16 @@ export const api = {
   history: (machineId?: string): Promise<{ applications: readonly ApplicationRecord[] }> => get(`/api/history${query("machineId", machineId)}`),
   rollback: (applicationId: string, machineId?: string): Promise<unknown> => post("/api/rollback", { applicationId, ...(machineId ? { machineId } : {}) }),
   discover: (): Promise<DiscoveryResult> => post("/api/discover"),
-  adopt: (items: readonly { id: string; kind: "skill" | "mcp"; harness: AdapterId; targetId?: string; scope: ScopeId }[]): Promise<unknown> => post("/api/adopt", { items }),
+  adopt: (items: readonly { id: string; kind: "skill" | "mcp"; harness: AdapterId; targetId?: string; scope: ScopeId }[]): Promise<AdoptionResult> => post("/api/adopt", { items }),
   doctor: (machineId?: string): Promise<{ diagnostics: readonly Diagnostic[]; proxy?: { running: boolean; port?: number } }> => get(`/api/doctor${query("machineId", machineId)}`),
   verify: (machineId?: string): Promise<{ ok: boolean; results: readonly { targetId: string; status: "verified" | "failed" | "skipped"; message: string }[] }> => post("/api/verify", machineId ? { machineId } : {}),
   targets: {
     refresh: (): Promise<{ added: readonly TargetMapping[] }> => post("/api/targets/refresh"),
     remap: (targetId: string, paths: { config?: string; skills?: string }, expectedMapping: Pick<TargetMapping, "config" | "skills" | "adapter">): Promise<{ targetId: string; remapped: true }> => put(`/api/targets/${segment(targetId)}`, { ...paths, expectedMapping }),
+  },
+  machines: {
+    addScope: (id: string, displayName: string, expectedRevision: string): Promise<{ revision: string }> => post("/api/machines", { id, displayName, expectedRevision }),
+    renameScope: (id: string, displayName: string, expectedRevision: string): Promise<{ revision: string }> => put(`/api/machines/${segment(id)}/name`, { displayName, expectedRevision }),
   },
   vault: {
     status: (): Promise<VaultStatus> => get("/api/vault/status"),
@@ -103,7 +108,8 @@ export const api = {
     authenticateMcp: (id: string): Promise<{ mode: "oauth" | "native-fallback"; url?: string; instructions?: string }> => post(`/api/auth/mcp/${segment(id)}`),
   },
   hub: {
-    invite: (machineId: string): Promise<unknown> => post("/api/hub/invites", { machineId }),
+    invite: (machineId: string): Promise<{ token: string; expiresAt: string; hubUrl: string }> => post("/api/hub/invites", { machineId, preventExisting: true }),
+    renamePeer: (machineId: string, displayName: string, expectedName: string): Promise<{ machineId: string; displayName: string }> => put(`/api/hub/peers/${segment(machineId)}/name`, { displayName, expectedName }),
     revoke: (machineId: string): Promise<void> => post(`/api/hub/peers/${segment(machineId)}/revoke`),
   },
   events(onEvent: (event: MessageEvent<string>) => void, onError?: (event: Event) => void): EventSource {
