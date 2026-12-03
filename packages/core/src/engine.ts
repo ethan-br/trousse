@@ -6,14 +6,14 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { ConflictError, LockError, StorageError, SyncConflictError, ValidationError } from "./errors";
 import { resolveScope } from "./resolver";
-import { ADAPTER_REGISTRY, detectShadowMcps, isCursorAgentCli, resolveGrokExecutable, resolveGrokHome, type AdapterTarget, type HarnessAdapter } from "./adapters";
+import { ADAPTER_REGISTRY, detectInstalledAdapters, detectShadowMcps, discoverTargets, grokPathIdentity, isProviderDefaultMcp, resolveExecutableOnPath, resolveGrokExecutable, resolveGrokHome, type AdapterTarget, type HarnessAdapter } from "./adapters";
 import { DAEMON_ENDPOINT_MISMATCH, DAEMON_PROXY_WARNING, isTrousseManagedNative, shouldProxyMcp, unmanagedEnvRefs, wiredMcpConfig } from "./mcp-wire";
 import { ensureProxyEndpoint, localDaemonStatus, readProxyEndpoint, type ProxyEndpoint } from "./proxy-state";
 import {
   decodeBackupJournal, decodeOwnershipState, type OwnershipState,
   type OwnershipEntry, type AdapterId,
 } from "./schema";
-import { decodeMachineLocalConfig, decodeScopeManifest, ID_PATTERN, type McpConfig, type ScopeManifest, type SkillConfig } from "./schema";
+import { decodeMachineLocalConfig, decodeScopeManifest, ID_PATTERN, TARGET_ID_PATTERN, type McpConfig, type ScopeManifest, type SkillConfig } from "./schema";
 import {
   atomicWriteFile, canonicalJsonString, canonicalizePath, containRoot, detectSyncConflicts, isPortableRelativePath, restoreSnapshot,
   sha256Hex, snapshotPath, type PathSnapshot,
@@ -23,6 +23,10 @@ export interface EngineContext {
   readonly storeRoot: string;
   readonly stateDir: string;
   readonly machineId: string;
+  /** The machine user's home, which may differ from a daemon's HOME. */
+  readonly homeDir?: string;
+  /** Runtime environment override, primarily for callers that manage a separate machine environment. */
+  readonly env?: NodeJS.ProcessEnv;
   readonly targets?: readonly AdapterTarget[];
   readonly machineConfigPath?: string;
   readonly backupRetention?: number;
@@ -70,7 +74,6 @@ interface JournalV1 {
 }
 
 const now = (): string => new Date().toISOString();
-const safeId = (id: string): boolean => /^[a-zA-Z0-9_-]{1,96}$/.test(id);
 const textHash = (value: string | null): string | undefined => value === null ? undefined : sha256Hex(value);
 const readJson = async (filePath: string): Promise<unknown> => {
   try { return JSON.parse(await fs.readFile(filePath, "utf8")) as unknown; }
@@ -180,6 +183,74 @@ const defaultTargets = async (ctx: EngineContext, capturedMachine?: PathSnapshot
   return Object.entries(config.targets).map(([id, target]) => ({ id, ...target }));
 };
 
+const homeFromTarget = (target: AdapterTarget): string | undefined => {
+  const adapterId = target.adapter ?? target.id as AdapterId;
+  const config = path.resolve(target.config);
+  const parent = path.dirname(config);
+  if (adapterId === "claude-code" && path.basename(config) === ".claude.json") return parent;
+  if (adapterId === "codex" && path.basename(config) === "config.toml" && path.basename(parent) === ".codex") return path.dirname(parent);
+  if (adapterId === "cursor" && path.basename(config) === "mcp.json" && path.basename(parent) === ".cursor") return path.dirname(parent);
+  if (adapterId === "grok" && path.basename(config) === "config.toml" && path.basename(parent) === ".grok") return path.dirname(parent);
+  if (adapterId === "opencode" && path.basename(config) === "opencode.json" && path.basename(parent) === "opencode" && path.basename(path.dirname(parent)) === ".config") return path.dirname(path.dirname(parent));
+  if (adapterId === "antigravity" && path.basename(config) === "mcp_config.json" && path.basename(parent) === "config" && path.basename(path.dirname(parent)) === ".gemini") return path.dirname(path.dirname(parent));
+  if (adapterId === "antigravity" && target.id.startsWith("t3-antigravity-")) {
+    const marker = `${path.sep}.t3${path.sep}userdata${path.sep}providers${path.sep}antigravity${path.sep}`;
+    const index = config.indexOf(marker);
+    if (index >= 0) return config.slice(0, index) || path.parse(config).root;
+  }
+  return undefined;
+};
+
+const machineHome = (ctx: EngineContext, targets: readonly AdapterTarget[]): string | undefined => {
+  if (ctx.homeDir) return ctx.homeDir;
+  const configuredHome = targets.map(homeFromTarget).find((home): home is string => home !== undefined);
+  return configuredHome ?? (ctx.env ?? process.env)[process.platform === "win32" ? "USERPROFILE" : "HOME"];
+};
+
+const hasTargetProfile = async (target: AdapterTarget): Promise<boolean> =>
+  (await fs.stat(target.config).then((stat) => stat.isFile(), () => false))
+  || (await fs.stat(target.skills).then((stat) => stat.isDirectory(), () => false));
+
+const isInstalledTarget = async (target: AdapterTarget, installed: ReadonlySet<AdapterId>): Promise<boolean> => {
+  const adapter = target.adapter ?? target.id as AdapterId;
+  if (adapter === "antigravity" && target.id.startsWith("t3-antigravity-")) return hasTargetProfile(target);
+  return installed.has(adapter) || ((adapter === "antigravity" || adapter === "grok") && await hasTargetProfile(target));
+};
+
+const inspectionTargets = async (ctx: EngineContext, configured: readonly AdapterTarget[], options: { installedAdapters?: ReadonlySet<AdapterId>; sourcesOnly?: boolean } = {}): Promise<readonly AdapterTarget[]> => {
+  const env = ctx.env ?? process.env;
+  const homeDir = machineHome(ctx, configured);
+  const configuredIds = new Set(configured.map(target => target.id));
+  const configuredAdapters = new Set(configured.map(target => target.adapter ?? target.id));
+  const discovered = await discoverTargets({ homeDir, env, ...options });
+  const profilePath = async (target: AdapterTarget) => {
+    if (target.adapter === "grok") return grokPathIdentity(target.config, homeDir);
+    const config = await canonicalizePath(target.config).catch(() => path.resolve(target.config));
+    return process.platform === "win32" ? config.toLowerCase() : config;
+  };
+  const mappedProfiles = new Map<string, Set<string>>();
+  const additions: AdapterTarget[] = [];
+  for (const target of discovered) {
+    if (configuredIds.has(target.id)) continue;
+    const adapter = target.adapter ?? target.id;
+    if (!configuredAdapters.has(adapter)) {
+      additions.push(target);
+    } else if (adapter === "grok" || (adapter === "antigravity" && target.id.startsWith("t3-antigravity-"))) {
+      let paths = mappedProfiles.get(adapter);
+      if (!paths) {
+        const mappings = configured.filter(mapping => (mapping.adapter ?? mapping.id) === adapter);
+        paths = new Set(await Promise.all(mappings.map(profilePath)));
+        mappedProfiles.set(adapter, paths);
+      }
+      if (!paths.has(await profilePath(target))) additions.push(target);
+    }
+  }
+  return [...configured, ...additions];
+};
+
+export const listAdoptionTargets = async (ctx: EngineContext): Promise<readonly AdapterTarget[]> =>
+  inspectionTargets(ctx, await defaultTargets(ctx), { sourcesOnly: true });
+
 const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
   const syncConflicts = await detectSyncConflicts(ctx.storeRoot);
   if (syncConflicts.length > 0) throw new SyncConflictError({ message: "resolve sync conflicts before planning", files: syncConflicts });
@@ -198,6 +269,7 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
   const machinePath = ctx.machineConfigPath ?? path.join(ctx.stateDir, "machine.json");
   const capturedMachine = await capture(machinePath);
   const targets = await defaultTargets(ctx, capturedMachine);
+  const installedAdapters = await detectInstalledAdapters({ env: ctx.env });
   const ownershipPath = path.join(ctx.stateDir, "ownership.json");
   const ownershipSnapshot = await capture(ownershipPath);
   const ownershipValue = ownershipSnapshot?.kind === "file" ? JSON.parse(Buffer.from(ownershipSnapshot.bytes, "base64").toString("utf8")) as unknown : undefined;
@@ -250,6 +322,7 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
       documentsByPath.set(documentKey, native);
     }
     documents.set(target.id, native);
+    const noticesEligible = await isInstalledTarget(target, installedAdapters);
     const nativeEntries = new Map(native.readEntries().map((entry) => [entry.id, entry]));
     const physicalSkillsRoot = await canonicalizePath(target.skills);
     for (const [id, skill] of Object.entries(scope.skills)) {
@@ -301,12 +374,14 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
         changedFields: current ? Object.keys(nativeConfig).filter((field) => JSON.stringify(current.value[field]) !== JSON.stringify(nativeConfig[field])) : Object.keys(nativeConfig),
         beforeHash: textHash(before), afterHash: textHash(after) });
       const nativeOAuth = config.auth === "oauth" || config.oauth?.mode === "native";
-      if (!proxied && nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) warnings.push(`${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.`);
+      if (noticesEligible && !proxied && nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) warnings.push(`${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.`);
       const literalInterpolation = Object.values(config.env ?? {}).some((value) => /\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(value));
       const unhandledRefs = unmanagedEnvRefs(config, adapter).length > 0 || (!proxied && Boolean(config.header_refs && Object.keys(config.header_refs).length > 0));
-      if (!adapter.capabilities.supportsEnvInterpolation && (unhandledRefs || literalInterpolation)) warnings.push(`${adapter.displayName} does not interpolate environment variables for ${id}; use proxy-managed auth or literal values.`);
+      if (noticesEligible && !adapter.capabilities.supportsEnvInterpolation && (unhandledRefs || literalInterpolation)) warnings.push(`${adapter.displayName} does not interpolate environment variables for ${id}; use proxy-managed auth or literal values.`);
     }
-    for (const warning of adapter.doctorWarnings?.(target, native.readEntries()) ?? []) warnings.push(warning);
+    if (noticesEligible) {
+      for (const warning of adapter.doctorWarnings?.(target, native.readEntries()) ?? []) warnings.push(warning);
+    }
   }
   for (const owned of ownership.entries) {
     if (owned.kind !== "mcp") continue;
@@ -454,7 +529,8 @@ const matchesOwnedSkillHash = (ownedSha256: string | undefined, current: PathSna
 };
 const fileSnapshot = (contents: string): PathSnapshot => ({ kind: "file", bytes: Buffer.from(contents).toString("base64"), sha256: sha256Hex(contents), mode: 0o600 });
 
-const assertNoInterruptedJournals = async (ctx: EngineContext): Promise<void> => {
+/** Call while holding the state lock before modifying files that rollback may need. */
+export const assertNoInterruptedJournals = async (ctx: EngineContext): Promise<void> => {
   const directory = path.join(ctx.stateDir, "backups");
   let files: string[];
   try { files = await fs.readdir(directory); } catch { return; }
@@ -463,7 +539,7 @@ const assertNoInterruptedJournals = async (ctx: EngineContext): Promise<void> =>
     if (value === undefined) continue;
     const journal = parseJournal(path.join(directory, file), value);
     if (journal.status === "prepared" || journal.status === "rolling-back") {
-      throw new ConflictError({ message: `application ${journal.applicationId} has an interrupted ${journal.status} journal; run rollback first`, conflicts: [journal.applicationId] });
+      throw new ConflictError({ code: "interrupted_application", message: `application ${journal.applicationId} has an interrupted ${journal.status} journal; run rollback first`, conflicts: [journal.applicationId] });
     }
   }
 };
@@ -476,8 +552,8 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
     const plan = await planMachineUnlocked(ctx);
     const internal = planInternals.get(plan);
     if (!internal) throw new ValidationError({ message: "plan is missing internal outputs" });
-    if (options.expectedPlanDigest && options.expectedPlanDigest !== plan.planDigest) throw new ConflictError({ message: "plan changed since confirmation", conflicts: ["plan digest mismatch"] });
-    if (plan.conflicts.length > 0 && !options.force) throw new ConflictError({ message: "plan has conflicts; pass force to apply explicitly", conflicts: plan.conflicts });
+    if (options.expectedPlanDigest && options.expectedPlanDigest !== plan.planDigest) throw new ConflictError({ code: "plan_digest_mismatch", message: "plan changed since confirmation", conflicts: ["plan digest mismatch"] });
+    if (plan.conflicts.length > 0 && !options.force) throw new ConflictError({ code: "plan_conflict", message: "plan has conflicts; pass force to apply explicitly", conflicts: plan.conflicts });
     const appId = `${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14)}-${randomUUID().slice(0, 8)}`;
     const guard = await containRoot(ctx.stateDir);
     const backupDir = path.join(guard.root, "backups", appId);
@@ -501,7 +577,7 @@ export const applyPlan = async (ctx: EngineContext, options: ApplyOptions = {}):
         if (!targetRoot) throw new ValidationError({ message: `skill destination is not under a configured target: ${targetPath}` });
         await (await containRoot(targetRoot)).assertContained(targetPath);
       }
-      if (snapshotDigest(await snapshotPath(targetPath)) !== plan.preimageDigests[targetPath]) throw new ConflictError({ message: `destination changed since planning: ${targetPath}`, conflicts: [targetPath] });
+      if (snapshotDigest(await snapshotPath(targetPath)) !== plan.preimageDigests[targetPath]) throw new ConflictError({ code: "destination_changed", message: `destination changed since planning: ${targetPath}`, conflicts: [targetPath] });
     }
     const changes: { path: string; backupPath: string; before: PathSnapshot | null; after: PathSnapshot | null; afterHash: string | null }[] = [];
     let index = 0;
@@ -572,6 +648,35 @@ const loadSnapshot = async (filePath: string): Promise<PathSnapshot | null> => {
   if (value === undefined || typeof value !== "object" || Array.isArray(value)) throw new ValidationError({ message: "invalid rollback snapshot", path: filePath });
   return value as PathSnapshot;
 };
+
+export const listApplications = async (ctx: EngineContext) => withStateLock(ctx.stateDir, async () => {
+  const directory = path.join(ctx.stateDir, "backups");
+  const guard = await containRoot(ctx.stateDir);
+  await guard.assertContained(directory);
+  let names: string[];
+  try { names = await fs.readdir(directory); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const applications = [];
+  for (const name of names) {
+    if (!/^[a-f0-9-]{8,64}\.json$/.test(name)) continue;
+    const file = path.join(directory, name);
+    try {
+      await guard.assertContained(file);
+      const journal = parseJournal(file, await readJson(file));
+      if (!["prepared", "applied", "rolling-back", "rolled-back"].includes(journal.status)) continue;
+      applications.push({
+        id: journal.applicationId,
+        appliedAt: journal.createdAt,
+        status: journal.status,
+        canRollback: journal.status !== "rolled-back",
+      });
+    } catch { /* An unreadable journal cannot be used for rollback. */ }
+  }
+  return applications.sort((a, b) => b.appliedAt.localeCompare(a.appliedAt) || b.id.localeCompare(a.id));
+});
 
 export const rollbackApplication = async (ctx: EngineContext, applicationId: string): Promise<void> => {
   if (!/^[a-f0-9-]{8,64}$/.test(applicationId)) throw new ValidationError({ message: "invalid application id" });
@@ -704,52 +809,68 @@ const validateSnapshot = (snapshot: PathSnapshot | null, filePath: string): void
   }
 };
 
-export interface AdoptOptions { readonly ids?: readonly string[]; readonly scope?: "shared" | "machine"; readonly targets?: readonly string[]; readonly kind?: "skill" | "mcp"; }
+export interface AdoptGroupOptions { readonly ids?: readonly string[]; readonly scope?: "shared" | "machine"; readonly targets?: readonly string[]; readonly kind?: "skill" | "mcp"; }
+export interface AdoptOptions extends AdoptGroupOptions {
+  readonly discoverSources?: boolean;
+  /** Adopt several scope/target/kind groups under one state lock and journal. */
+  readonly groups?: readonly AdoptGroupOptions[];
+  /** Validate each staged manifest before any adoption output is committed. */
+  readonly validateManifest?: (manifest: ScopeManifest) => void | Promise<void>;
+}
 
-/** Run adoption while the caller already holds the state lock. */
-export const adoptSelectionsInStateLock = async (
-  ctx: EngineContext,
-  selections: readonly AdoptOptions[],
-  validateManifest?: (manifest: ScopeManifest) => void,
-): Promise<{ adopted: readonly string[]; skipped: readonly string[] }> => {
+/**
+ * Runs adoption while the caller already holds `withStateLock(ctx.stateDir)`.
+ * UI callers can use this inside the shared state/UI transaction lock order.
+ */
+export const adoptItemsWithStateLockHeld = async (ctx: EngineContext, options: AdoptOptions = {}): Promise<{ adopted: readonly string[]; skipped: readonly string[] }> => {
   await assertNoInterruptedJournals(ctx);
   const syncConflicts = await detectSyncConflicts(ctx.storeRoot);
   if (syncConflicts.length > 0) throw new SyncConflictError({ message: "resolve sync conflicts before adopting", files: syncConflicts });
   const machinePath = ctx.machineConfigPath ?? path.join(ctx.stateDir, "machine.json");
   const capturedMachine = await snapshotPath(machinePath);
-  const targets = await defaultTargets(ctx, capturedMachine);
+  const configured = await defaultTargets(ctx, capturedMachine);
+  const targets = options.discoverSources ? await inspectionTargets(ctx, configured, { sourcesOnly: true }) : configured;
+  const groups = options.groups ?? [options];
   const adopted: string[] = [];
   const skipped: string[] = [];
   const targetManifests = new Map<string, ScopeManifest>();
+  const manifestPreimages = new Map<string, PathSnapshot | null>();
+  const storeGuard = await containRoot(ctx.storeRoot);
   const { ownership, snapshot: ownershipStatePreimage } = await readOwnershipCaptured(ctx.stateDir);
   const ownershipEntries: OwnershipEntry[] = [...ownership.entries];
   const skillCopies: { destination: string; snapshot: PathSnapshot }[] = [];
   const nativePreimages = new Map<string, PathSnapshot | null>();
   nativePreimages.set(machinePath, capturedMachine);
-  for (const options of selections) {
-    const wanted = options.ids ? new Set(options.ids) : undefined;
+  for (const group of groups) {
+    const wanted = group.ids ? new Set(group.ids) : undefined;
+    const scope = group.scope ?? options.scope ?? "machine";
+    const layer = scope === "shared" ? path.join(ctx.storeRoot, "shared", "config.json") : path.join(ctx.storeRoot, "machines", ctx.machineId, "config.json");
     for (const target of targets) {
-      if (options.targets && !options.targets.includes(target.id)) continue;
+      if (group.targets && !group.targets.includes(target.id)) continue;
       const adapterId = target.adapter ?? target.id as AdapterId;
       const adapter = ADAPTER_REGISTRY[adapterId];
       if (!adapter) continue;
-      const layer = options.scope === "shared" ? path.join(ctx.storeRoot, "shared", "config.json") : path.join(ctx.storeRoot, "machines", ctx.machineId, "config.json");
       let manifest = targetManifests.get(layer);
       if (!manifest) {
-        manifest = decodeScopeManifest((await readJson(layer)) ?? {});
+        await storeGuard.assertContained(layer);
+        const before = await snapshotPath(layer);
+        if (before && before.kind !== "file") throw new ValidationError({ message: "adoption manifest must be a file", path: layer });
+        const raw: unknown = before ? JSON.parse(Buffer.from(before.bytes, "base64").toString("utf8")) : undefined;
+        manifest = decodeScopeManifest(raw ?? {});
+        manifestPreimages.set(layer, before);
         targetManifests.set(layer, manifest);
       }
       let skillNames: string[] = [];
-      try { if (options.kind !== "mcp") skillNames = await fs.readdir(target.skills); } catch { /* No native skills folder. */ }
+      try { if (group.kind !== "mcp") skillNames = await fs.readdir(target.skills); } catch { /* No native skills folder. */ }
       for (const id of skillNames.sort()) {
         if (wanted && !wanted.has(id)) continue;
         if (!ID_PATTERN.test(id)) { skipped.push(`${target.id}/${id}: invalid id`); continue; }
         if (Object.hasOwn(manifest.skills ?? {}, id)) { skipped.push(`${target.id}/${id}: manifest already contains id`); continue; }
         const source = path.join(target.skills, id);
         await (await containRoot(target.skills)).assertContained(source);
-        const tree = await snapshotPath(source);
-        nativePreimages.set(source, tree);
-        if (tree === null || tree.kind !== "dir" || !Object.hasOwn(tree.files, "SKILL.md")) { skipped.push(`${target.id}/${id}: invalid or missing SKILL.md`); continue; }
+        if (!nativePreimages.has(source)) nativePreimages.set(source, await snapshotPath(source));
+        const tree = nativePreimages.get(source);
+        if (!tree || tree.kind !== "dir" || !Object.hasOwn(tree.files, "SKILL.md")) { skipped.push(`${target.id}/${id}: invalid or missing SKILL.md`); continue; }
         const destination = path.join(path.dirname(layer), "skills", id);
         await (await containRoot(path.dirname(layer))).assertContained(destination);
         if (await snapshotPath(destination) !== null) { skipped.push(`${target.id}/${id}: store skill destination already exists`); continue; }
@@ -761,7 +882,7 @@ export const adoptSelectionsInStateLock = async (
         ownershipEntries.push({ id, targetId: target.id, kind: "skill", adapter: adapter.id, path: source, sha256: skillSnapshotHash(tree), installedAt: now() });
         adopted.push(`${target.id}/${id}`);
       }
-      if (options.kind === "skill") continue;
+      if (group.kind === "skill") continue;
       let doc;
       try {
         await (await containRoot(path.dirname(target.config))).assertContained(target.config);
@@ -770,6 +891,7 @@ export const adoptSelectionsInStateLock = async (
       } catch { continue; }
       for (const entry of doc.readEntries()) {
         if (wanted && !wanted.has(entry.id)) continue;
+        if (isProviderDefaultMcp(adapter.id, entry, target.id)) { skipped.push(`${target.id}/${entry.id}: provider default MCP`); continue; }
         if (!ID_PATTERN.test(entry.id)) { skipped.push(`${target.id}/${entry.id}: invalid id`); continue; }
         if (isTrousseManagedNative(entry.value, ctx.trousseExecutable)) { skipped.push(`${target.id}/${entry.id}: already managed by Trousse proxy/exec`); continue; }
         const config = adapter.decodeMcp(entry.id, entry.value);
@@ -784,15 +906,11 @@ export const adoptSelectionsInStateLock = async (
       }
     }
   }
-  const storeGuard = await containRoot(ctx.storeRoot);
   const manifestOutputs = new Map<string, string>();
-  const manifestPreimages = new Map<string, PathSnapshot | null>();
   for (const [filePath, manifest] of targetManifests) {
-    await storeGuard.assertContained(filePath);
-    const decoded = decodeScopeManifest(manifest);
-    validateManifest?.(decoded);
-    manifestOutputs.set(filePath, canonicalJsonString(decoded));
-    manifestPreimages.set(filePath, await snapshotPath(filePath));
+    const validated = decodeScopeManifest(manifest);
+    await options.validateManifest?.(validated);
+    manifestOutputs.set(filePath, canonicalJsonString(validated));
   }
   const ownershipPath = path.join(ctx.stateDir, "ownership.json");
   const writeOwnership = ownershipEntries.length !== ownership.entries.length;
@@ -831,6 +949,7 @@ export const adoptSelectionsInStateLock = async (
       mutatedPaths.add(copy.destination); await restoreSnapshot(copy.destination, copy.snapshot);
     }
     for (const [filePath, contents] of manifestOutputs) {
+      await storeGuard.assertContained(filePath);
       if (snapshotDigest(await snapshotPath(filePath)) !== snapshotDigest(manifestPreimages.get(filePath) ?? null)) throw new ConflictError({ message: `manifest changed during adoption: ${filePath}`, conflicts: [filePath] });
       mutatedPaths.add(filePath); await atomicWriteFile(filePath, contents, 0o600);
     }
@@ -857,11 +976,11 @@ export const adoptSelectionsInStateLock = async (
   return { adopted: adopted.sort(), skipped: skipped.sort() };
 };
 
-export const adoptItems = (ctx: EngineContext, options: AdoptOptions = {}) =>
-  withStateLock(ctx.stateDir, () => adoptSelectionsInStateLock(ctx, [options]));
+export const adoptItems = async (ctx: EngineContext, options: AdoptOptions = {}): Promise<{ adopted: readonly string[]; skipped: readonly string[] }> =>
+  withStateLock(ctx.stateDir, () => adoptItemsWithStateLockHeld(ctx, options));
 
-export const remapTarget = async (ctx: EngineContext, targetId: string, nextPaths: { readonly config?: string; readonly skills?: string }): Promise<void> => {
-  if (!safeId(targetId)) throw new ValidationError({ message: "invalid target id" });
+export const remapTarget = async (ctx: EngineContext, targetId: string, nextPaths: { readonly config?: string; readonly skills?: string }, expectedMapping?: Pick<AdapterTarget, "config" | "skills" | "adapter">): Promise<void> => {
+  if (!TARGET_ID_PATTERN.test(targetId)) throw new ValidationError({ message: "invalid target id" });
   await withStateLock(ctx.stateDir, async () => {
     await assertNoInterruptedJournals(ctx);
     const machinePath = ctx.machineConfigPath ?? path.join(ctx.stateDir, "machine.json");
@@ -872,6 +991,9 @@ export const remapTarget = async (ctx: EngineContext, targetId: string, nextPath
     const decoded = decodeMachineLocalConfig(raw);
     const currentMapping = decoded.targets[targetId];
     if (!currentMapping) throw new ValidationError({ message: `unknown target ${targetId}` });
+    if (expectedMapping && (expectedMapping.config !== currentMapping.config || expectedMapping.skills !== currentMapping.skills || expectedMapping.adapter !== currentMapping.adapter)) {
+      throw new ConflictError({ code: "target_mapping_changed", message: "Target mapping changed. Review the latest paths before remapping.", conflicts: [targetId] });
+    }
     const updated = { ...currentMapping, ...nextPaths };
     const updatedConfig = { ...decoded, targets: { ...decoded.targets, [targetId]: updated } };
     decodeMachineLocalConfig(updatedConfig);
@@ -1018,72 +1140,70 @@ export const remapTarget = async (ctx: EngineContext, targetId: string, nextPath
   });
 };
 
-export interface DoctorOptions { readonly checkExecutables?: boolean; }
+export interface DoctorOptions {
+  readonly checkExecutables?: boolean;
+  readonly resolveExecutable?: (name: string) => Promise<string | null>;
+}
 export interface DoctorResult { readonly ok: boolean; readonly findings: readonly { readonly level: "error" | "warning"; readonly message: string }[]; }
-
-const resolveExecutableOnPath = async (command: string): Promise<string | null> => {
-  const candidates = (process.env[process.platform === "win32" ? "PATH" : "PATH"] ?? "").split(path.delimiter);
-  for (const dir of candidates) {
-    const file = path.join(dir, command);
-    try { await fs.access(file, fsConstants.X_OK); return await fs.realpath(file); } catch { /* Try next PATH entry. */ }
-    if (process.platform === "win32") {
-      for (const ext of (process.env["PATHEXT"] ?? ".EXE;.CMD;.BAT").split(";")) {
-        try { await fs.access(`${file}${ext}`, fsConstants.F_OK); return await fs.realpath(`${file}${ext}`); } catch { /* Try next extension. */ }
-      }
-    }
-  }
-  return null;
-};
-
-const executableOnPath = async (command: string): Promise<boolean> => (await resolveExecutableOnPath(command)) !== null;
 
 export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {}): Promise<DoctorResult> => {
   const findings: { level: "error" | "warning"; message: string }[] = [];
   for (const file of await detectSyncConflicts(ctx.storeRoot)) findings.push({ level: "error", message: `sync conflict file: ${file}` });
-  const targets = await defaultTargets(ctx);
+  const env = ctx.env ?? process.env;
+  const installedAdapters = await detectInstalledAdapters({
+    env,
+    resolveExecutable: options.resolveExecutable,
+  });
+  const targets = await inspectionTargets(ctx, await defaultTargets(ctx), { installedAdapters });
+  const resolve = options.resolveExecutable ?? ((command: string) => resolveExecutableOnPath(command, env));
   const scope = await resolveScope(ctx.storeRoot, ctx.machineId);
   let proxiedMcp = false;
+  const installedTargets: AdapterTarget[] = [];
   for (const target of targets) {
-    try {
-      await fs.access(path.dirname(target.config));
-    } catch { findings.push({ level: "warning", message: `target config directory is missing: ${target.id}` }); }
-    try { await fs.access(target.skills); }
-    catch { findings.push({ level: "warning", message: `target skills directory is missing: ${target.id}` }); }
     const adapterId = target.adapter ?? target.id as AdapterId;
     const adapter = ADAPTER_REGISTRY[adapterId];
     if (!adapter) { findings.push({ level: "warning", message: `unknown adapter for ${target.id}` }); continue; }
-    if (adapter.id === "cursor") {
-      const agentPath = await resolveExecutableOnPath("agent");
-      if (agentPath !== null && !isCursorAgentCli(agentPath)) findings.push({ level: "warning", message: "agent resolves to a different product; Cursor CLI checks were skipped." });
+    const noticesEligible = await isInstalledTarget(target, installedAdapters);
+    if (noticesEligible) installedTargets.push(target);
+    if (noticesEligible) {
+      try { await fs.access(path.dirname(target.config)); }
+      catch { findings.push({ level: "warning", message: `target config directory is missing: ${target.id}` }); }
+      try { await fs.access(target.skills); }
+      catch { findings.push({ level: "warning", message: `target skills directory is missing: ${target.id}` }); }
     }
-    if (target.id.startsWith("t3-antigravity-")) {
-      const home = process.env["HOME"] ?? process.env["USERPROFILE"] ?? "";
+    if (noticesEligible && target.id.startsWith("t3-antigravity-")) {
+      const home = machineHome(ctx, targets) ?? env["HOME"] ?? env["USERPROFILE"] ?? "";
       const expectedRoot = path.join(home, ".t3", "userdata", "providers", "antigravity");
       if (!home || !path.resolve(target.config).startsWith(`${path.resolve(expectedRoot)}${path.sep}`)) findings.push({ level: "warning", message: `T3 provider home for ${target.id} differs from the current provider path; rediscover targets.` });
     }
-    try {
-      await (await containRoot(path.dirname(target.config))).assertContained(target.config);
-      const doc = await adapter.readDocument(target.config);
-      for (const mcp of doc.legacyEntries ?? []) findings.push({ level: "warning", message: `OpenCode ${mcp} uses legacy mcp.servers format; move it to top-level mcp.${mcp}.` });
-      const warnings = adapter.doctorWarnings?.(target, doc.readEntries()) ?? [];
-      for (const message of warnings) findings.push({ level: "warning", message });
-      if (options.checkExecutables !== false) {
-        for (const entry of doc.readEntries()) {
-          const commandValue = entry.value["command"];
-          const command = typeof commandValue === "string" ? commandValue : Array.isArray(commandValue) && typeof commandValue[0] === "string" ? commandValue[0] : undefined;
-          if (command && !path.isAbsolute(command) && !(await executableOnPath(command))) findings.push({ level: "warning", message: `local executable is missing for ${target.id}/${entry.id}` });
+    if (noticesEligible) {
+      try {
+        await (await containRoot(path.dirname(target.config))).assertContained(target.config);
+        const doc = await adapter.readDocument(target.config);
+        for (const mcp of doc.legacyEntries ?? []) findings.push({ level: "warning", message: `OpenCode ${mcp} uses legacy mcp.servers format; move it to top-level mcp.${mcp}.` });
+        const warnings = adapter.doctorWarnings?.(target, doc.readEntries()) ?? [];
+        for (const message of warnings) findings.push({ level: "warning", message });
+        if (options.checkExecutables !== false) {
+          for (const entry of doc.readEntries()) {
+            if (isProviderDefaultMcp(adapter.id, entry, target.id)) continue;
+            const commandValue = entry.value["command"];
+            const command = typeof commandValue === "string" ? commandValue : Array.isArray(commandValue) && typeof commandValue[0] === "string" ? commandValue[0] : undefined;
+            if (command && !path.isAbsolute(command) && !(await resolve(command))) findings.push({ level: "warning", message: `local executable is missing for ${target.id}/${entry.id}` });
+          }
         }
-      }
-    } catch (error) { findings.push({ level: "error", message: `cannot read target config for ${target.id}: ${error instanceof Error ? error.message : String(error)}` }); }
+      } catch (error) { findings.push({ level: "error", message: `cannot read target config for ${target.id}: ${error instanceof Error ? error.message : String(error)}` }); }
+    }
     for (const [id, item] of Object.entries(scope.mcps)) {
       const config = item.specs[adapter.id];
       if (!item.enabled || !config) continue;
       const proxied = shouldProxyMcp(config, adapter);
       if (proxied) proxiedMcp = true;
       const nativeOAuth = config.auth === "oauth" || config.oauth?.mode === "native";
-      if (!proxied && nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) findings.push({ level: "warning", message: `${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.` });
-      if (!proxied && nativeOAuth && adapter.capabilities.loginCommandHint) findings.push({ level: "warning", message: `After applying ${id}, run ${adapter.capabilities.loginCommandHint}.` });
-      for (const ref of unmanagedEnvRefs(config, adapter)) if (process.env[ref] === undefined) findings.push({ level: "warning", message: `environment reference ${ref} is missing for ${adapter.displayName}/${id}` });
+      if (noticesEligible) {
+        if (!proxied && nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) findings.push({ level: "warning", message: `${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.` });
+        if (!proxied && nativeOAuth && adapter.capabilities.loginCommandHint) findings.push({ level: "warning", message: `After applying ${id}, run ${adapter.capabilities.loginCommandHint}.` });
+        for (const ref of unmanagedEnvRefs(config, adapter)) if (env[ref] === undefined) findings.push({ level: "warning", message: `environment reference ${ref} is missing for ${adapter.displayName}/${id}` });
+      }
     }
   }
   if (proxiedMcp) {
@@ -1095,7 +1215,7 @@ export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {})
     if (!daemon.running) findings.push({ level: "warning", message: DAEMON_PROXY_WARNING });
     else if (!endpointInvalid && endpoint && daemon.port !== undefined && daemon.proxyToken !== undefined && (daemon.port !== endpoint.port || daemon.proxyToken !== endpoint.proxyToken)) findings.push({ level: "warning", message: DAEMON_ENDPOINT_MISMATCH });
   }
-  for (const shadow of await detectShadowMcps(targets)) findings.push({ level: "warning", message: `${shadow.reason}: ${shadow.targetId}/${shadow.mcpId}` });
+  for (const shadow of await detectShadowMcps(installedTargets)) findings.push({ level: "warning", message: `${shadow.reason}: ${shadow.targetId}/${shadow.mcpId}` });
   return { ok: findings.every((item) => item.level !== "error"), findings };
 };
 
@@ -1122,14 +1242,46 @@ const defaultRunner = async (command: readonly string[], timeoutMs: number, env?
 export const runVerify = async (ctx: EngineContext, options: VerifyOptions = {}): Promise<readonly VerifyResult[]> => {
   const results: VerifyResult[] = [];
   const run = options.run ?? defaultRunner;
-  const resolveExecutable = options.resolveExecutable ?? resolveExecutableOnPath;
-  for (const target of await defaultTargets(ctx)) {
+  const baseEnv = ctx.env ?? process.env;
+  const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000);
+  const lookup = options.resolveExecutable ?? ((name: string) => resolveExecutableOnPath(name, baseEnv));
+  const cache = new Map<string, Promise<string | null>>();
+  const resolveExecutable = (name: string): Promise<string | null> => {
+    const pending = cache.get(name) ?? lookup(name);
+    cache.set(name, pending);
+    return pending;
+  };
+  const installedAdapters = await detectInstalledAdapters({ resolveExecutable });
+  const configured = await defaultTargets(ctx);
+  const homeDir = machineHome(ctx, configured) ?? baseEnv.USERPROFILE ?? os.homedir();
+  for (const target of await inspectionTargets(ctx, configured, { installedAdapters })) {
     const adapterId = target.adapter ?? target.id as AdapterId;
     const adapter = ADAPTER_REGISTRY[adapterId];
     if (!adapter) { results.push({ targetId: target.id, status: "skipped", message: "unknown adapter" }); continue; }
     const command = adapter.capabilities.verifyCommand;
-    const env: NodeJS.ProcessEnv = {};
-    if (adapterId === "antigravity") { results.push({ targetId: target.id, status: "skipped", message: "Gemini CLI reads settings.json, not Antigravity's mcp_config.json" }); continue; }
+    const env: NodeJS.ProcessEnv = { ...baseEnv };
+    if (adapterId === "antigravity") {
+      if (await isInstalledTarget(target, installedAdapters)) results.push({ targetId: target.id, status: "skipped", message: "Native verification is unavailable for Antigravity." });
+      continue;
+    }
+    if (adapterId === "grok") {
+      const grokHome = resolveGrokHome(homeDir, { GROK_HOME: path.dirname(target.config) });
+      const resolved = await resolveGrokExecutable(homeDir, baseEnv, resolveExecutable, grokHome);
+      if (!resolved) continue;
+      if (path.basename(target.config) !== "config.toml") {
+        results.push({ targetId: target.id, status: "skipped", message: "custom config filename cannot be verified via Grok Build CLI" });
+        continue;
+      }
+      env.HOME = env.USERPROFILE = homeDir;
+      env.GROK_HOME = grokHome;
+      env.GROK_DISABLE_AUTOUPDATER = "1";
+      const result = await run([resolved, ...command.slice(1)], timeoutMs, env);
+      results.push({ targetId: target.id, status: result.code === 0 ? "verified" : "failed", message: result.code === 0 ? "native CLI responded" : `native CLI exited ${result.code}` });
+      continue;
+    }
+    const cursorAgent = adapterId === "cursor" ? await resolveExecutable("cursor-agent") : null;
+    const resolved = cursorAgent ?? await resolveExecutable(command[0]!);
+    if (!resolved) continue;
     const targetHome = adapterId === "claude-code" ? path.dirname(target.config)
       : adapterId === "opencode" ? path.dirname(path.dirname(path.dirname(target.config)))
         : path.dirname(path.dirname(target.config));
@@ -1147,50 +1299,23 @@ export const runVerify = async (ctx: EngineContext, options: VerifyOptions = {})
       env["OPENCODE_CONFIG_DIR"] = undefined;
     }
     if (adapterId === "cursor") {
+      if (!cursorAgent) {
+        let identity = await run([resolved, "--version"], timeoutMs, env);
+        if (identity.code !== 0 || !/\bcursor\b/i.test(identity.output)) identity = await run([resolved, "--help"], timeoutMs, env);
+        if (identity.code !== 0 || !/\bcursor\b/i.test(identity.output)) continue;
+      }
       const home = path.dirname(path.dirname(target.config));
       if (path.basename(target.config) !== "mcp.json" || path.basename(path.dirname(target.config)) !== ".cursor" || path.resolve(target.config) !== path.resolve(home, ".cursor", "mcp.json")) { results.push({ targetId: target.id, status: "skipped", message: "custom config path cannot be verified via Cursor CLI" }); continue; }
       env["HOME"] = home;
       env["USERPROFILE"] = home;
     }
-    if (adapterId === "grok") {
-      if (path.basename(target.config) !== "config.toml") {
-        results.push({ targetId: target.id, status: "skipped", message: "custom config filename cannot be verified via Grok Build CLI" });
-        continue;
-      }
-      const userHome = process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
-      const grokHome = resolveGrokHome(userHome, { GROK_HOME: path.dirname(target.config) });
-      env.HOME = env.USERPROFILE = userHome;
-      env.GROK_HOME = grokHome;
-      env.GROK_DISABLE_AUTOUPDATER = "1";
-      const resolved = await resolveGrokExecutable(userHome, process.env, resolveExecutable, grokHome);
-      if (!resolved) {
-        results.push({ targetId: target.id, status: "skipped", message: "grok not found on PATH or in its Grok home; skipping Grok Build verification" });
-        continue;
-      }
-      const result = await run([resolved, ...command.slice(1)], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env);
-      results.push({ targetId: target.id, status: result.code === 0 ? "verified" : "failed", message: result.code === 0 ? "native CLI responded" : `native CLI exited ${result.code}` });
-      continue;
-    }
     if (adapterId === "claude-code" && path.resolve(target.config) !== path.resolve(targetHome, ".claude.json")) {
       results.push({ targetId: target.id, status: "skipped", message: "custom config path cannot be verified via Claude Code CLI" }); continue;
     }
-    if (command[0] === "agent") {
-      const resolved = await resolveExecutable("agent");
-      if (!resolved) { results.push({ targetId: target.id, status: "skipped", message: "agent not found on PATH; skipping Cursor verification" }); continue; }
-      let identity = await run([resolved, "--version"], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env);
-      if (!/cursor/i.test(identity.output)) identity = await run([resolved, "--help"], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env);
-      if (identity.code !== 0 || !/cursor/i.test(identity.output)) { results.push({ targetId: target.id, status: "skipped", message: "agent did not identify itself as Cursor; skipping verification" }); continue; }
-      const result = await run([resolved, ...command.slice(1)], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env);
-      results.push({ targetId: target.id, status: result.code === 0 ? "verified" : "failed", message: result.code === 0 ? "native CLI responded" : `native CLI exited ${result.code}` });
-      continue;
-    } else if (!(await resolveExecutable(command[0]!))) {
-      results.push({ targetId: target.id, status: "skipped", message: `${command[0]} not found on PATH` }); continue;
-    }
-    const resolved = await resolveExecutable(command[0]!);
     let cwd: string | undefined;
     if (adapterId === "opencode") cwd = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-opencode-verify-"));
     let result: { code: number; output: string };
-    try { result = await run([resolved!, ...command.slice(1)], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env, cwd); }
+    try { result = await run([resolved, ...command.slice(1)], timeoutMs, env, cwd); }
     finally { if (cwd) await fs.rm(cwd, { recursive: true, force: true }); }
     results.push({ targetId: target.id, status: result.code === 0 ? "verified" : "failed", message: result.code === 0 ? "native CLI responded" : `native CLI exited ${result.code}` });
   }

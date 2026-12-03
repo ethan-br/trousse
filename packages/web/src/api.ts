@@ -5,15 +5,15 @@ import type { AdapterId, AuthMode, McpConfig, ScopeManifest, SkillConfig } from 
 export type ScopeId = "shared" | `machine:${string}`;
 export const ADAPTER_IDS = CORE_ADAPTER_IDS;
 export const ADAPTER_NAMES: Record<AdapterId, string> = { "claude-code": "Claude Code", codex: "Codex", cursor: "Cursor", grok: "Grok Build", opencode: "OpenCode", antigravity: "Antigravity" };
-export interface MachineSummary { id: string; name: string; online: boolean; drifted: boolean; lastSeen?: string }
+export interface MachineSummary { id: string; name: string; kind?: "local" | "scope" | "peer"; online: boolean; drifted: boolean; lastSeen?: string }
 export interface EffectiveSummary { skills: Readonly<Record<string, { enabled: boolean; targets: readonly AdapterId[] }>>; mcps: Readonly<Record<string, { enabled: boolean; targets: readonly AdapterId[] }>> }
 export interface DoctorSummary { errors: number; warnings: number; notices?: number }
 export interface Inventory {
-  mode: "folder" | "hub"; localMachine: string; revision: string; vaultRevision: string;
+  mode: "folder" | "hub"; localMachine: string; targetMachineId?: string; revision: string; vaultRevision: string;
   vaultUnlocked: boolean; machines: readonly MachineSummary[];
   scopes: { shared: ScopeManifest; machines: Readonly<Record<string, ScopeManifest>> };
-  effective: Readonly<Record<string, EffectiveSummary>>; targets: Readonly<Record<string, unknown>>;
-  doctorSummary: DoctorSummary; onboardingNeeded: boolean;
+  effective: Readonly<Record<string, EffectiveSummary>>; targets: Readonly<Record<string, TargetMapping>>;
+  doctorSummary: DoctorSummary; onboardingNeeded: boolean; onboardingWorkspace?: string; adoptionMachine?: string;
 }
 export interface AuthState { authenticated: boolean; mode?: "local" | "hub"; csrfToken?: string }
 export interface ApiErrorBody { error?: string; message?: string; code?: string; [key: string]: unknown }
@@ -22,9 +22,17 @@ export class ApiError extends Error {
 }
 export interface PlanChange { kind: "add" | "update" | "remove" | "conflict" | string; itemId: string; itemType?: "skill" | "mcp"; adapter?: AdapterId; path?: string; reason?: string; diff?: string; beforePreview?: string; afterPreview?: string; changedFields?: readonly string[] }
 export interface PlanResult { planDigest: string; revision: string; machineId?: string; changes: readonly PlanChange[]; warnings: readonly { message: string; code?: string }[]; conflicts: readonly { itemId: string; message: string }[] }
-export interface ApplicationRecord { id: string; machineId?: string; appliedAt: string; planDigest: string; summary?: string }
+export interface ApplicationRecord { id: string; machineId?: string; appliedAt: string; planDigest?: string; summary?: string; canRollback?: boolean; status?: "prepared" | "applied" | "rolling-back" | "rolled-back" }
 export interface VaultStatus { unlocked: boolean; revision: string; recoveryHint?: string; secrets: readonly { name: string }[]; oauth: readonly { mcpId: string; connected: boolean; mode?: string; expiresAt?: string }[] }
-export interface DiscoveryResult { harnesses: readonly { id: AdapterId; name: string; targetId?: string; path?: string; available: boolean }[]; skills: readonly { id: string; name: string; harness: AdapterId; targetId?: string; path: string; adopted?: boolean }[]; mcps: readonly { id: string; name: string; harness: AdapterId; targetId?: string; path: string; adopted?: boolean }[] }
+export interface DiscoverySource { id: string; name: string; harness: AdapterId; targetId?: string; path: string; adopted?: boolean }
+export interface DiscoveryResult { harnesses: readonly { id: AdapterId; name: string; targetId?: string; path?: string; available: boolean }[]; skills: readonly DiscoverySource[]; mcps: readonly DiscoverySource[] }
+export interface TargetMapping { id: string; adapter: AdapterId; config: string; skills: string; label?: string }
+export interface EffectiveConfig {
+  machineId: string;
+  skills: Readonly<Record<string, { id: string; enabled: boolean; config: Readonly<Record<string, unknown>>; sources: Readonly<Record<string, string>> }>>;
+  mcps: Readonly<Record<string, { id: string; enabled: boolean; config: Readonly<Record<string, unknown>>; sources: Readonly<Record<string, string>> }>>;
+}
+export interface AdoptionResult { adopted: readonly string[]; skipped: readonly string[] }
 
 let csrfToken: string | undefined;
 export const setCsrfToken = (token: string | undefined): void => { csrfToken = token; };
@@ -75,17 +83,26 @@ export const api = {
   saveSkill: (scope: ScopeId, id: string, spec: SkillConfig, markdown: string, expectedRevision: string): Promise<{ revision: string }> => put(`/api/scopes/${segment(scope)}/skills/${segment(id)}`, { spec, markdown, expectedRevision }),
   resetOverride: (scope: ScopeId, kind: "skill" | "mcp", id: string, expectedRevision: string): Promise<{ revision: string }> => put(`/api/scopes/${segment(scope)}/${kind === "skill" ? "skills" : "mcps"}/${segment(id)}/reset`, { expectedRevision }),
   importSkillFolder: (body: { scope: ScopeId; path: string; id?: string }): Promise<unknown> => post("/api/skills/import-folder", body),
-  exportBundle: (): Promise<Blob> => request<Blob>("/api/bundle/export", {}, true, true),
+  exportBundle: (options: { includeMachines?: boolean } = {}): Promise<Blob> => request<Blob>(`/api/bundle/export${options.includeMachines === false ? "?includeMachines=false" : ""}`, {}, true, true),
   importBundle: (body: unknown): Promise<unknown> => post("/api/bundle/import", body),
   plan: (machineId?: string): Promise<PlanResult> => post("/api/plan", machineId ? { machineId } : {}),
+  effective: (machineId?: string): Promise<EffectiveConfig> => get(`/api/effective${query("machineId", machineId)}`),
   validateMcp(value: unknown): McpConfig { return Schema.decodeUnknownSync(McpConfigSchema, { onExcessProperty: "error" })(value); },
   apply: (expectedPlanDigest: string, options: { machineId?: string; force?: boolean } = {}): Promise<ApplicationRecord> => post("/api/apply", { ...options, expectedPlanDigest }),
   history: (machineId?: string): Promise<{ applications: readonly ApplicationRecord[] }> => get(`/api/history${query("machineId", machineId)}`),
   rollback: (applicationId: string, machineId?: string): Promise<unknown> => post("/api/rollback", { applicationId, ...(machineId ? { machineId } : {}) }),
   discover: (): Promise<DiscoveryResult> => post("/api/discover"),
-  adopt: (items: readonly { id: string; kind: "skill" | "mcp"; harness: AdapterId; targetId?: string; scope: ScopeId }[]): Promise<unknown> => post("/api/adopt", { items }),
-  doctor: (machineId?: string): Promise<{ diagnostics: readonly Diagnostic[] }> => get(`/api/doctor${query("machineId", machineId)}`),
-  verify: (machineId?: string): Promise<{ ok: boolean; diagnostics: readonly Diagnostic[] }> => post("/api/verify", machineId ? { machineId } : {}),
+  adopt: (items: readonly { id: string; kind: "skill" | "mcp"; harness: AdapterId; targetId?: string; scope: ScopeId }[]): Promise<AdoptionResult> => post("/api/adopt", { items }),
+  doctor: (machineId?: string): Promise<{ diagnostics: readonly Diagnostic[]; proxy?: { running: boolean; port?: number } }> => get(`/api/doctor${query("machineId", machineId)}`),
+  verify: (machineId?: string): Promise<{ ok: boolean; checked: number; diagnostics: readonly Diagnostic[]; results: readonly { targetId: string; status: "verified" | "failed" | "skipped"; message: string }[] }> => post("/api/verify", machineId ? { machineId } : {}),
+  targets: {
+    refresh: (): Promise<{ added: readonly TargetMapping[] }> => post("/api/targets/refresh"),
+    remap: (targetId: string, paths: { config?: string; skills?: string }, expectedMapping: Pick<TargetMapping, "config" | "skills" | "adapter">): Promise<{ targetId: string; remapped: true }> => put(`/api/targets/${segment(targetId)}`, { ...paths, expectedMapping }),
+  },
+  machines: {
+    addScope: (id: string, displayName: string, expectedRevision: string): Promise<{ revision: string }> => post("/api/machines", { id, displayName, expectedRevision }),
+    renameScope: (id: string, displayName: string, expectedRevision: string): Promise<{ revision: string }> => put(`/api/machines/${segment(id)}/name`, { displayName, expectedRevision }),
+  },
   vault: {
     status: (): Promise<VaultStatus> => get("/api/vault/status"),
     setSecret: (name: string, value: string): Promise<{ name: string }> => post("/api/vault/secrets", { name, value }),
@@ -93,7 +110,8 @@ export const api = {
     authenticateMcp: (id: string): Promise<{ mode: "oauth" | "native-fallback"; url?: string; instructions?: string }> => post(`/api/auth/mcp/${segment(id)}`),
   },
   hub: {
-    invite: (machineId: string): Promise<unknown> => post("/api/hub/invites", { machineId }),
+    invite: (machineId: string): Promise<{ token: string; expiresAt: string; hubUrl: string }> => post("/api/hub/invites", { machineId, preventExisting: true }),
+    renamePeer: (machineId: string, displayName: string, expectedName: string): Promise<{ machineId: string; displayName: string }> => put(`/api/hub/peers/${segment(machineId)}/name`, { displayName, expectedName }),
     revoke: (machineId: string): Promise<void> => post(`/api/hub/peers/${segment(machineId)}/revoke`),
   },
   events(onEvent: (event: MessageEvent<string>) => void, onError?: (event: Event) => void): EventSource {

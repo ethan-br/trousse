@@ -39,9 +39,9 @@ trousse --version
 
 ### Web UI options
 
-`trousse ui --open` creates `~/.trousse/store` and `~/.trousse/state` if they are missing, then opens the UI at `http://127.0.0.1:3141`.
+`trousse ui --open` initializes the local workspace if needed, prints its URL, and opens that URL in your browser. The default URL is `http://127.0.0.1:3141`.
 
-The UI listens on `127.0.0.1` only. `--port` changes the port (default `3141`). `--host` accepts only `127.0.0.1`.
+The UI listens on `127.0.0.1` only. Use `--port 0` to let the operating system select a free port, or `--port PORT` to select one yourself. You can omit `--open` and open the printed URL yourself. `--host` accepts only `127.0.0.1`.
 
 ## CLI workflow
 
@@ -53,9 +53,9 @@ trousse discover
 trousse adopt example-mcp
 ```
 
-`init` creates the store and records discovered harnesses in `machine.json`. Running it again is safe: the existing store stays, and harnesses that were not recorded yet are merged in. `discover` scans this machine and prints each harness's config and skills paths. It does not print skill or MCP ids. MCP ids come from the harness config files, and skill ids are the directory names under each printed skills path (or pick items with **Discover & adopt** in the Web UI).
+`init` creates the store and records discovered harnesses in `machine.json`. Running it again is safe: the existing store stays, and harnesses that were not recorded yet are merged in. `discover` scans this machine's config and skills paths and the supported native CLIs on `PATH`. An installed CLI is listed even when it has no user config yet, using its default config and skills paths. It does not print skill or MCP ids. MCP ids come from the harness config files, and skill ids are the directory names under each printed skills path (or pick items with **Discover & adopt** in the Web UI).
 
-Grok Build reads `config.toml` and `skills/` from `$GROK_HOME`, which defaults to `~/.grok`. Trousse also checks T3 Code's `~/.t3/userdata/settings.json` (or `$T3CODE_HOME/userdata/settings.json`) for Grok provider instances. This includes legacy Cursor-driver instances labeled “Grok Build.” Trousse uses a configured non-secret `GROK_HOME` for discovery and the instance's configured binary path when running `verify`. Standalone Cursor retains its own target at `~/.cursor/mcp.json` and `~/.cursor/skills`. Opening the local UI adds any newly discovered Grok profile to the saved machine targets.
+Grok Build reads `config.toml` and `skills/` from `$GROK_HOME`, which defaults to `~/.grok`. Trousse also checks T3 Code's `~/.t3/userdata/settings.json` (or `$T3CODE_HOME/userdata/settings.json`) for Grok provider instances. This includes legacy Cursor-driver instances labeled “Grok Build.” Trousse uses a configured non-secret `GROK_HOME` for discovery and the instance's configured binary path when running `verify`. Standalone Cursor retains its own target at `~/.cursor/mcp.json` and `~/.cursor/skills`. Use **Refresh detected targets** in the local UI or run `trousse init` to add a discovered Grok profile to an existing machine configuration.
 
 `adopt` copies the ids you name into the store. `trousse adopt` with no ids adopts nothing. Pass every id you want, for example `trousse adopt example-mcp other-skill`. `--shared` writes the shared layer instead of this machine only.
 
@@ -80,7 +80,7 @@ trousse doctor
 trousse verify
 ```
 
-`doctor` reports store and harness problems. `verify` checks the supported native harness CLIs, skips Antigravity and any CLI that is missing, and exits non-zero when a check fails.
+`doctor` reports store problems and checks installed harness paths and configuration, including custom paths saved in `machine.json`. `verify` checks installed native harness CLIs, skips Antigravity and unsupported custom paths, and exits non-zero when a check fails. Missing native CLIs do not produce skipped results.
 
 Scripts that must apply one exact plan can read `planDigest` from `trousse plan --json` and run `trousse apply --digest PLAN_DIGEST`. That apply refuses if the plan changed. `--force` applies when the plan lists conflicts.
 
@@ -231,7 +231,7 @@ A joined machine keeps a local cache of the store and reconnects through `trouss
 | `version`, `--version`, `-v`, `-V` | Print the version and exit |
 | `--help`, `-h`, `help` | Print usage (`--help` / `-h` also work on any subcommand) |
 | `init` | Create the store and merge newly discovered harnesses into `machine.json` |
-| `discover` | Scan harnesses on this machine |
+| `discover` | Scan user config paths and supported native CLIs on this machine |
 | `adopt ID [ID...]` | Copy those skills and MCPs into the store. No ids adopts nothing. `--shared` writes the shared layer |
 | `remap TARGET` | Point a harness at another config or skills directory (`--config`, `--skills`) |
 | `effective` | Print the merged shared and machine configuration |
@@ -239,7 +239,7 @@ A joined machine keeps a local cache of the store and reconnects through `trouss
 | `apply` | Write the plan. `--digest PLAN_DIGEST` requires that digest. `--force` applies conflicts |
 | `rollback APPLICATION_ID` | Undo one apply. The id is in the `apply` output |
 | `doctor` | Report store and harness problems |
-| `verify` | Check supported native harness CLIs. Skips Antigravity and any missing or unsupported CLI. Exit status is 1 when a check fails |
+| `verify` | Check installed native harness CLIs. Skips Antigravity and unsupported custom paths. Exit status is 1 when a check fails |
 | `export FILE` | Write a `.trousse` bundle. `--include-machines=false` keeps only `shared/` |
 | `import FILE` | Restore a bundle. `--overwrite` replaces existing files |
 | `ui` | Local Web UI on `127.0.0.1:3141` (`--port`, `--open`). `--host` must be `127.0.0.1` |
@@ -270,7 +270,7 @@ Shared flags, on the commands that read a store:
 | `--machine ID` | `default` | `init`, `adopt`, `remap`, `effective`, `plan`, `apply`, `status`, `rollback`, `doctor`, `verify`, `ui`, `daemon`, `auth`, `exec`, `serve`, `join` |
 | `--config-dir PATH` | `$HOME` or `%USERPROFILE%` | `init`, `discover`, `adopt`, `ui` |
 
-`ui` reads `--config-dir` while auto-initializing a missing store. `auth`, `exec`, and `vault` accept `--config-dir` and ignore it. `discover` scans with `--config-dir`; `--store` and `--state-dir` do not change that scan. `remap` also accepts `--config` and `--skills`. `hub` accepts `--store`, `--state-dir`, `--machine`, and `--config-dir`, but it does not use them. It reads `--db`, `--hub-url`, and `--allow-insecure-remote`.
+`ui` reads `--config-dir` when initializing a missing store and refreshing target paths. `auth`, `exec`, and `vault` accept `--config-dir` and ignore it. `discover` scans with `--config-dir`; `--store` and `--state-dir` do not change that scan. `remap` also accepts `--config` and `--skills`. `hub` accepts `--store`, `--state-dir`, `--machine`, and `--config-dir`, but it does not use them. It reads `--db`, `--hub-url`, and `--allow-insecure-remote`.
 
 `serve` also accepts `--port`, `--host` (default `0.0.0.0`), `--db` (default `~/.trousse/hub.sqlite`), `--passphrase-env`, `--trust-localhost`, `--public-origin`, `--public-url`, and `--trust-proxy`.
 
@@ -302,3 +302,24 @@ bun run build:binary
 ```
 
 `bun run build:binary` embeds the built UI, compiles `dist/trousse`, and automatically restores the source stub when it finishes. `bun run scripts/embed-web.ts --reset` restores the stub manually if you ran `bun run embed:web` directly.
+
+## Web UI workflow equivalents
+
+| CLI workflow | Web UI |
+| --- | --- |
+| `init`, `discover`, `adopt [ID…] --shared` | The local launcher initializes a missing workspace. **Operations → Target paths** refreshes the saved target list and keeps existing mappings. **Discover and adopt** lets you select items and choose the shared or machine scope. |
+| `remap TARGET --config PATH --skills PATH` | In the local workbench, open **Operations → Target paths → Remap**. Review and confirm the absolute paths before saving. A stale mapping must be reviewed again. |
+| `effective --machine ID` | Select a machine and open **Operations → Effective config** to inspect the resolved skills, MCPs, adapter settings, and which layer supplied them. The browser response redacts recognized credentials. |
+| `plan`, `status`, `apply --digest DIGEST --force` | **Review & apply** shows the pending changes, warnings, conflicts, and digest. Confirm the reviewed plan. A conflicting plan requires a separate force confirmation, and the engine checks the reviewed digest again under its state lock. |
+| `rollback APPLICATION_ID` | In **Review & apply → Application history**, select an application and confirm rollback. The history includes interrupted operations that can be recovered. The engine refuses to overwrite later changes. The CLI has no force rollback option. |
+| `doctor`, `verify` | **Doctor** reports diagnostics and local proxy status. **Run native verify** in the local workbench reports verified, failed, and skipped targets. Hub owners can select a peer for Doctor diagnostics. |
+| `export FILE --include-machines=false`, `import FILE --overwrite` | **Export** includes machine scopes by default. Clear the checkbox for a shared-only bundle. **Import** accepts a file and requires confirmation before replacing existing paths. |
+| `vault status\|list\|set\|delete`, `auth MCP --adapter ID` | **Vault & auth** manages secret names and values and starts OAuth, including adapter-specific entries. Use `vault key` at the terminal for recovery key export. |
+| `hub invite [MACHINE]`, `hub peers`, `hub revoke MACHINE` | Use **Peers** in the running Hub UI. Direct SQLite access via `--db` and scripted remote administration via `--hub-url` remain CLI workflows. |
+| `join` and its label, token source, and transport flags | A running Hub issues invites in **Peers**. Use `join` on the joining machine to provide the token through stdin or the environment and establish the peer connection. |
+| `ui --open --host --port`, `serve` and its listener, database, and proxy flags | Launcher and server settings must be supplied before a browser can connect. `--store`, `--state-dir`, `--machine`, and `--config-dir` select the relevant paths and identity at launch. |
+| `daemon start\|stop\|status\|install\|uninstall --port --dry-run` | **Doctor** shows whether the local MCP proxy is running. Use the terminal for lifecycle actions and inspecting the generated service manifest. |
+| `exec MCP --adapter ID --trousse-managed` | Configure MCPs in the workbench and apply them to harnesses. Stdio execution takes place in the harness or in a terminal, and Trousse generates its managed wiring. |
+| `--json`, `help`, `--help`, `-h`, `version`, `--version`, `-v`, `-V` | Use the CLI for scripting output, command syntax, the version of the executable, and shell exit status. The UI displays operation results and errors in the active view. |
+
+Use the local workbench on the machine that owns target paths for refresh, remap, and native verification. To use reviewed force apply and application history from the Hub, update the peer's daemon to a release that supports those operations.

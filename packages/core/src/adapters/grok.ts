@@ -28,11 +28,14 @@ export const grokTarget = (id: string, home: string, paths: typeof path = path):
 const settingsString = (value: unknown): string | undefined =>
   typeof value === "string" ? value.trim() || undefined : undefined;
 
-export const grokPathIdentity = async (file: string): Promise<string> => {
-  const homeDir = process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
-  const absolute = path.resolve(expandHome(file, homeDir, path));
-  const canonical = await canonicalizePath(absolute).catch(() => absolute);
-  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+export const grokPathIdentity = async (
+  file: string,
+  homeDir = process.env.HOME ?? process.env.USERPROFILE ?? os.homedir(),
+  paths: typeof path = path,
+): Promise<string> => {
+  const absolute = paths.resolve(expandHome(file, homeDir, paths));
+  const canonical = paths === path ? await canonicalizePath(absolute).catch(() => absolute) : absolute;
+  return paths === path.win32 ? canonical.toLowerCase() : canonical;
 };
 
 async function readT3GrokProfiles(home: string, env: NodeJS.ProcessEnv, paths: typeof path) {
@@ -69,12 +72,12 @@ async function readT3GrokProfiles(home: string, env: NodeJS.ProcessEnv, paths: t
 
 export const findGrokTargets = async (home: string, env: NodeJS.ProcessEnv, paths: typeof path): Promise<AdapterTarget[]> => {
   const profiles = await readT3GrokProfiles(home, env, paths);
-  const defaultHome = await grokPathIdentity(resolveGrokHome(home, {}, paths));
+  const defaultHome = await grokPathIdentity(resolveGrokHome(home, {}, paths), home, paths);
   const roots = [resolveGrokHome(home, env, paths), ...profiles.map((profile) => profile.home)];
   const seen = new Set<string>();
   const targets: AdapterTarget[] = [];
   for (const root of roots) {
-    const identity = await grokPathIdentity(root);
+    const identity = await grokPathIdentity(root, home, paths);
     if (seen.has(identity)) continue;
     seen.add(identity);
     const id = identity === defaultHome ? "grok" : `grok-${createHash("sha256").update(identity).digest("hex").slice(0, 16)}`;

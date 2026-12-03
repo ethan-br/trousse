@@ -38,7 +38,7 @@ const parseArgs = (argv: readonly string[]): Args => {
       options[key] = inline === undefined ? true : inline === "true";
     } else {
       const next = inline ?? argv[++i];
-      if (next === undefined || next.startsWith("--")) throw new CliArgumentError(`missing value for --${key}`);
+      if (next === undefined || (inline === undefined && next.startsWith("--"))) throw new CliArgumentError(`missing value for --${key}`);
       options[key] = next;
     }
   }
@@ -57,15 +57,16 @@ const print = (args: Args, result: unknown): void => {
 };
 
 const context = async (args: Args): Promise<EngineContext> => {
-  const home = process.env["HOME"] ?? process.env["USERPROFILE"] ?? process.cwd();
+  const home = homeDir();
   const storeRoot = path.resolve(value(args, "store", path.join(home, ".trousse", "store")));
   const stateDir = path.resolve(value(args, "state-dir", path.join(home, ".trousse", "state")));
   const machineId = value(args, "machine", "default");
   if (!ID_PATTERN.test(machineId)) throw new CliArgumentError("invalid machine id");
-  const configDir = path.resolve(value(args, "config-dir", home));
+  const configDir = path.resolve(value(args, "config-dir", nativeHomeDir()));
+  const machineHome = typeof args.options["config-dir"] === "string" || ["init", "discover", "adopt"].includes(args.command) ? configDir : undefined;
   const machineFile = path.join(stateDir, "machine.json");
   const discovered = async () => (await discoverTargets({ homeDir: configDir })).map((target) => ({ ...target, config: target.config }));
-  if (args.command === "discover") return { storeRoot, stateDir, machineId, targets: await discovered(), machineConfigPath: machineFile };
+  if (args.command === "discover") return { storeRoot, stateDir, machineId, homeDir: machineHome, targets: await discovered(), machineConfigPath: machineFile };
   await (await containRoot(stateDir)).assertContained(machineFile);
   let machineExists = false;
   try {
@@ -75,20 +76,19 @@ const context = async (args: Args): Promise<EngineContext> => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   const targets = args.command === "init" || !machineExists ? await discovered() : undefined;
-  return { storeRoot, stateDir, machineId, targets, machineConfigPath: machineFile };
+  return { storeRoot, stateDir, machineId, homeDir: machineHome, targets, machineConfigPath: machineFile };
 };
 
 const newTargetMappings = async (
   saved: MachineLocalConfig["targets"],
   discovered: readonly AdapterTarget[],
-  refreshOnly?: AdapterId,
 ): Promise<MachineLocalConfig["targets"]> => {
   const additions: Record<string, MachineLocalConfig["targets"][string]> = {};
   const grokConfigs = new Set(await Promise.all(Object.values(saved)
     .filter((target) => target.adapter === "grok")
     .map((target) => grokPathIdentity(target.config))));
   for (const target of discovered) {
-    if (!target.adapter || (refreshOnly && target.adapter !== refreshOnly) || Object.hasOwn(saved, target.id)) continue;
+    if (!target.adapter || Object.hasOwn(saved, target.id)) continue;
     if (target.adapter === "grok") {
       const identity = await grokPathIdentity(target.config);
       if (grokConfigs.has(identity)) continue;
@@ -99,7 +99,7 @@ const newTargetMappings = async (
   return additions;
 };
 
-const init = async (ctx: EngineContext, configDir: string, refreshOnly?: AdapterId): Promise<unknown> => {
+const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => {
   const storeGuard = await containRoot(ctx.storeRoot);
   const stateGuard = await containRoot(ctx.stateDir);
   for (const target of [path.join(ctx.storeRoot, "shared", "skills"), path.join(ctx.storeRoot, "machines", ctx.machineId, "skills"), path.join(ctx.storeRoot, "shared", "config.json"), path.join(ctx.storeRoot, "machines", ctx.machineId, "config.json"), path.join(ctx.storeRoot, "trousse.json")]) await storeGuard.assertContained(target);
@@ -166,7 +166,7 @@ const init = async (ctx: EngineContext, configDir: string, refreshOnly?: Adapter
     if (machineMissing) await atomicWriteFile(machinePath, canonicalJsonString(machine), 0o600);
     else if (existingMachine) {
       const discovered = await discoverTargets({ homeDir: configDir });
-      const additions = await newTargetMappings(existingMachine.targets, discovered, refreshOnly);
+      const additions = await newTargetMappings(existingMachine.targets, discovered);
       const nextTargets = { ...existingMachine.targets, ...additions };
       if (Object.keys(additions).length > 0) {
         const merged = { ...existingMachine, targets: nextTargets };
@@ -180,6 +180,7 @@ const init = async (ctx: EngineContext, configDir: string, refreshOnly?: Adapter
 };
 
 const homeDir = (): string => process.env.HOME ?? process.env.USERPROFILE ?? process.cwd();
+const nativeHomeDir = (): string => process.platform === "win32" ? process.env.USERPROFILE ?? homeDir() : homeDir();
 const defaults = (args: Args) => ({
   storeRoot: path.resolve(value(args, "store", path.join(homeDir(), ".trousse", "store"))),
   stateDir: path.resolve(value(args, "state-dir", path.join(homeDir(), ".trousse", "state"))),
@@ -228,6 +229,7 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
   const port = Number(value(args, "port", args.command === "ui" ? "3141" : "0"));
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new CliArgumentError("--port must be an integer from 0 to 65535");
   if (args.command === "ui") {
+    const configDir = path.resolve(value(args, "config-dir", nativeHomeDir()));
     const machinePath = path.join(stateDir, "machine.json");
     await (await containRoot(stateDir)).assertContained(machinePath);
     const legacyCredentials = await readJsonIfPresent(path.join(stateDir, "hub-credentials.json")) as { machineId?: string } | undefined;
@@ -245,18 +247,11 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     let metadataExists = false;
     try { decodeStoreMeta(JSON.parse(await fs.readFile(metadataPath, "utf8")) as unknown); metadataExists = true; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    const configDir = path.resolve(value(args, "config-dir", homeDir()));
-    const uiArgs: Args = { ...args, options: { ...args.options, store: storeRoot, machine: machineId, "state-dir": stateDir } };
-    if (!metadataExists || !savedMachineConfig) {
+    if (!metadataExists || savedRaw === undefined) {
+      const uiArgs: Args = { ...args, options: { ...args.options, store: storeRoot, machine: machineId, "state-dir": stateDir } };
       await init(await context(uiArgs), configDir);
-    } else {
-      const discovered = await discoverTargets({ homeDir: configDir });
-      const additions = await newTargetMappings(savedMachineConfig.targets, discovered, "grok");
-      if (Object.keys(additions).length > 0) {
-        await init(await context(uiArgs), configDir, "grok");
-      }
     }
-    const server = await startLocalUiServer({ storeRoot, stateDir, machineId, port });
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId, ...(typeof args.options["config-dir"] === "string" ? { homeDir: configDir } : {}), port });
     const url = `http://127.0.0.1:${server.port}`; process.stdout.write(`${url}\n`); if (args.options.open) await browserOpen(url);
     await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await server.stop(true); return true;
   }
@@ -368,7 +363,7 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
       sessionToken: request => hubContext?.sessionToken(request),
       sessionValid: token => hubContext?.sessionValid(token) ?? false,
     };
-    const uiHandler = createUiHandler({ storeRoot, stateDir, machineId, mode: "hub", hostname: host, publicOrigin, hub: hubProxy });
+    const uiHandler = createUiHandler({ storeRoot, stateDir, machineId, mode: "hub", hostname: host, publicOrigin, ...(typeof args.options["config-dir"] === "string" ? { homeDir: path.resolve(args.options["config-dir"]) } : {}), hub: hubProxy });
     await recoverPendingUiTransactions(stateDir, storeRoot);
     const hub = await startHubServer({ storeRoot, dbPath, hostname: host, port: port || 0, ownerPassphrase: passphrase, trustLocalhost: args.options["trust-localhost"] === true, publicOrigin, publicUrl: value(args, "public-url", "") || undefined, trustProxy: args.options["trust-proxy"] === true, fallbackHandler: (request, ctx) => { hubContext = ctx; return uiHandler(request); } });
     print(args, { url: `http://${host}:${hub.server.port}`, dbPath }); await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); hub.close(); return true;
@@ -387,11 +382,11 @@ const printVersion = (args: Args): void => {
 const run = async (args: Args): Promise<void> => {
   if (args.command === "help" || args.options["help"] === true) { print(args, helpText.trimEnd()); return; }
   if (args.command === "version" || args.options["version"] === true) { printVersion(args); return; }
-  if (args.command === "discover") { print(args, await discoverTargets({ homeDir: path.resolve(value(args, "config-dir", homeDir())) })); return; }
+  if (args.command === "discover") { print(args, await discoverTargets({ homeDir: path.resolve(value(args, "config-dir", nativeHomeDir())) })); return; }
   if (await runIntegrated(args)) return;
   const ctx = await context(args);
   switch (args.command) {
-    case "init": print(args, await init(ctx, path.resolve(value(args, "config-dir", homeDir())))); return;
+    case "init": print(args, await init(ctx, path.resolve(value(args, "config-dir", nativeHomeDir())))); return;
     case "discover": print(args, ctx.targets ?? []); return;
     case "adopt": print(args, await adoptItems(ctx, { ids: args.positional, scope: args.options["shared"] ? "shared" : "machine" })); return;
     case "remap": {

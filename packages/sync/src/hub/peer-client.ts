@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import { Effect } from "effect";
 import { atomicWriteFile, computeStoreRevision, containRoot, isPortableRelativePath, MachineId } from "@trousse/core";
 import { type SyncBackendShape, decodeSnapshot } from "../backend";
-import { decodeHubMessage } from "./protocol";
+import { type PeerRpcMethod, decodeHubMessage } from "./protocol";
 import { withVaultLock } from "@trousse/proxy";
 
 export interface JoinHubOptions { readonly hubUrl: string; readonly inviteToken: string; readonly machineId: MachineId; readonly label?: string; }
@@ -41,7 +41,7 @@ export const joinHub = async (options: JoinHubOptions): Promise<HubCredentials> 
 export interface HubPeerClientOptions extends HubCredentials {
   readonly cachePath: string;
   readonly heartbeatMs?: number;
-  readonly onRpc?: Partial<Record<"plan" | "apply" | "rollback" | "doctor", (input: unknown) => Promise<unknown>>>;
+  readonly onRpc?: Partial<Record<PeerRpcMethod, (input: unknown) => Promise<unknown>>>;
   readonly onStoreUpdated?: (revision: string) => void;
 }
 export class HubPeerClient {
@@ -245,6 +245,11 @@ export class HubPeerClient {
         } catch (error) {
           const tagged = error as { code?: string; _tag?: string; message?: string };
           if (tagged?.message === "peer not ready") return;
+          if (tagged?.code === "interrupted_application") {
+            // Keep the existing conflict prefix for older Hubs.
+            socket.send(JSON.stringify({ type: "rpc_result", requestId: message.requestId, ok: false, error: "stale_plan: interrupted_application" }));
+            return;
+          }
           const code = tagged?.code === "invalid_input" ? "invalid_input" : tagged?._tag === "ConflictError" || (tagged?.message ?? "").toLowerCase().includes("plan changed") ? "stale_plan" : "peer_error";
           socket.send(JSON.stringify({ type: "rpc_result", requestId: message.requestId, ok: false, error: `${code}: remote operation failed` }));
         }

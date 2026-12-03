@@ -36,11 +36,17 @@ export class HubDatabase {
       CREATE TABLE IF NOT EXISTS owner_auth (id INTEGER PRIMARY KEY CHECK(id = 1), salt TEXT NOT NULL, hash TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS hub_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS web_sessions (token_hash TEXT PRIMARY KEY, csrf_hash TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS invite_tokens (token_hash TEXT PRIMARY KEY, machine_id TEXT, expires_at TEXT NOT NULL, used_at TEXT, revoked_at TEXT);
+      CREATE TABLE IF NOT EXISTS invite_tokens (token_hash TEXT PRIMARY KEY, machine_id TEXT, expires_at TEXT NOT NULL, used_at TEXT, revoked_at TEXT, allow_existing INTEGER NOT NULL DEFAULT 1);
       CREATE TABLE IF NOT EXISTS peers (machine_id TEXT PRIMARY KEY, label TEXT NOT NULL, token_hash TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT, last_seen_at TEXT, applied_revision TEXT, drift_summary_json TEXT, online INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS revisions (id INTEGER PRIMARY KEY AUTOINCREMENT, revision TEXT NOT NULL, actor TEXT NOT NULL, summary TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS oauth_leases (mcp_id TEXT PRIMARY KEY, lease_token TEXT NOT NULL, holder_machine_id TEXT NOT NULL, expires_at TEXT NOT NULL);
     `);
+    this.db.transaction(() => {
+      const inviteColumns = this.db.query("PRAGMA table_info(invite_tokens)").all() as { name: string }[];
+      if (!inviteColumns.some(column => column.name === "allow_existing")) {
+        this.db.exec("ALTER TABLE invite_tokens ADD COLUMN allow_existing INTEGER NOT NULL DEFAULT 1");
+      }
+    }).immediate();
     this.db.query("INSERT OR IGNORE INTO hub_meta(key,value) VALUES('server_secret',?)").run(randomBytes(32).toString("hex"));
   }
 
@@ -91,17 +97,18 @@ export class HubDatabase {
 
   deleteSession(sessionToken: string): void { this.db.query("DELETE FROM web_sessions WHERE token_hash=?").run(sha256(sessionToken)); }
 
-  createInvite(machineId: string | null = null, ttlMs = 10 * 60 * 1000): { token: string; expiresAt: string } {
+  createInvite(machineId: string | null = null, ttlMs = 10 * 60 * 1000, options: { readonly allowExisting?: boolean } = {}): { token: string; expiresAt: string } {
     const invite = token(24); const expiresAt = new Date(this.now() + ttlMs).toISOString();
-    this.db.query("INSERT INTO invite_tokens(token_hash,machine_id,expires_at) VALUES(?,?,?)").run(sha256(invite), machineId, expiresAt);
+    this.db.query("INSERT INTO invite_tokens(token_hash,machine_id,expires_at,allow_existing) VALUES(?,?,?,?)").run(sha256(invite), machineId, expiresAt, Number(options.allowExisting !== false));
     return { token: invite, expiresAt };
   }
 
   consumeInvite(invite: string, machineId: string, label = machineId): { machineId: string; bearerToken: string } | null {
     const now = new Date(this.now()).toISOString(); const bearerToken = token();
     return this.db.transaction(() => {
-      const row = this.db.query("UPDATE invite_tokens SET used_at=? WHERE token_hash=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>? AND (machine_id IS NULL OR machine_id=?) RETURNING machine_id").get(now, sha256(invite), now, machineId) as { machine_id: string | null } | null;
+      const row = this.db.query("UPDATE invite_tokens SET used_at=? WHERE token_hash=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>? AND (machine_id IS NULL OR machine_id=?) RETURNING allow_existing").get(now, sha256(invite), now, machineId) as { allow_existing: number } | null;
       if (row === null) return null;
+      if (row.allow_existing === 0 && this.db.query("SELECT 1 FROM peers WHERE machine_id=? AND revoked_at IS NULL").get(machineId)) return null;
       this.db.query("INSERT INTO peers(machine_id,label,token_hash,created_at) VALUES(?,?,?,?) ON CONFLICT(machine_id) DO UPDATE SET label=excluded.label,token_hash=excluded.token_hash,created_at=excluded.created_at,revoked_at=NULL,online=0").run(machineId, label.slice(0, 128), sha256(bearerToken), now);
       return { machineId, bearerToken };
     })();
@@ -114,6 +121,9 @@ export class HubDatabase {
 
   peer(machineId: string): HubPeer | null { return this.db.query("SELECT machine_id,label,created_at,revoked_at,last_seen_at,applied_revision,drift_summary_json,online FROM peers WHERE machine_id=?").get(machineId) as HubPeer | null; }
   listPeers(): readonly HubPeer[] { return this.db.query("SELECT machine_id,label,created_at,revoked_at,last_seen_at,applied_revision,drift_summary_json,online FROM peers ORDER BY machine_id").all() as HubPeer[]; }
+  renamePeer(machineId: string, label: string, expectedLabel: string): boolean {
+    return this.db.query("UPDATE peers SET label=? WHERE machine_id=? AND revoked_at IS NULL AND label=? RETURNING machine_id").get(label, machineId, expectedLabel) !== null;
+  }
   setPeerState(machineId: string, state: { online?: boolean; appliedRevision?: string; driftSummary?: unknown }): void {
     this.db.query("UPDATE peers SET online=COALESCE(?,online),last_seen_at=COALESCE(?,last_seen_at),applied_revision=COALESCE(?,applied_revision),drift_summary_json=COALESCE(?,drift_summary_json) WHERE machine_id=?").run(
       state.online === undefined ? null : Number(state.online), state.online ? new Date().toISOString() : null,

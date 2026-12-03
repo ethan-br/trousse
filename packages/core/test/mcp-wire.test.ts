@@ -141,6 +141,7 @@ describe("plan apply rollback wiring", () => {
     await withTempDir(async (directory) => {
       const codex = codexTarget(directory);
       const antigravity = antigravityTarget(directory);
+      await fs.mkdir(antigravity.skills, { recursive: true });
       const ctx = await contextFor(directory, {
         proxied: { url: "https://mcp.example/mcp", oauth: { mode: "proxy" }, targets: ["codex"] },
         keyed: { url: "https://keys.example/mcp", header_refs: { "x-api-key": "API_TOKEN" }, targets: ["codex"] },
@@ -225,6 +226,7 @@ describe("plan apply rollback wiring", () => {
   test("still warns when an adapter cannot interpolate literal environment placeholders", async () => {
     await withTempDir(async (directory) => {
       const target = antigravityTarget(directory);
+      await fs.mkdir(target.skills, { recursive: true });
       const ctx = await contextFor(directory, {
         demo: { command: "tool", env: { MODE: "${HOME}" }, targets: ["antigravity"] },
       }, [target]);

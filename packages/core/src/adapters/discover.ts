@@ -4,6 +4,7 @@ import { ADAPTER_IDS, type AdapterId } from "../schema";
 import { ADAPTER_REGISTRY } from "./index";
 import { findT3AntigravityTargets } from "./antigravity";
 import { findGrokTargets } from "./grok";
+import { detectInstalledAdapters } from "./installed";
 import type { AdapterTarget, NativeEntry } from "./types";
 import { containRoot } from "../storage";
 
@@ -11,6 +12,8 @@ export interface DiscoverOptions {
   readonly homeDir?: string;
   readonly platform?: NodeJS.Platform;
   readonly env?: NodeJS.ProcessEnv;
+  readonly sourcesOnly?: boolean;
+  readonly installedAdapters?: ReadonlySet<AdapterId>;
 }
 
 const pathFor = (platform: NodeJS.Platform): typeof path => platform === "win32" ? path.win32 : path.posix;
@@ -29,7 +32,7 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const paths = pathFor(platform);
-  const home = options.homeDir ?? env[platform === "win32" ? "USERPROFILE" : "HOME"] ?? "";
+  const home = options.homeDir ?? env[platform === "win32" ? "USERPROFILE" : "HOME"] ?? env[platform === "win32" ? "HOME" : "USERPROFILE"] ?? "";
   if (!home) return [];
   const result: AdapterTarget[] = [];
   for (const id of ADAPTER_IDS) {
@@ -43,13 +46,27 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
   const existing: AdapterTarget[] = [];
   for (const target of candidates) {
     let present = false;
-    for (const candidate of [target.config, target.skills]) {
-      try { await fs.access(candidate); present = true; break; } catch { /* Not installed here. */ }
+    try { present = (await fs.stat(target.config)).isFile(); } catch { /* Not installed here. */ }
+    if (!present) {
+      try { present = (await fs.stat(target.skills)).isDirectory(); } catch { /* Not installed here. */ }
     }
     if (present) existing.push(target);
   }
+  if (options.sourcesOnly) return existing;
+  const installed = options.installedAdapters ?? await detectInstalledAdapters({ env, platform });
+  for (const id of installed) {
+    if (existing.some((target) => target.adapter === id || target.id === id)) continue;
+    const target = candidates.find((candidate) => candidate.adapter === id);
+    if (target) existing.push(target);
+  }
   return existing;
 };
+
+export const isProviderDefaultMcp = (
+  adapterId: AdapterId,
+  entry: NativeEntry,
+  targetId: string = adapterId,
+): boolean => ADAPTER_REGISTRY[adapterId].isDefaultMcp?.(entry.id, entry.value, targetId) ?? false;
 
 export interface ShadowMcp {
   readonly targetId: string;
@@ -79,6 +96,7 @@ export const detectShadowMcps = async (
       } catch { entries = []; }
     }
     for (const entry of entries) {
+      if (isProviderDefaultMcp(adapterId, entry, target.id)) continue;
       const targetIds = owners.get(entry.id) ?? [];
       targetIds.push(target.id);
       owners.set(entry.id, targetIds);
