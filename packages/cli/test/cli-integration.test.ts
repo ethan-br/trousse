@@ -27,15 +27,31 @@ describe("integrated CLI commands", () => {
   }, 30_000);
 
   test("joins a Hub using the invite token and persists only the peer credentials", async () => {
-    const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-join-")); const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-join-"));
+    const folderStore = path.join(home, ".trousse", "store"); const stateDir = path.join(home, ".trousse", "state");
+    await mkdir(path.join(folderStore, "shared"), { recursive: true }); await mkdir(path.join(folderStore, "machines", "old-box"), { recursive: true }); await mkdir(stateDir, { recursive: true });
+    const folderManifest = '{"skills":{"original":{"enabled":true}}}';
+    await writeFile(path.join(folderStore, "shared", "config.json"), folderManifest); await writeFile(path.join(folderStore, "machines", "old-box", "config.json"), folderManifest);
+    await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "old-box", sync: { mode: "folder", storePath: folderStore }, targets: {} }));
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
       if (new URL(request.url).pathname !== "/api/hub/join") return new Response("no", { status: 404 });
+      const body = await request.json() as { inviteToken: string; machineId: string; label?: string };
+      expect(body.inviteToken).toBe("invite-value"); expect(body.machineId).toBe("joined"); expect(body.label).toBe("Work laptop");
       return Response.json({ hubUrl: "http://127.0.0.1", machineId: "joined", token: "peer-secret-token" });
     } });
     try {
-      const result = await run(home, ["join", `http://127.0.0.1:${server.port}`, "--token-env", "TROUSSE_JOIN_TOKEN", "--machine", "joined"], undefined, undefined, { TROUSSE_JOIN_TOKEN: "invite-value" });
+      const result = await run(home, ["join", `http://127.0.0.1:${server.port}`, "--token-env", "TROUSSE_JOIN_TOKEN", "--machine", "joined", "--label", "Work laptop"], undefined, undefined, { TROUSSE_JOIN_TOKEN: "invite-value" });
       expect(result.exitCode).toBe(0); expect(result.stdout).toContain("joined"); expect(result.stdout).not.toContain("peer-secret-token");
       const legacy = await run(home, ["join", `http://127.0.0.1:${server.port}`, "--token", "invite-value", "--machine", "joined"]); expect(legacy.exitCode).toBe(2); expect(legacy.stderr).toContain("option --token is not valid");
       const stored = await Bun.file(path.join(home, ".trousse", "state", "hub-credentials.json")).text(); expect(stored).toContain("peer-secret-token");
+      const machinePath = path.join(home, ".trousse", "state", "machine.json"); const joinedConfig = JSON.parse(await readFile(machinePath, "utf8")) as { machine: string; sync: { mode: string; cachePath: string; folderPath: string } };
+      expect(joinedConfig.machine).toBe("joined"); expect(joinedConfig.sync.mode).toBe("hub"); expect(joinedConfig.sync.cachePath).toContain("hub-cache"); expect(joinedConfig.sync.folderPath).toBe(folderStore); expect(await readFile(machinePath, "utf8")).not.toContain("peer-secret-token");
+      expect(await readFile(path.join(folderStore, "shared", "config.json"), "utf8")).toBe(folderManifest); expect(await readFile(path.join(folderStore, "machines", "old-box", "config.json"), "utf8")).toBe(folderManifest); await expect(readFile(path.join(folderStore, "machines", "joined", "config.json"), "utf8")).rejects.toThrow();
+      const status = await run(home, ["sync", "status", "--json"]); expect(status.exitCode).toBe(0); expect(status.stdout).toContain("\"credentialsStored\":true"); expect(status.stdout).not.toContain("peer-secret-token");
+      const folder = await run(home, ["sync", "folder", "--json"]); expect(folder.exitCode).toBe(0); expect(folder.stdout).toContain("\"mode\":\"folder\"");
+      const restored = JSON.parse(await readFile(machinePath, "utf8"));
+      expect(restored.machine).toBe("old-box"); expect(restored.sync).toEqual({ mode: "folder", storePath: folderStore });
+      await expect(readFile(path.join(home, ".trousse", "state", "hub-credentials.json"), "utf8")).rejects.toThrow();
     } finally { server.stop(true); await rm(home, { recursive: true, force: true }); }
   }, 30_000);
 
@@ -105,7 +121,7 @@ describe("integrated CLI commands", () => {
   test("ui uses the saved machine and store unless flags override them", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-ui-saved-"));
     const state = path.join(home, "state");
-    const cache = path.join(home, "hub-cache");
+    const cache = path.join(state, "hub-cache");
     const folderStore = path.join(home, "folder-store");
     const explicitStore = path.join(home, "explicit-store");
     const machinePath = path.join(state, "machine.json");

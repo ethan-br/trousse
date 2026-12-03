@@ -8,11 +8,11 @@ import cliPackage from "../package.json" with { type: "json" };
 import {
   adoptItems, applyPlan, atomicWriteFile, canonicalJsonString, discoverTargets, exportBundle,
   importBundle, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
-  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, ADAPTER_IDS, containRoot, withStateLock, DEFAULT_PROXY_PORT, readProxyEndpoint, type AdapterId, type EngineContext,
+  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, ADAPTER_IDS, containRoot, withStateLock, DEFAULT_PROXY_PORT, readProxyEndpoint, type AdapterId, type EngineContext, type MachineLocalConfig,
 } from "@trousse/core";
 import { TrousseDaemon, createUiHandler, generateServiceManifest, protectWindowsState, recoverPendingUiTransactions, startLocalUiServer } from "@trousse/daemon";
 import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService, oauthTokenId } from "@trousse/proxy";
-import { HubDatabase, joinHub, startHubServer, type HubFallbackContext } from "@trousse/sync";
+import { HubDatabase, configureFolderSync, configureHubSync, defaultFolderStorePath, getSyncOverview, readMachineSyncConfig, startHubServer, validateFolderStorePath, type HubFallbackContext } from "@trousse/sync";
 
 interface Args { readonly command: string; readonly positional: readonly string[]; readonly options: Readonly<Record<string, string | boolean>>; }
 
@@ -58,12 +58,16 @@ const print = (args: Args, result: unknown): void => {
 
 const context = async (args: Args): Promise<EngineContext> => {
   const home = process.env["HOME"] ?? process.env["USERPROFILE"] ?? process.cwd();
-  const storeRoot = path.resolve(value(args, "store", path.join(home, ".trousse", "store")));
   const stateDir = path.resolve(value(args, "state-dir", path.join(home, ".trousse", "state")));
-  const machineId = value(args, "machine", "default");
+  const machineFile = path.join(stateDir, "machine.json");
+  await (await containRoot(stateDir)).assertContained(machineFile);
+  const savedRaw = await readJsonIfPresent(machineFile);
+  const saved = savedRaw === undefined ? undefined : decodeMachineLocalConfig(savedRaw);
+  const storeRoot = path.resolve(value(args, "store", saved ? saved.sync.mode === "hub" ? saved.sync.cachePath : saved.sync.storePath : path.join(home, ".trousse", "store")));
+  if (saved?.sync.mode !== "hub") await validateFolderStorePath(storeRoot, stateDir);
+  const machineId = value(args, "machine", saved?.machine ?? "default");
   if (!ID_PATTERN.test(machineId)) throw new CliArgumentError("invalid machine id");
   const configDir = path.resolve(value(args, "config-dir", home));
-  const machineFile = path.join(stateDir, "machine.json");
   const discovered = async () => (await discoverTargets({ homeDir: configDir })).map((target) => ({ ...target, config: target.config }));
   if (args.command === "discover") return { storeRoot, stateDir, machineId, targets: await discovered(), machineConfigPath: machineFile };
   await (await containRoot(stateDir)).assertContained(machineFile);
@@ -79,6 +83,10 @@ const context = async (args: Args): Promise<EngineContext> => {
 };
 
 const init = async (ctx: EngineContext, configDir: string): Promise<unknown> => {
+  const saved = await readMachineSyncConfig(ctx.stateDir);
+  if (saved?.sync.mode !== "hub" || path.resolve(saved.sync.cachePath) !== ctx.storeRoot) {
+    await validateFolderStorePath(ctx.storeRoot, ctx.stateDir);
+  }
   const storeGuard = await containRoot(ctx.storeRoot);
   const stateGuard = await containRoot(ctx.stateDir);
   for (const target of [path.join(ctx.storeRoot, "shared", "skills"), path.join(ctx.storeRoot, "machines", ctx.machineId, "skills"), path.join(ctx.storeRoot, "shared", "config.json"), path.join(ctx.storeRoot, "machines", ctx.machineId, "config.json"), path.join(ctx.storeRoot, "trousse.json")]) await storeGuard.assertContained(target);
@@ -191,6 +199,7 @@ Commands:
   auth MCP [--adapter ID]               Authenticate an OAuth MCP
   exec MCP [--adapter ID]               Run a configured stdio MCP
   vault status|key|set NAME|delete NAME|list
+  sync status|folder [--store PATH]       Inspect sync or switch back to Folder mode
   serve [--port N] [--host H] [--db PATH] [--passphrase-env ENV] [--trust-localhost]
         [--public-origin URL] [--public-url URL] [--trust-proxy]
   join HUB_URL --token-env ENV|--token-stdin [--machine ID] [--label NAME]
@@ -201,29 +210,33 @@ Global options: --store PATH --config-dir PATH --state-dir PATH --machine ID --j
 
 const runIntegrated = async (args: Args): Promise<boolean> => {
   const initial = defaults(args); let storeRoot = initial.storeRoot; const { stateDir } = initial; let { machineId } = initial; let savedMachine: ReturnType<typeof decodeMachineLocalConfig> | undefined;
-  if (args.command === "daemon") {
-    const legacyCredentials = await readJsonIfPresent(path.join(stateDir, "hub-credentials.json")) as { machineId?: string } | undefined;
-    const raw = await readJsonIfPresent(path.join(stateDir, "machine.json"));
-    if (raw !== undefined) savedMachine = decodeMachineLocalConfig(raw);
-    if (typeof args.options.machine !== "string" && legacyCredentials?.machineId && ID_PATTERN.test(legacyCredentials.machineId)) machineId = legacyCredentials.machineId as typeof machineId;
-    else if (typeof args.options.machine !== "string" && savedMachine) machineId = savedMachine.machine;
-    if (typeof args.options.store !== "string" && savedMachine?.sync.mode === "hub") storeRoot = savedMachine.sync.cachePath;
+  const daemonAction = args.positional[0] ?? "status";
+  if (["vault", "auth", "exec"].includes(args.command) ||
+      (args.command === "daemon" && ["start", "install"].includes(daemonAction))) {
+    savedMachine = await readMachineSyncConfig(stateDir);
+    if (typeof args.options.machine !== "string" && savedMachine) machineId = savedMachine.machine;
+    if (typeof args.options.store !== "string" && savedMachine) storeRoot = path.resolve(savedMachine.sync.mode === "hub" ? savedMachine.sync.cachePath : savedMachine.sync.storePath);
   }
   const port = Number(value(args, "port", args.command === "ui" ? "3141" : "0"));
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new CliArgumentError("--port must be an integer from 0 to 65535");
   if (args.command === "ui") {
     const machinePath = path.join(stateDir, "machine.json");
     await (await containRoot(stateDir)).assertContained(machinePath);
-    const legacyCredentials = await readJsonIfPresent(path.join(stateDir, "hub-credentials.json")) as { machineId?: string } | undefined;
     const savedRaw = await readJsonIfPresent(machinePath);
     const savedMachineConfig = savedRaw === undefined ? undefined : decodeMachineLocalConfig(savedRaw);
     if (typeof args.options.machine !== "string") {
-      if (legacyCredentials?.machineId && ID_PATTERN.test(legacyCredentials.machineId)) machineId = legacyCredentials.machineId;
-      else if (savedMachineConfig) machineId = savedMachineConfig.machine;
+      if (savedMachineConfig) machineId = savedMachineConfig.machine;
+      else {
+        const credentialsPath = path.join(stateDir, "hub-credentials.json");
+        await (await containRoot(stateDir)).assertContained(credentialsPath);
+        const legacyCredentials = await readJsonIfPresent(credentialsPath) as { machineId?: string } | undefined;
+        if (legacyCredentials?.machineId && ID_PATTERN.test(legacyCredentials.machineId)) machineId = legacyCredentials.machineId;
+      }
     }
     if (typeof args.options.store !== "string" && savedMachineConfig) {
       storeRoot = path.resolve(savedMachineConfig.sync.mode === "hub" ? savedMachineConfig.sync.cachePath : savedMachineConfig.sync.storePath);
     }
+    if (savedMachineConfig?.sync.mode !== "hub") await validateFolderStorePath(storeRoot, stateDir);
     const metadataPath = path.join(storeRoot, "trousse.json");
     await (await containRoot(storeRoot)).assertContained(metadataPath);
     let metadataExists = false;
@@ -241,21 +254,47 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
   if (args.command === "daemon") {
     const action = args.positional[0] ?? "status"; const statePath = path.join(stateDir, "daemon.json");
     if (action === "status" || action === "stop") { try { const state = JSON.parse(await fs.readFile(statePath, "utf8")) as { pid: number; port: number; proxyToken: string; startedAt: string }; let alive = false; try { process.kill(state.pid, 0); alive = true; } catch {} let identity = false; if (alive && typeof state.proxyToken === "string") { const response = await fetch(`http://127.0.0.1:${state.port}/__trousse/identity`, { headers: { authorization: `Bearer ${state.proxyToken}` }, signal: AbortSignal.timeout(1500) }).catch(() => undefined); identity = Boolean(response?.ok && (await response.json().catch(() => ({})) as { pid?: number }).pid === state.pid); } if (action === "stop") { if (identity) process.kill(state.pid, "SIGTERM"); print(args, { stopped: identity }); } else print(args, { running: identity, pid: identity ? state.pid : null, port: identity ? state.port : null, startedAt: identity ? state.startedAt : null, statePath }); } catch { print(args, action === "stop" ? { stopped: false } : { running: false, pid: null, port: null, startedAt: null, statePath }); } return true; }
+    const sync = savedMachine?.sync;
+    if ((action === "start" || action === "install") && sync?.mode === "hub" &&
+        (storeRoot !== path.resolve(sync.cachePath) || machineId !== savedMachine?.machine)) {
+      throw new CliArgumentError("This machine is joined to a Hub. Start or reinstall the daemon without --store or --machine so it uses the saved Hub cache and machine ID.");
+    }
+    if ((action === "start" || action === "install") && sync?.mode !== "hub") await validateFolderStorePath(storeRoot, stateDir);
     const explicitPort = typeof args.options.port === "string";
     const daemonPort = explicitPort ? port : (await readProxyEndpoint(stateDir))?.port ?? DEFAULT_PROXY_PORT;
-    const launchArgs = ["daemon", "start", "--store", storeRoot, "--state-dir", stateDir, "--machine", machineId, ...(explicitPort ? ["--port", String(port)] : [])];
+    const launchArgs = ["daemon", "start", "--state-dir", stateDir,
+      ...(typeof args.options.store === "string" ? ["--store", storeRoot] : []),
+      ...(typeof args.options.machine === "string" ? ["--machine", machineId] : []),
+      ...(explicitPort ? ["--port", String(port)] : [])];
     const compiled = (process.argv[1] ?? "").startsWith("/$bunfs/") || !["bun", "bun.exe"].includes(path.basename(process.execPath).toLowerCase());
     const command = compiled ? [process.execPath, ...launchArgs] : [process.execPath, process.argv[1] ?? "trousse", ...launchArgs];
     const manifest = generateServiceManifest({ command });
     if (action === "install") { if (args.options["dry-run"] === true) { print(args, { command, manifest: manifest.contents }); return true; } await fs.mkdir(path.dirname(manifest.path), { recursive: true }); await atomicWriteFile(manifest.path, manifest.contents, 0o600); for (const cmd of manifest.installCommands) await runServiceCommand(cmd); print(args, { installed: manifest.path }); return true; }
     if (action === "uninstall") { for (const cmd of manifest.uninstallCommands) await runServiceCommand(cmd).catch(() => undefined); await fs.rm(manifest.path, { force: true }); print(args, { uninstalled: true }); return true; }
     if (action !== "start") throw new CliArgumentError("daemon expects start, stop, status, install, or uninstall");
+    let storedCredentials: { hubUrl?: string; machineId?: string; token?: string } | undefined;
+    if (!sync || sync.mode === "hub") {
+      const credentialsPath = path.join(stateDir, "hub-credentials.json");
+      await (await containRoot(stateDir)).assertContained(credentialsPath);
+      storedCredentials = await readJsonIfPresent(credentialsPath) as typeof storedCredentials;
+      if (!savedMachine && typeof args.options.machine !== "string" && storedCredentials?.machineId && ID_PATTERN.test(storedCredentials.machineId)) machineId = storedCredentials.machineId;
+    }
+    const credentials = sync?.mode === "hub"
+      ? storedCredentials?.hubUrl === sync.hubUrl && storedCredentials.machineId === machineId && typeof storedCredentials.token === "string"
+        ? { hubUrl: storedCredentials.hubUrl, machineId, token: storedCredentials.token }
+        : sync.machineToken ? { hubUrl: sync.hubUrl, machineId, token: sync.machineToken } : undefined
+      : savedMachine === undefined && storedCredentials?.hubUrl && storedCredentials.machineId === machineId && typeof storedCredentials.token === "string"
+        ? { hubUrl: storedCredentials.hubUrl, machineId, token: storedCredentials.token }
+        : undefined;
+    if (sync?.mode === "hub" && !credentials) throw new CliArgumentError("Hub mode has no valid saved peer credentials. Join the same Hub again with a fresh invite.");
     const vault = await vaultAccess(storeRoot, stateDir);
-    const storedCredentials = await readJsonIfPresent(path.join(stateDir, "hub-credentials.json")) as { hubUrl: string; machineId: string; token: string } | undefined;
-    const sync = savedMachine?.sync;
-    const credentials = storedCredentials ?? (sync?.mode === "hub" && sync.machineToken ? { hubUrl: sync.hubUrl, machineId, token: sync.machineToken } : undefined);
     const loadScope = () => resolveScope(storeRoot, machineId);
-    const daemon = new TrousseDaemon({ stateDir, mcps: async () => { const scope = await loadScope(); return Object.fromEntries(Object.entries(scope.mcps).filter(([, item]) => item.enabled).map(([id, item]) => [id, item.config])); }, resolveMcp: async (id, adapterId) => { const item = (await loadScope()).mcps[id]; if (!item?.enabled) return undefined; if (adapterId && (ADAPTER_IDS as readonly string[]).includes(adapterId)) { const spec = item.specs[adapterId as AdapterId]; if (spec) return spec; } return item.config; }, vault: vault.api, proxyPort: daemonPort, hub: credentials ? { ...credentials, cachePath: storeRoot } : undefined });
+    const daemonSyncConfig = credentials
+      ? { ...sync, mode: "hub" as const, hubUrl: credentials.hubUrl, cachePath: storeRoot }
+      : { mode: "folder" as const, storePath: storeRoot };
+    // Older CLI joins required an explicit opt-in for remote HTTP but did not save it.
+    const allowInsecureRemote = sync?.mode === "hub" ? sync.allowInsecureRemote ?? sync.folderPath === undefined : !savedMachine;
+    const daemon = new TrousseDaemon({ stateDir, machineId, mcps: async () => { const scope = await loadScope(); return Object.fromEntries(Object.entries(scope.mcps).filter(([, item]) => item.enabled).map(([id, item]) => [id, item.config])); }, resolveMcp: async (id, adapterId) => { const item = (await loadScope()).mcps[id]; if (!item?.enabled) return undefined; if (adapterId && (ADAPTER_IDS as readonly string[]).includes(adapterId)) { const spec = item.specs[adapterId as AdapterId]; if (spec) return spec; } return item.config; }, vault: vault.api, proxyPort: daemonPort, syncConfig: daemonSyncConfig, hub: credentials ? { ...credentials, cachePath: storeRoot, allowInsecureRemote } : undefined });
     const handle = await daemon.start(); print(args, { running: true, port: handle.port, statePath: handle.statePath }); await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await daemon.stop(); return true;
   }
   if (args.command === "vault") {
@@ -300,14 +339,23 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     if (args.options["token-stdin"] === true) inviteToken = (await Bun.stdin.text()).trim();
     else if (typeof args.options["token-env"] === "string") inviteToken = process.env[args.options["token-env"]] ?? "";
     if (!hubUrl || !inviteToken) throw new CliArgumentError("join requires HUB_URL and --token-env ENV or --token-stdin");
-    const parsedHub = new URL(hubUrl); const isLoopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(parsedHub.hostname);
-    if (parsedHub.protocol !== "https:" && !isLoopback && args.options["allow-insecure-remote"] !== true) throw new CliArgumentError("remote Hub URLs must use HTTPS (or pass --allow-insecure-remote explicitly)");
-    const credentials = await joinHub({ hubUrl, inviteToken, machineId: machineId as never, label: typeof args.options.label === "string" ? args.options.label : undefined });
     await fs.mkdir(stateDir, { recursive: true, mode: 0o700 }); if (process.platform === "win32") await protectWindowsState(stateDir);
-    const machineFile = path.join(stateDir, "machine.json"); const saved = await readJsonIfPresent(machineFile) as { machine?: string; sync?: unknown; targets?: Record<string, unknown> } | undefined;
-    const discovered = await discoverTargets(); const targets = { ...Object.fromEntries(discovered.map(target => [target.id, { adapter: target.adapter ?? target.id, config: target.config, skills: target.skills }])), ...(saved?.targets ?? {}) };
-    await atomicWriteFile(machineFile, canonicalJsonString({ machine: credentials.machineId, sync: { mode: "hub", hubUrl: credentials.hubUrl, machineToken: credentials.token, cachePath: storeRoot }, targets }), 0o600);
-    const target = path.join(stateDir, "hub-credentials.json"); await atomicWriteFile(target, canonicalJsonString(credentials), 0o600); await fs.mkdir(storeRoot, { recursive: true }); print(args, { joined: true, hubUrl: credentials.hubUrl, machineId: credentials.machineId }); return true;
+    const discovered = await discoverTargets(); const initialTargets: MachineLocalConfig["targets"] = Object.fromEntries(discovered.map(target => [target.id, { adapter: (target.adapter ?? target.id) as AdapterId, config: target.config, skills: target.skills }]));
+    const result = await configureHubSync({ stateDir, machineId, machineIdExplicit: typeof args.options.machine === "string", hubUrl, inviteToken, allowInsecureRemote: args.options["allow-insecure-remote"] === true, label: typeof args.options.label === "string" ? args.options.label : undefined, defaultStorePath: defaultFolderStorePath(), ...(typeof args.options.store === "string" ? { cachePath: storeRoot } : {}), initialTargets });
+    print(args, { joined: true, hubUrl: result.hubUrl, machineId: result.machineId, cachePath: result.cachePath, folderPath: result.folderPath, restartRequired: true }); return true;
+  }
+  if (args.command === "sync") {
+    const [action] = args.positional; const { stateDir, machineId } = defaults(args);
+    await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
+    if (action === "status") {
+      const fallbackStorePath = typeof args.options.store === "string" ? path.resolve(args.options.store) : defaultFolderStorePath();
+      print(args, await getSyncOverview(stateDir, { machineId, storePath: fallbackStorePath })); return true;
+    }
+    if (action === "folder") {
+      const result = await configureFolderSync({ stateDir, machineId, ...(typeof args.options.store === "string" ? { storePath: path.resolve(args.options.store) } : {}), defaultStorePath: defaultFolderStorePath() });
+      print(args, { ...result, restartRequired: true }); return true;
+    }
+    throw new CliArgumentError("sync expects status or folder; use `trousse join HUB_URL --token-env ENV` to join a Hub");
   }
   if (args.command === "hub") {
     const hubUrl = typeof args.options["hub-url"] === "string" ? args.options["hub-url"] : undefined;
@@ -408,7 +456,7 @@ const run = async (args: Args): Promise<void> => {
 try {
   const args = parseArgs(process.argv.slice(2));
   const count = args.positional.length;
-  const minMax: Record<string, [number, number]> = { help: [0, 0], version: [0, 0], init: [0, 0], discover: [0, 0], adopt: [0, Number.MAX_SAFE_INTEGER], remap: [1, 1], effective: [0, 0], plan: [0, 0], apply: [0, 0], status: [0, 0], rollback: [1, 1], doctor: [0, 0], verify: [0, 0], export: [1, 1], import: [1, 1], ui: [0, 0], daemon: [0, 1], auth: [1, 1], exec: [1, 1], vault: [0, 2], serve: [0, 0], join: [1, 1], hub: [1, 2] };
+  const minMax: Record<string, [number, number]> = { help: [0, 0], version: [0, 0], init: [0, 0], discover: [0, 0], adopt: [0, Number.MAX_SAFE_INTEGER], remap: [1, 1], effective: [0, 0], plan: [0, 0], apply: [0, 0], status: [0, 0], rollback: [1, 1], doctor: [0, 0], verify: [0, 0], export: [1, 1], import: [1, 1], ui: [0, 0], daemon: [0, 1], auth: [1, 1], exec: [1, 1], vault: [0, 2], serve: [0, 0], join: [1, 1], sync: [1, 1], hub: [1, 2] };
   const range = minMax[args.command];
   if (!range) throw new CliArgumentError(`unknown command: ${args.command}`);
   const allowedOptions: Record<string, readonly string[]> = {
@@ -424,6 +472,7 @@ try {
     vault: ["store", "state-dir", "config-dir", "json", "help"],
     serve: ["store", "state-dir", "machine", "port", "host", "db", "passphrase-env", "trust-localhost", "public-origin", "public-url", "trust-proxy", "json", "help"],
     join: ["store", "state-dir", "machine", "token-env", "token-stdin", "allow-insecure-remote", "label", "json", "help"],
+    sync: ["store", "state-dir", "machine", "json", "help"],
     hub: ["db", "hub-url", "allow-insecure-remote", "json", "help"],
   };
   const allowed = new Set(["store", "config-dir", "state-dir", "machine", ...(allowedOptions[args.command] ?? [])]);

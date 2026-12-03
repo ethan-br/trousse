@@ -216,7 +216,7 @@ describe("Hub peer protocol", () => {
     try {
       const liveFile = path.join(root, "cache/shared/keep.txt");
       await mkdir(path.dirname(liveFile), { recursive: true }); await writeFile(liveFile, "keep me");
-      const client = new HubPeerClient({ hubUrl: "http://hub.invalid", machineId: "peer-a", token: "token", cachePath: path.join(root, "cache") });
+      const client = new HubPeerClient({ hubUrl: "https://hub.invalid", machineId: "peer-a", token: "token", cachePath: path.join(root, "cache") });
       globalThis.fetch = (async () => Response.json({ revision: "bad", files: { "shared/Skills/a.md": { bytes: "YQ==", mode: 0o600 }, "shared/skills/b.md": { bytes: "Yg==", mode: 0o600 } } })) as unknown as typeof fetch;
       await expect(client.pullSnapshot()).rejects.toThrow("case-insensitive");
       expect(await Bun.file(liveFile).text()).toBe("keep me");
@@ -242,7 +242,7 @@ describe("Hub peer protocol", () => {
       await expect(startHubServer({ storeRoot: path.join(root, "store"), dbPath: path.join(root, "hub.sqlite"), hostname: "127.0.0.1", port: 0, trustLocalhost: true, publicOrigin: "https://hub.example" })).rejects.toThrow("trustLocalhost");
       await expect(startHubServer({ storeRoot: path.join(root, "store"), dbPath: path.join(root, "hub.sqlite"), hostname: "127.0.0.1", port: 0, trustLocalhost: true, trustProxy: true })).rejects.toThrow("trustLocalhost");
 
-      const client = new HubPeerClient({ hubUrl: "http://hub.invalid", machineId: "peer-a", token: "token", cachePath: path.join(root, "cache") });
+      const client = new HubPeerClient({ hubUrl: "https://hub.invalid", machineId: "peer-a", token: "token", cachePath: path.join(root, "cache") });
       const priorFetch = globalThis.fetch;
       try {
         globalThis.fetch = (async () => Response.json({ revision: "bad", files: { "shared/caf\u00e9.md": { bytes: "YQ==", mode: 0o600 }, "shared/cafe\u0301.md": { bytes: "Yg==", mode: 0o600 } } })) as unknown as typeof fetch;

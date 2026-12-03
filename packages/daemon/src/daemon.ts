@@ -1,13 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { applyPlan, atomicWriteFile, containRoot, planMachine, protectStateDirectory, readProxyEndpoint, rollbackApplication, runDoctor, StorageError, withStateLock, writeProxyEndpoint, type EngineContext } from "@trousse/core";
+import { applyPlan, atomicWriteFile, containRoot, planMachine, protectStateDirectory, readProxyEndpoint, rollbackApplication, runDoctor, StorageError, withStateLock, writeProxyEndpoint, type EngineContext, type SyncModeConfig } from "@trousse/core";
 import { acquireFileLock, startHttpProxy, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
 import type { RefreshLease } from "@trousse/proxy";
-import { HubPeerClient, type HubPeerClientOptions } from "@trousse/sync";
+import { HubPeerClient, syncConfigSignature, type HubPeerClientOptions } from "@trousse/sync";
 import type { VaultApi } from "@trousse/proxy";
 
-export interface DaemonOptions extends Omit<HttpProxyOptions, "loopbackToken"> { readonly stateDir: string; readonly proxyToken?: string; readonly hub?: HubPeerClientOptions; readonly engineContext?: EngineContext; readonly beforeStart?: () => Promise<void>; readonly afterStop?: () => Promise<void>; readonly protectStateFile?: (path: string) => Promise<void>; readonly drainTimeoutMs?: number; readonly readProxyEndpoint?: typeof readProxyEndpoint; readonly startHttpProxy?: typeof startHttpProxy; readonly writeProxyEndpoint?: typeof writeProxyEndpoint }
+export interface DaemonOptions extends Omit<HttpProxyOptions, "loopbackToken"> { readonly stateDir: string; readonly machineId?: string; readonly proxyToken?: string; readonly hub?: HubPeerClientOptions; readonly syncConfig?: SyncModeConfig; readonly engineContext?: EngineContext; readonly beforeStart?: () => Promise<void>; readonly afterStop?: () => Promise<void>; readonly protectStateFile?: (path: string) => Promise<void>; readonly drainTimeoutMs?: number; readonly readProxyEndpoint?: typeof readProxyEndpoint; readonly startHttpProxy?: typeof startHttpProxy; readonly writeProxyEndpoint?: typeof writeProxyEndpoint }
 export interface DaemonHandle { readonly port: number; readonly proxyToken: string; readonly statePath: string; stop(): Promise<void> }
 export const protectWindowsState = async (dirPath: string): Promise<void> => {
   await protectStateDirectory(dirPath);
@@ -19,6 +19,8 @@ export class TrousseDaemon {
   private lifecycle: Promise<void> = Promise.resolve();
   private stateLockHandle?: FileLockHandle;
   private peerClient?: HubPeerClient;
+  private connectionStatusWrite: Promise<void> = Promise.resolve();
+  private syncSignature = "";
   constructor(private readonly options: DaemonOptions) {}
   private serialize<T>(fn: () => Promise<T>): Promise<T> { const result = this.lifecycle.then(fn); this.lifecycle = result.then(() => undefined, () => undefined); return result; }
   start(): Promise<DaemonHandle> { return this.serialize(() => this.startUnlocked()); }
@@ -38,8 +40,11 @@ export class TrousseDaemon {
       const explicitToken = this.options.proxyToken;
       if (this.options.hub) {
         const hub = this.options.hub;
+        const localMachineId = hub.machineId;
+        this.syncSignature = syncConfigSignature(localMachineId, this.options.syncConfig ?? { mode: "hub", hubUrl: hub.hubUrl, cachePath: hub.cachePath });
         const context = this.options.engineContext ?? { storeRoot: hub.cachePath, stateDir: this.options.stateDir, machineId: hub.machineId };
-        this.peerClient = new HubPeerClient({ ...hub, onRpc: {
+        const allowInsecureRemote = this.options.syncConfig?.mode === "hub" ? this.options.syncConfig.allowInsecureRemote ?? hub.allowInsecureRemote : hub.allowInsecureRemote;
+        this.peerClient = new HubPeerClient({ ...hub, allowInsecureRemote, onRpc: {
           plan: async () => planMachine(context),
           apply: async (input) => {
             if (!input || typeof input !== "object" || Array.isArray(input)) throw Object.assign(new Error("apply input must be an object"), { code: "invalid_input" });
@@ -53,8 +58,13 @@ export class TrousseDaemon {
           rollback: async (input) => { const body = input as { applicationId: string }; await rollbackApplication(context, body.applicationId); return { rolledBack: true }; },
           doctor: async () => runDoctor(context),
           ...hub.onRpc,
-        } });
+        }, onConnectionStatus: state => { this.writeConnectionStatus(state); hub.onConnectionStatus?.(state); } });
         this.peerClient.start();
+      } else {
+        const machineId = this.options.machineId ?? this.options.engineContext?.machineId ?? "default";
+        const fallbackSync: SyncModeConfig = { mode: "folder", storePath: this.options.engineContext?.storeRoot ?? process.cwd() };
+        this.syncSignature = syncConfigSignature(machineId, this.options.syncConfig ?? fallbackSync);
+        await fs.rm(path.join(this.options.stateDir, "sync-connection.json"), { force: true }).catch(() => undefined);
       }
       const refreshLease = this.peerClient ? createHubRefreshLease(this.peerClient, this.options.vault) : this.options.refreshLease;
       const readEndpoint = this.options.readProxyEndpoint ?? readProxyEndpoint;
@@ -78,11 +88,15 @@ export class TrousseDaemon {
         }
       });
       const statePath = path.join(this.options.stateDir, "daemon.json");
-      await atomicWriteFile(statePath, `${JSON.stringify({ pid: process.pid, port, proxyToken, startedAt: new Date().toISOString() }, null, 2)}\n`, 0o600);
+      const syncMode = this.options.syncConfig?.mode ?? (this.options.hub ? "hub" : "folder");
+      await atomicWriteFile(statePath, `${JSON.stringify({ pid: process.pid, port, proxyToken, startedAt: new Date().toISOString(), mode: syncMode, signature: this.syncSignature }, null, 2)}\n`, 0o600);
       this.activeServer = server; const handle: DaemonHandle = { port, proxyToken, statePath, stop: () => this.stop() }; this.handle = handle; return handle;
     } catch (error) {
       if (server) await server.stop(true).catch(() => undefined);
-      await this.peerClient?.stop(); this.peerClient = undefined; await this.releaseStateLock(); throw error;
+      await this.peerClient?.stop(); this.peerClient = undefined;
+      await this.connectionStatusWrite.catch(() => undefined);
+      if (this.stateLockHandle) await fs.rm(path.join(this.options.stateDir, "sync-connection.json"), { force: true }).catch(() => undefined);
+      await this.releaseStateLock(); throw error;
     }
     });
   }
@@ -99,9 +113,18 @@ export class TrousseDaemon {
       if (timer) clearTimeout(timer); if (!drained) { try { await active.stop(true); } catch { /* shutdown still removes persistent state */ } }
     }
     await this.peerClient?.stop(); this.peerClient = undefined;
+    await this.connectionStatusWrite.catch(() => undefined);
+    await fs.rm(path.join(this.options.stateDir, "sync-connection.json"), { force: true }).catch(() => undefined);
     try { await fs.rm(handle.statePath, { force: true }); await this.options.afterStop?.(); } finally { await this.releaseStateLock(); }
   }
   private activeServer?: ReturnType<typeof startHttpProxy>;
+  private writeConnectionStatus(state: "connecting" | "connected" | "disconnected"): void {
+    const file = path.join(this.options.stateDir, "sync-connection.json");
+    this.connectionStatusWrite = this.connectionStatusWrite.then(async () => {
+      await (await containRoot(this.options.stateDir)).assertContained(file);
+      await atomicWriteFile(file, `${JSON.stringify({ pid: process.pid, signature: this.syncSignature, state, updatedAt: new Date().toISOString() })}\n`, 0o600);
+    }).catch(() => undefined);
+  }
 }
 export const startTrousseDaemon = (options: DaemonOptions): Promise<DaemonHandle> => new TrousseDaemon(options).start();
 
