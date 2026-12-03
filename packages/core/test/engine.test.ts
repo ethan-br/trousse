@@ -327,7 +327,7 @@ describe("plan/apply/rollback", () => {
     });
   });
 
-  test("doctor and verify stay bounded and report missing tools as skipped", async () => {
+  test("doctor and verify stay bounded when installed tools respond", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
       const machineId = await createStore(store, {});
@@ -336,14 +336,112 @@ describe("plan/apply/rollback", () => {
       const verified = await runVerify(ctx, { resolveExecutable: async () => path.join(directory, "codex"), run: async (command, _timeout, env) => ({ code: command[0] === path.join(directory, "codex") && env?.["CODEX_HOME"] === path.dirname(path.join(directory, "config.toml")) ? 0 : 1, output: "ok" }) });
       expect(verified[0]?.status).toBe("verified");
       const cursor = { ...ctx, targets: [{ id: "cursor", adapter: "cursor" as const, config: path.join(directory, "cursor.json"), skills: path.join(directory, "skills") }] };
-      const cursorVerify = await runVerify(cursor, { resolveExecutable: async () => path.join(directory, "Cursor", "agent"), run: async (command) => command[1] === "--version" ? ({ code: 0, output: "Grok agent 1.0" }) : ({ code: 0, output: "should not run" }) });
-      expect(cursorVerify[0]?.status).toBe("skipped");
+      const cursorVerify = await runVerify(cursor, { resolveExecutable: async (name) => name === "agent" ? path.join(directory, "Cursor", "agent") : null, run: async (command) => command[1] === "--version" ? ({ code: 0, output: "Grok agent 1.0" }) : ({ code: 0, output: "should not run" }) });
+      expect(cursorVerify).toEqual([]);
+    });
+  });
+
+  test("doctor hides stale adapter paths when its CLI is absent, but keeps errors for an installed custom target", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const machineId = await createStore(store, {});
+      const target = { id: "codex-custom", adapter: "codex" as const, config: path.join(directory, "missing", "config.toml"), skills: path.join(directory, "missing", "skills") };
+      const stale = await runDoctor({ storeRoot: store, stateDir: path.join(directory, "state"), machineId, homeDir: path.join(directory, "machine-home"), env: { PATH: "" }, targets: [target] });
+      expect(stale.findings).toEqual([]);
+
+      await fs.mkdir(path.dirname(target.config), { recursive: true });
+      await fs.writeFile(target.config, "invalid = [\n");
+      const installed = await runDoctor({ storeRoot: store, stateDir: path.join(directory, "state"), machineId, homeDir: path.join(directory, "machine-home"), env: { PATH: "" }, targets: [target] }, {
+        resolveExecutable: async (name) => name === "codex" ? "/tools/codex" : null,
+      });
+      expect(installed.findings.some((finding) => finding.message.includes("target skills directory is missing: codex-custom"))).toBe(true);
+      expect(installed.findings.some((finding) => finding.level === "error" && finding.message.includes("cannot read target config for codex-custom"))).toBe(true);
+    });
+  });
+
+  test("doctor gates native login instructions on whether the configured harness CLI is installed", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const machineId = await createStore(store, { shared: { mcps: { demo: { url: "https://example.test/mcp", oauth: { mode: "native" }, targets: ["codex"] } } } });
+      const target = { id: "codex-custom", adapter: "codex" as const, config: path.join(directory, "custom", "config.toml"), skills: path.join(directory, "custom", "skills") };
+      await fs.mkdir(path.dirname(target.config), { recursive: true });
+      await fs.mkdir(target.skills, { recursive: true });
+      await fs.writeFile(target.config, "\n");
+      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, env: { PATH: "" }, targets: [target] };
+      const absent = await runDoctor(ctx);
+      expect(absent.findings.some((finding) => finding.message.includes("codex mcp login"))).toBe(false);
+      const installed = await runDoctor(ctx, { resolveExecutable: async (name) => name === "codex" ? "/tools/codex" : null });
+      expect(installed.findings.some((finding) => finding.message.includes("codex mcp login"))).toBe(true);
+    });
+  });
+
+  test("doctor resolves a T3 target's machine home instead of the daemon HOME", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const machineId = await createStore(store, {});
+      const machineHome = path.join(directory, "machine-home");
+      const provider = path.join(machineHome, ".t3", "userdata", "providers", "antigravity", "hash", "config");
+      const config = path.join(provider, "mcp_config.json");
+      const skills = path.join(provider, "skills");
+      await fs.mkdir(skills, { recursive: true });
+      await fs.writeFile(config, "{}\n");
+      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, env: { HOME: path.join(directory, "daemon-home"), PATH: "" }, targets: [{ id: "t3-antigravity-hash", adapter: "antigravity", config, skills }] };
+      const doctor = await runDoctor(ctx);
+      expect(doctor.findings.some((finding) => finding.message.includes("T3 provider home"))).toBe(false);
+    });
+  });
+
+  test("doctor and verify inspect installed agents with no existing config using machine home", async () => {
+    if (process.platform === "win32") return;
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const machineId = await createStore(store, {});
+      const machineHome = path.join(directory, "machine-home");
+      const bin = path.join(directory, "bin");
+      const stateDir = path.join(directory, "state");
+      await fs.mkdir(bin, { recursive: true });
+      await fs.mkdir(stateDir, { recursive: true });
+      const codex = path.join(bin, "codex");
+      await fs.writeFile(codex, "#!/bin/sh\nexit 0\n");
+      await fs.chmod(codex, 0o755);
+      await fs.writeFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config: path.join(machineHome, ".codex", "config.toml"), skills: path.join(machineHome, ".codex", "skills") } } }));
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, env: { HOME: path.join(directory, "daemon-home"), PATH: bin } };
+      const doctor = await runDoctor(ctx);
+      expect(doctor.findings.some((finding) => finding.message.includes("target config directory is missing: codex"))).toBe(true);
+      expect(doctor.findings.some((finding) => finding.message.includes("target skills directory is missing: codex"))).toBe(true);
+      const verify = await runVerify(ctx, { run: async (command, _timeout, env) => {
+        expect(command[0]).toBe(await fs.realpath(codex));
+        expect(env?.HOME).toBe(machineHome);
+        return { code: 0, output: "ok" };
+      } });
+      expect(verify).toEqual([{ targetId: "codex", status: "verified", message: "native CLI responded" }]);
+    });
+  });
+
+  test("verify stays quiet for a configured adapter whose CLI is not installed", async () => {
+    await withTempDir(async (directory) => {
+      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", homeDir: directory, env: { PATH: "" }, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, ".codex", "config.toml"), skills: path.join(directory, ".codex", "skills") }] };
+      expect(await runVerify(ctx)).toEqual([]);
+    });
+  });
+
+  test("status plan reports harness capability warnings only when the target is installed", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "example", env: { TOKEN: "${EXAMPLE_TOKEN}" }, targets: ["antigravity"] } } } });
+      const config = path.join(directory, "antigravity", "mcp_config.json");
+      const target = { id: "antigravity", config, skills: path.join(directory, "antigravity", "skills") };
+      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, env: { PATH: "" }, targets: [target] };
+      expect((await planMachine(ctx)).warnings).toEqual([]);
+      await fs.mkdir(path.dirname(config), { recursive: true });
+      await fs.writeFile(config, "{}\n");
+      expect((await planMachine(ctx)).warnings).toContain("Antigravity does not interpolate environment variables for demo; use proxy-managed auth or literal values.");
     });
   });
 
   test("verify skips adapter targets whose CLIs cannot read the configured paths", async () => {
     await withTempDir(async (directory) => {
-      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", targets: [
+      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", env: { PATH: "" }, targets: [
         { id: "codex-custom", adapter: "codex", config: path.join(directory, "custom.toml"), skills: path.join(directory, "skills") },
         { id: "opencode-custom", adapter: "opencode", config: path.join(directory, "opencode.json"), skills: path.join(directory, "skills") },
         { id: "cursor-custom", adapter: "cursor", config: path.join(directory, "mcp.json"), skills: path.join(directory, "skills") },
@@ -358,7 +456,7 @@ describe("plan/apply/rollback", () => {
     await withTempDir(async (directory) => {
       const customClaude = { id: "claude-custom", adapter: "claude-code" as const, config: path.join(directory, "custom.json"), skills: path.join(directory, "skills") };
       const opencodeConfig = path.join(directory, ".config", "opencode", "opencode.json");
-      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", targets: [
+      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", env: { PATH: "" }, targets: [
         customClaude,
         { id: "opencode", adapter: "opencode", config: opencodeConfig, skills: path.join(directory, "opencode-skills") },
       ] };

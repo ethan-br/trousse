@@ -25,6 +25,8 @@ export interface UiHubContext {
 }
 export interface UiServerOptions {
   readonly storeRoot: string; readonly stateDir: string; readonly machineId?: string; readonly mode?: "local" | "hub";
+  readonly homeDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
   readonly port?: number; readonly hostname?: string; readonly hub?: UiHubContext; readonly vault?: VaultApi;
   readonly publicOrigin?: string; readonly localMachine?: string;
   readonly staticDir?: string; readonly webAssets?: Readonly<Record<string, { readonly contentType: string; readonly base64: string; readonly cacheControl: string }>>;
@@ -301,8 +303,8 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     await (await containRoot(options.stateDir)).assertContained(machineConfigPath);
     const rawConfig = await readJson(machineConfigPath, null);
     const config = rawConfig === null ? undefined : decodeMachineLocalConfig(rawConfig);
-    const targets = config ? Object.entries(config.targets).map(([id, t]) => ({ id, ...t })) : await discoverTargets();
-    return { storeRoot: options.storeRoot, stateDir: options.stateDir, machineId, targets, machineConfigPath };
+    const targets = config ? Object.entries(config.targets).map(([id, t]) => ({ id, ...t })) : await discoverTargets({ homeDir: options.homeDir, env: options.env });
+    return { storeRoot: options.storeRoot, stateDir: options.stateDir, machineId, homeDir: options.homeDir, env: options.env, targets, machineConfigPath };
   };
   const apiGate = async (request: Request): Promise<Response | undefined> => {
     const url = new URL(request.url); let pathname: string;
@@ -572,7 +574,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     if (pathname === "/api/verify" && request.method === "POST") {
       const body = await request.json().catch(() => ({})) as { machineId?: string };
       if (options.mode === "hub" && body.machineId && isPeerMachine(body.machineId)) return json({ code: "not_supported_for_remote_peer", message: "Verification is not available for remote peers" }, 501);
-      const results = await runVerify(context); const diagnostics = results.map(x => ({ severity: x.status === "failed" ? "error" : "notice", message: `${x.targetId}: ${x.message}` })); return json({ ok: results.every(x => x.status !== "failed"), diagnostics });
+      const results = await runVerify(context); const checked = results.filter(x => x.status !== "skipped").length; const diagnostics = results.map(x => ({ severity: x.status === "failed" ? "error" : "notice", message: `${x.targetId}: ${x.message}` })); return json({ ok: results.every(x => x.status !== "failed"), checked, diagnostics });
     }
     if (pathname === "/api/vault/status" && request.method === "GET") {
       const [vault, scope] = await Promise.all([getVault(), resolveScope(options.storeRoot, options.localMachine ?? machineId)]);

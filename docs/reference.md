@@ -53,7 +53,7 @@ trousse discover
 trousse adopt example-mcp
 ```
 
-`init` creates the store and records discovered harnesses in `machine.json`. Running it again is safe: the existing store stays, and harnesses that were not recorded yet are merged in. `discover` scans this machine and prints each harness's config and skills paths. It does not print skill or MCP ids. MCP ids come from the harness config files, and skill ids are the directory names under each printed skills path (or pick items with **Discover & adopt** in the Web UI).
+`init` creates the store and records discovered harnesses in `machine.json`. Running it again is safe: the existing store stays, and harnesses that were not recorded yet are merged in. `discover` scans this machine's config and skills paths and the supported native CLIs on `PATH`. An installed CLI is listed even when it has no user config yet, using its default config and skills paths. It does not print skill or MCP ids. MCP ids come from the harness config files, and skill ids are the directory names under each printed skills path (or pick items with **Discover & adopt** in the Web UI).
 
 `adopt` copies the ids you name into the store. `trousse adopt` with no ids adopts nothing. Pass every id you want, for example `trousse adopt example-mcp other-skill`. `--shared` writes the shared layer instead of this machine only.
 
@@ -78,7 +78,7 @@ trousse doctor
 trousse verify
 ```
 
-`doctor` reports store and harness problems. `verify` checks the supported native harness CLIs, skips Antigravity and any CLI that is missing, and exits non-zero when a check fails.
+`doctor` reports store problems and checks installed harness paths and configuration, including custom paths saved in `machine.json`. `verify` checks installed native harness CLIs, skips Antigravity and unsupported custom paths, and exits non-zero when a check fails. Missing native CLIs do not produce skipped results.
 
 Scripts that must apply one exact plan can read `planDigest` from `trousse plan --json` and run `trousse apply --digest PLAN_DIGEST`. That apply refuses if the plan changed. `--force` applies when the plan lists conflicts.
 
@@ -229,7 +229,7 @@ A joined machine keeps a local cache of the store and reconnects through `trouss
 | `version`, `--version`, `-v`, `-V` | Print the version and exit |
 | `--help`, `-h`, `help` | Print usage (`--help` / `-h` also work on any subcommand) |
 | `init` | Create the store and merge newly discovered harnesses into `machine.json` |
-| `discover` | Scan harnesses on this machine |
+| `discover` | Scan user config paths and supported native CLIs on this machine |
 | `adopt ID [ID...]` | Copy those skills and MCPs into the store. No ids adopts nothing. `--shared` writes the shared layer |
 | `remap TARGET` | Point a harness at another config or skills directory (`--config`, `--skills`) |
 | `effective` | Print the merged shared and machine configuration |
@@ -237,7 +237,7 @@ A joined machine keeps a local cache of the store and reconnects through `trouss
 | `apply` | Write the plan. `--digest PLAN_DIGEST` requires that digest. `--force` applies conflicts |
 | `rollback APPLICATION_ID` | Undo one apply. The id is in the `apply` output |
 | `doctor` | Report store and harness problems |
-| `verify` | Check supported native harness CLIs. Skips Antigravity and any missing or unsupported CLI. Exit status is 1 when a check fails |
+| `verify` | Check installed native harness CLIs. Skips Antigravity and unsupported custom paths. Exit status is 1 when a check fails |
 | `export FILE` | Write a `.trousse` bundle. `--include-machines=false` keeps only `shared/` |
 | `import FILE` | Restore a bundle. `--overwrite` replaces existing files |
 | `ui` | Local Web UI on `127.0.0.1:3141` (`--port`, `--open`). `--host` must be `127.0.0.1` |

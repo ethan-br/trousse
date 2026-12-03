@@ -84,7 +84,7 @@ export const api = {
   discover: (): Promise<DiscoveryResult> => post("/api/discover"),
   adopt: (items: readonly { id: string; kind: "skill" | "mcp"; harness: AdapterId; targetId?: string; scope: ScopeId }[]): Promise<unknown> => post("/api/adopt", { items }),
   doctor: (machineId?: string): Promise<{ diagnostics: readonly Diagnostic[] }> => get(`/api/doctor${query("machineId", machineId)}`),
-  verify: (machineId?: string): Promise<{ ok: boolean; diagnostics: readonly Diagnostic[] }> => post("/api/verify", machineId ? { machineId } : {}),
+  verify: (machineId?: string): Promise<{ ok: boolean; checked: number; diagnostics: readonly Diagnostic[] }> => post("/api/verify", machineId ? { machineId } : {}),
   vault: {
     status: (): Promise<VaultStatus> => get("/api/vault/status"),
     setSecret: (name: string, value: string): Promise<{ name: string }> => post("/api/vault/secrets", { name, value }),

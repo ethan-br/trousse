@@ -3,6 +3,7 @@ import path from "node:path";
 import { ADAPTER_IDS, type AdapterId } from "../schema";
 import { ADAPTER_REGISTRY } from "./index";
 import { findT3AntigravityTargets } from "./antigravity";
+import { detectInstalledAdapters } from "./installed";
 import type { AdapterTarget, NativeEntry } from "./types";
 import { containRoot } from "../storage";
 
@@ -28,7 +29,7 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const paths = pathFor(platform);
-  const home = options.homeDir ?? env[platform === "win32" ? "USERPROFILE" : "HOME"] ?? "";
+  const home = options.homeDir ?? env[platform === "win32" ? "USERPROFILE" : "HOME"] ?? env[platform === "win32" ? "HOME" : "USERPROFILE"] ?? "";
   if (!home) return [];
   const result: AdapterTarget[] = [];
   for (const id of ADAPTER_IDS) result.push(platformPaths(id, home, paths));
@@ -43,6 +44,11 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
       try { await fs.access(candidate); present = true; break; } catch { /* Not installed here. */ }
     }
     if (present) existing.push(target);
+  }
+  const installed = await detectInstalledAdapters({ env, platform });
+  for (const id of installed) {
+    if (existing.some((target) => target.adapter === id || target.id === id)) continue;
+    existing.push(platformPaths(id, home, paths));
   }
   return existing;
 };

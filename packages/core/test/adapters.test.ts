@@ -9,6 +9,26 @@ describe("harness adapters", () => {
     expect(Object.keys(ADAPTER_REGISTRY).sort()).toEqual(["antigravity", "claude-code", "codex", "cursor", "opencode"]);
   });
 
+  test("discovers an installed CLI even when it has no user config or skills directory", async () => {
+    if (process.platform === "win32") return;
+    await withTempDir(async (machineHome) => {
+      const daemonHome = path.join(machineHome, "service-home");
+      const bin = path.join(machineHome, "bin");
+      await fs.mkdir(bin, { recursive: true });
+      const codex = path.join(bin, "codex");
+      await fs.writeFile(codex, "placeholder");
+      await fs.chmod(codex, 0o755);
+      const { discoverTargets } = await import("../src/adapters/discover");
+      const targets = await discoverTargets({ homeDir: machineHome, env: { HOME: daemonHome, PATH: bin } });
+      expect(targets).toContainEqual({
+        id: "codex",
+        adapter: "codex",
+        config: path.join(machineHome, ".codex", "config.toml"),
+        skills: path.join(machineHome, ".codex", "skills"),
+      });
+    });
+  });
+
   test("Codex patches one nested table and preserves comments and unrelated settings", async () => {
     await withTempDir(async (dir) => {
       const file = path.join(dir, "config.toml");

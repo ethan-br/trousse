@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { ConflictError, LockError, StorageError, SyncConflictError, ValidationError } from "./errors";
 import { resolveScope } from "./resolver";
-import { ADAPTER_REGISTRY, detectShadowMcps, isCursorAgentCli, type AdapterTarget, type HarnessAdapter } from "./adapters";
+import { ADAPTER_REGISTRY, detectInstalledAdapters, detectShadowMcps, discoverTargets, resolveExecutableOnPath, type AdapterTarget, type HarnessAdapter } from "./adapters";
 import { DAEMON_ENDPOINT_MISMATCH, DAEMON_PROXY_WARNING, isTrousseManagedNative, shouldProxyMcp, unmanagedEnvRefs, wiredMcpConfig } from "./mcp-wire";
 import { ensureProxyEndpoint, localDaemonStatus, readProxyEndpoint, type ProxyEndpoint } from "./proxy-state";
 import {
@@ -23,6 +23,10 @@ export interface EngineContext {
   readonly storeRoot: string;
   readonly stateDir: string;
   readonly machineId: string;
+  /** The machine user's home, which may differ from a daemon's HOME. */
+  readonly homeDir?: string;
+  /** Runtime environment override, primarily for callers that manage a separate machine environment. */
+  readonly env?: NodeJS.ProcessEnv;
   readonly targets?: readonly AdapterTarget[];
   readonly machineConfigPath?: string;
   readonly backupRetention?: number;
@@ -180,6 +184,47 @@ const defaultTargets = async (ctx: EngineContext, capturedMachine?: PathSnapshot
   return Object.entries(config.targets).map(([id, target]) => ({ id, ...target }));
 };
 
+const homeFromTarget = (target: AdapterTarget): string | undefined => {
+  const adapterId = target.adapter ?? target.id as AdapterId;
+  const config = path.resolve(target.config);
+  const parent = path.dirname(config);
+  if (adapterId === "claude-code" && path.basename(config) === ".claude.json") return parent;
+  if (adapterId === "codex" && path.basename(config) === "config.toml" && path.basename(parent) === ".codex") return path.dirname(parent);
+  if (adapterId === "cursor" && path.basename(config) === "mcp.json" && path.basename(parent) === ".cursor") return path.dirname(parent);
+  if (adapterId === "opencode" && path.basename(config) === "opencode.json" && path.basename(parent) === "opencode" && path.basename(path.dirname(parent)) === ".config") return path.dirname(path.dirname(parent));
+  if (adapterId === "antigravity" && path.basename(config) === "mcp_config.json" && path.basename(parent) === "config" && path.basename(path.dirname(parent)) === ".gemini") return path.dirname(path.dirname(parent));
+  if (adapterId === "antigravity" && target.id.startsWith("t3-antigravity-")) {
+    const marker = `${path.sep}.t3${path.sep}userdata${path.sep}providers${path.sep}antigravity${path.sep}`;
+    const index = config.indexOf(marker);
+    if (index >= 0) return config.slice(0, index) || path.parse(config).root;
+  }
+  return undefined;
+};
+
+const machineHome = (ctx: EngineContext, targets: readonly AdapterTarget[]): string | undefined => {
+  if (ctx.homeDir) return ctx.homeDir;
+  const configuredHome = targets.map(homeFromTarget).find((home): home is string => home !== undefined);
+  return configuredHome ?? (ctx.env ?? process.env)[process.platform === "win32" ? "USERPROFILE" : "HOME"];
+};
+
+const hasTargetProfile = async (target: AdapterTarget): Promise<boolean> =>
+  (await fs.stat(target.config).then((stat) => stat.isFile(), () => false))
+  || (await fs.stat(target.skills).then((stat) => stat.isDirectory(), () => false));
+
+const isInstalledTarget = async (target: AdapterTarget, installed: ReadonlySet<AdapterId>): Promise<boolean> => {
+  const adapter = target.adapter ?? target.id as AdapterId;
+  if (adapter === "antigravity" && target.id.startsWith("t3-antigravity-")) return hasTargetProfile(target);
+  return installed.has(adapter) || (adapter === "antigravity" && await hasTargetProfile(target));
+};
+
+const inspectionTargets = async (ctx: EngineContext, configured: readonly AdapterTarget[]): Promise<readonly AdapterTarget[]> => {
+  const env = ctx.env ?? process.env;
+  const homeDir = machineHome(ctx, configured);
+  const configuredAdapters = new Set(configured.map((target) => target.adapter ?? target.id));
+  const discovered = await discoverTargets({ homeDir, env });
+  return [...configured, ...discovered.filter((target) => !configuredAdapters.has(target.adapter ?? target.id))];
+};
+
 const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
   const syncConflicts = await detectSyncConflicts(ctx.storeRoot);
   if (syncConflicts.length > 0) throw new SyncConflictError({ message: "resolve sync conflicts before planning", files: syncConflicts });
@@ -198,6 +243,7 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
   const machinePath = ctx.machineConfigPath ?? path.join(ctx.stateDir, "machine.json");
   const capturedMachine = await capture(machinePath);
   const targets = await defaultTargets(ctx, capturedMachine);
+  const installedAdapters = await detectInstalledAdapters({ env: ctx.env });
   const ownershipPath = path.join(ctx.stateDir, "ownership.json");
   const ownershipSnapshot = await capture(ownershipPath);
   const ownershipValue = ownershipSnapshot?.kind === "file" ? JSON.parse(Buffer.from(ownershipSnapshot.bytes, "base64").toString("utf8")) as unknown : undefined;
@@ -250,6 +296,7 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
       documentsByPath.set(documentKey, native);
     }
     documents.set(target.id, native);
+    const noticesEligible = await isInstalledTarget(target, installedAdapters);
     const nativeEntries = new Map(native.readEntries().map((entry) => [entry.id, entry]));
     const physicalSkillsRoot = await canonicalizePath(target.skills);
     for (const [id, skill] of Object.entries(scope.skills)) {
@@ -301,12 +348,14 @@ const planMachineUnlocked = async (ctx: EngineContext): Promise<PlanResult> => {
         changedFields: current ? Object.keys(nativeConfig).filter((field) => JSON.stringify(current.value[field]) !== JSON.stringify(nativeConfig[field])) : Object.keys(nativeConfig),
         beforeHash: textHash(before), afterHash: textHash(after) });
       const nativeOAuth = config.auth === "oauth" || config.oauth?.mode === "native";
-      if (!proxied && nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) warnings.push(`${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.`);
+      if (noticesEligible && !proxied && nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) warnings.push(`${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.`);
       const literalInterpolation = Object.values(config.env ?? {}).some((value) => /\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(value));
       const unhandledRefs = unmanagedEnvRefs(config, adapter).length > 0 || (!proxied && Boolean(config.header_refs && Object.keys(config.header_refs).length > 0));
-      if (!adapter.capabilities.supportsEnvInterpolation && (unhandledRefs || literalInterpolation)) warnings.push(`${adapter.displayName} does not interpolate environment variables for ${id}; use proxy-managed auth or literal values.`);
+      if (noticesEligible && !adapter.capabilities.supportsEnvInterpolation && (unhandledRefs || literalInterpolation)) warnings.push(`${adapter.displayName} does not interpolate environment variables for ${id}; use proxy-managed auth or literal values.`);
     }
-    for (const warning of adapter.doctorWarnings?.(target, native.readEntries()) ?? []) warnings.push(warning);
+    if (noticesEligible) {
+      for (const warning of adapter.doctorWarnings?.(target, native.readEntries()) ?? []) warnings.push(warning);
+    }
   }
   for (const owned of ownership.entries) {
     if (owned.kind !== "mcp") continue;
@@ -1008,72 +1057,69 @@ export const remapTarget = async (ctx: EngineContext, targetId: string, nextPath
   });
 };
 
-export interface DoctorOptions { readonly checkExecutables?: boolean; }
+export interface DoctorOptions {
+  readonly checkExecutables?: boolean;
+  readonly resolveExecutable?: (name: string) => Promise<string | null>;
+}
 export interface DoctorResult { readonly ok: boolean; readonly findings: readonly { readonly level: "error" | "warning"; readonly message: string }[]; }
-
-const resolveExecutableOnPath = async (command: string): Promise<string | null> => {
-  const candidates = (process.env[process.platform === "win32" ? "PATH" : "PATH"] ?? "").split(path.delimiter);
-  for (const dir of candidates) {
-    const file = path.join(dir, command);
-    try { await fs.access(file, fsConstants.X_OK); return await fs.realpath(file); } catch { /* Try next PATH entry. */ }
-    if (process.platform === "win32") {
-      for (const ext of (process.env["PATHEXT"] ?? ".EXE;.CMD;.BAT").split(";")) {
-        try { await fs.access(`${file}${ext}`, fsConstants.F_OK); return await fs.realpath(`${file}${ext}`); } catch { /* Try next extension. */ }
-      }
-    }
-  }
-  return null;
-};
-
-const executableOnPath = async (command: string): Promise<boolean> => (await resolveExecutableOnPath(command)) !== null;
 
 export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {}): Promise<DoctorResult> => {
   const findings: { level: "error" | "warning"; message: string }[] = [];
   for (const file of await detectSyncConflicts(ctx.storeRoot)) findings.push({ level: "error", message: `sync conflict file: ${file}` });
-  const targets = await defaultTargets(ctx);
+  const targets = await inspectionTargets(ctx, await defaultTargets(ctx));
+  const env = ctx.env ?? process.env;
+  const installedAdapters = await detectInstalledAdapters({
+    env,
+    resolveExecutable: options.resolveExecutable,
+  });
+  const resolve = options.resolveExecutable ?? ((command: string) => resolveExecutableOnPath(command, env));
   const scope = await resolveScope(ctx.storeRoot, ctx.machineId);
   let proxiedMcp = false;
+  const installedTargets: AdapterTarget[] = [];
   for (const target of targets) {
-    try {
-      await fs.access(path.dirname(target.config));
-    } catch { findings.push({ level: "warning", message: `target config directory is missing: ${target.id}` }); }
-    try { await fs.access(target.skills); }
-    catch { findings.push({ level: "warning", message: `target skills directory is missing: ${target.id}` }); }
     const adapterId = target.adapter ?? target.id as AdapterId;
     const adapter = ADAPTER_REGISTRY[adapterId];
     if (!adapter) { findings.push({ level: "warning", message: `unknown adapter for ${target.id}` }); continue; }
-    if (adapter.id === "cursor") {
-      const agentPath = await resolveExecutableOnPath("agent");
-      if (agentPath !== null && !isCursorAgentCli(agentPath)) findings.push({ level: "warning", message: "agent resolves to a different product; Cursor CLI checks were skipped." });
+    const noticesEligible = await isInstalledTarget(target, installedAdapters);
+    if (noticesEligible) installedTargets.push(target);
+    if (noticesEligible) {
+      try { await fs.access(path.dirname(target.config)); }
+      catch { findings.push({ level: "warning", message: `target config directory is missing: ${target.id}` }); }
+      try { await fs.access(target.skills); }
+      catch { findings.push({ level: "warning", message: `target skills directory is missing: ${target.id}` }); }
     }
-    if (target.id.startsWith("t3-antigravity-")) {
-      const home = process.env["HOME"] ?? process.env["USERPROFILE"] ?? "";
+    if (noticesEligible && target.id.startsWith("t3-antigravity-")) {
+      const home = machineHome(ctx, targets) ?? env["HOME"] ?? env["USERPROFILE"] ?? "";
       const expectedRoot = path.join(home, ".t3", "userdata", "providers", "antigravity");
       if (!home || !path.resolve(target.config).startsWith(`${path.resolve(expectedRoot)}${path.sep}`)) findings.push({ level: "warning", message: `T3 provider home for ${target.id} differs from the current provider path; rediscover targets.` });
     }
-    try {
-      await (await containRoot(path.dirname(target.config))).assertContained(target.config);
-      const doc = await adapter.readDocument(target.config);
-      for (const mcp of doc.legacyEntries ?? []) findings.push({ level: "warning", message: `OpenCode ${mcp} uses legacy mcp.servers format; move it to top-level mcp.${mcp}.` });
-      const warnings = adapter.doctorWarnings?.(target, doc.readEntries()) ?? [];
-      for (const message of warnings) findings.push({ level: "warning", message });
-      if (options.checkExecutables !== false) {
-        for (const entry of doc.readEntries()) {
-          const commandValue = entry.value["command"];
-          const command = typeof commandValue === "string" ? commandValue : Array.isArray(commandValue) && typeof commandValue[0] === "string" ? commandValue[0] : undefined;
-          if (command && !path.isAbsolute(command) && !(await executableOnPath(command))) findings.push({ level: "warning", message: `local executable is missing for ${target.id}/${entry.id}` });
+    if (noticesEligible) {
+      try {
+        await (await containRoot(path.dirname(target.config))).assertContained(target.config);
+        const doc = await adapter.readDocument(target.config);
+        for (const mcp of doc.legacyEntries ?? []) findings.push({ level: "warning", message: `OpenCode ${mcp} uses legacy mcp.servers format; move it to top-level mcp.${mcp}.` });
+        const warnings = adapter.doctorWarnings?.(target, doc.readEntries()) ?? [];
+        for (const message of warnings) findings.push({ level: "warning", message });
+        if (options.checkExecutables !== false) {
+          for (const entry of doc.readEntries()) {
+            const commandValue = entry.value["command"];
+            const command = typeof commandValue === "string" ? commandValue : Array.isArray(commandValue) && typeof commandValue[0] === "string" ? commandValue[0] : undefined;
+            if (command && !path.isAbsolute(command) && !(await resolve(command))) findings.push({ level: "warning", message: `local executable is missing for ${target.id}/${entry.id}` });
+          }
         }
-      }
-    } catch (error) { findings.push({ level: "error", message: `cannot read target config for ${target.id}: ${error instanceof Error ? error.message : String(error)}` }); }
+      } catch (error) { findings.push({ level: "error", message: `cannot read target config for ${target.id}: ${error instanceof Error ? error.message : String(error)}` }); }
+    }
     for (const [id, item] of Object.entries(scope.mcps)) {
       const config = item.specs[adapter.id];
       if (!item.enabled || !config) continue;
       const proxied = shouldProxyMcp(config, adapter);
       if (proxied) proxiedMcp = true;
       const nativeOAuth = config.auth === "oauth" || config.oauth?.mode === "native";
-      if (!proxied && nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) findings.push({ level: "warning", message: `${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.` });
-      if (!proxied && nativeOAuth && adapter.capabilities.loginCommandHint) findings.push({ level: "warning", message: `After applying ${id}, run ${adapter.capabilities.loginCommandHint}.` });
-      for (const ref of unmanagedEnvRefs(config, adapter)) if (process.env[ref] === undefined) findings.push({ level: "warning", message: `environment reference ${ref} is missing for ${adapter.displayName}/${id}` });
+      if (noticesEligible) {
+        if (!proxied && nativeOAuth && !adapter.capabilities.supportsRemoteOAuth) findings.push({ level: "warning", message: `${adapter.displayName} does not support native OAuth for ${id}; use proxy-managed auth.` });
+        if (!proxied && nativeOAuth && adapter.capabilities.loginCommandHint) findings.push({ level: "warning", message: `After applying ${id}, run ${adapter.capabilities.loginCommandHint}.` });
+        for (const ref of unmanagedEnvRefs(config, adapter)) if (env[ref] === undefined) findings.push({ level: "warning", message: `environment reference ${ref} is missing for ${adapter.displayName}/${id}` });
+      }
     }
   }
   if (proxiedMcp) {
@@ -1085,7 +1131,7 @@ export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {})
     if (!daemon.running) findings.push({ level: "warning", message: DAEMON_PROXY_WARNING });
     else if (!endpointInvalid && endpoint && daemon.port !== undefined && daemon.proxyToken !== undefined && (daemon.port !== endpoint.port || daemon.proxyToken !== endpoint.proxyToken)) findings.push({ level: "warning", message: DAEMON_ENDPOINT_MISMATCH });
   }
-  for (const shadow of await detectShadowMcps(targets)) findings.push({ level: "warning", message: `${shadow.reason}: ${shadow.targetId}/${shadow.mcpId}` });
+  for (const shadow of await detectShadowMcps(installedTargets)) findings.push({ level: "warning", message: `${shadow.reason}: ${shadow.targetId}/${shadow.mcpId}` });
   return { ok: findings.every((item) => item.level !== "error"), findings };
 };
 
@@ -1112,14 +1158,24 @@ const defaultRunner = async (command: readonly string[], timeoutMs: number, env?
 export const runVerify = async (ctx: EngineContext, options: VerifyOptions = {}): Promise<readonly VerifyResult[]> => {
   const results: VerifyResult[] = [];
   const run = options.run ?? defaultRunner;
-  const resolveExecutable = options.resolveExecutable ?? resolveExecutableOnPath;
-  for (const target of await defaultTargets(ctx)) {
+  const baseEnv = ctx.env ?? process.env;
+  const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000);
+  const resolveExecutable = options.resolveExecutable ?? ((name: string) => resolveExecutableOnPath(name, baseEnv));
+  let installed: ReadonlySet<AdapterId> | undefined;
+  for (const target of await inspectionTargets(ctx, await defaultTargets(ctx))) {
     const adapterId = target.adapter ?? target.id as AdapterId;
     const adapter = ADAPTER_REGISTRY[adapterId];
     if (!adapter) { results.push({ targetId: target.id, status: "skipped", message: "unknown adapter" }); continue; }
     const command = adapter.capabilities.verifyCommand;
-    const env: NodeJS.ProcessEnv = {};
-    if (adapterId === "antigravity") { results.push({ targetId: target.id, status: "skipped", message: "Gemini CLI reads settings.json, not Antigravity's mcp_config.json" }); continue; }
+    const env: NodeJS.ProcessEnv = { ...baseEnv };
+    if (adapterId === "antigravity") {
+      installed ??= await detectInstalledAdapters({ resolveExecutable });
+      if (await isInstalledTarget(target, installed)) results.push({ targetId: target.id, status: "skipped", message: "Native verification is unavailable for Antigravity." });
+      continue;
+    }
+    const cursorAgent = adapterId === "cursor" ? await resolveExecutable("cursor-agent") : null;
+    const resolved = cursorAgent ?? await resolveExecutable(command[0]!);
+    if (!resolved) continue;
     const targetHome = adapterId === "claude-code" ? path.dirname(target.config)
       : adapterId === "opencode" ? path.dirname(path.dirname(path.dirname(target.config)))
         : path.dirname(path.dirname(target.config));
@@ -1137,6 +1193,11 @@ export const runVerify = async (ctx: EngineContext, options: VerifyOptions = {})
       env["OPENCODE_CONFIG_DIR"] = undefined;
     }
     if (adapterId === "cursor") {
+      if (!cursorAgent) {
+        let identity = await run([resolved, "--version"], timeoutMs, env);
+        if (identity.code !== 0 || !/\bcursor\b/i.test(identity.output)) identity = await run([resolved, "--help"], timeoutMs, env);
+        if (identity.code !== 0 || !/\bcursor\b/i.test(identity.output)) continue;
+      }
       const home = path.dirname(path.dirname(target.config));
       if (path.basename(target.config) !== "mcp.json" || path.basename(path.dirname(target.config)) !== ".cursor" || path.resolve(target.config) !== path.resolve(home, ".cursor", "mcp.json")) { results.push({ targetId: target.id, status: "skipped", message: "custom config path cannot be verified via Cursor CLI" }); continue; }
       env["HOME"] = home;
@@ -1145,23 +1206,10 @@ export const runVerify = async (ctx: EngineContext, options: VerifyOptions = {})
     if (adapterId === "claude-code" && path.resolve(target.config) !== path.resolve(targetHome, ".claude.json")) {
       results.push({ targetId: target.id, status: "skipped", message: "custom config path cannot be verified via Claude Code CLI" }); continue;
     }
-    if (command[0] === "agent") {
-      const resolved = await resolveExecutable("agent");
-      if (!resolved) { results.push({ targetId: target.id, status: "skipped", message: "agent not found on PATH; skipping Cursor verification" }); continue; }
-      let identity = await run([resolved, "--version"], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env);
-      if (!/cursor/i.test(identity.output)) identity = await run([resolved, "--help"], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env);
-      if (identity.code !== 0 || !/cursor/i.test(identity.output)) { results.push({ targetId: target.id, status: "skipped", message: "agent did not identify itself as Cursor; skipping verification" }); continue; }
-      const result = await run([resolved, ...command.slice(1)], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env);
-      results.push({ targetId: target.id, status: result.code === 0 ? "verified" : "failed", message: result.code === 0 ? "native CLI responded" : `native CLI exited ${result.code}` });
-      continue;
-    } else if (!(await resolveExecutable(command[0]!))) {
-      results.push({ targetId: target.id, status: "skipped", message: `${command[0]} not found on PATH` }); continue;
-    }
-    const resolved = await resolveExecutable(command[0]!);
     let cwd: string | undefined;
     if (adapterId === "opencode") cwd = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-opencode-verify-"));
     let result: { code: number; output: string };
-    try { result = await run([resolved!, ...command.slice(1)], Math.min(Math.max(options.timeoutMs ?? 5_000, 100), 30_000), env, cwd); }
+    try { result = await run([resolved, ...command.slice(1)], timeoutMs, env, cwd); }
     finally { if (cwd) await fs.rm(cwd, { recursive: true, force: true }); }
     results.push({ targetId: target.id, status: result.code === 0 ? "verified" : "failed", message: result.code === 0 ? "native CLI responded" : `native CLI exited ${result.code}` });
   }

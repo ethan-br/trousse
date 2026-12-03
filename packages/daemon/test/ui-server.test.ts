@@ -62,6 +62,28 @@ describe("local UI server", () => {
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 
+  test("doctor and verify web routes omit notices for a stale target whose CLI is unavailable", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-stale-target-"));
+    const stateDir = path.join(dir, "state");
+    const storeRoot = path.join(dir, "store");
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({
+      machine: "test", sync: { mode: "folder", storePath: storeRoot },
+      targets: { codex: { adapter: "codex", config: path.join(dir, "stale", "config.toml"), skills: path.join(dir, "stale", "skills") } },
+    }));
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", homeDir: path.join(dir, "machine-home"), env: { HOME: path.join(dir, "daemon-home"), PATH: "" }, port: 0 });
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const authResponse = await fetch(`${origin}/api/auth/me`);
+      const auth = await authResponse.json() as { csrfToken: string };
+      const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
+      const doctor = await fetch(`${origin}/api/doctor`, { headers: { cookie } });
+      expect(await doctor.json()).toEqual({ diagnostics: [] });
+      const verify = await fetch(`${origin}/api/verify`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" });
+      expect(await verify.json()).toEqual({ ok: true, checked: 0, diagnostics: [] });
+    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
+  }, 15_000);
+
   test("saves and reloads a skill from its configured custom path", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-custom-skill-")); const storeRoot = path.join(dir, "store");
     const server = await startLocalUiServer({ storeRoot, stateDir: path.join(dir, "state"), machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;

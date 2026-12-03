@@ -187,13 +187,14 @@ describe("integrated CLI commands", () => {
     try {
       await mkdir(path.join(home, ".codex", "skills"), { recursive: true });
       await writeFile(path.join(home, ".codex", "config.toml"), "\n");
-      const init = await run(home, ["--store", store, "--state-dir", state, "--config-dir", home, "init"]);
+      const env = { PATH: "" };
+      const init = await run(home, ["--store", store, "--state-dir", state, "--config-dir", home, "init"], undefined, undefined, env);
       expect(init.exitCode).toBe(0);
       await mkdir(path.join(home, ".cursor"), { recursive: true });
       await writeFile(path.join(home, ".cursor", "mcp.json"), "{}\n");
       const before = await readFile(machinePath, "utf8");
       expect(before).not.toContain("cursor");
-      const child = Bun.spawn([process.execPath, cli, "--store", store, "--state-dir", state, "--config-dir", home, "ui", "--port", "0"], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
+      const child = Bun.spawn([process.execPath, cli, "--store", store, "--state-dir", state, "--config-dir", home, "ui", "--port", "0"], { env: { ...process.env, HOME: home, USERPROFILE: home, ...env }, stdout: "pipe", stderr: "pipe" });
       proc = child;
       const reader = child.stdout.getReader();
       const decoder = new TextDecoder();
