@@ -40,8 +40,7 @@
 .onboarding-sources ul, .onboarding-message ul { list-style: disc; padding-left: 20px; }
 .onboarding-sources li code { display: block; color: var(--muted); }
 .onboarding-sources li + li { margin-top: 6px; }
-.onboarding-sources p { margin-top: 6px; }
-.onboarding-destination { margin: 0; min-width: 0; }
+.onboarding-destination { margin: 0; min-width: 0; border: 0; padding: 0; }
 .onboarding-scope-options { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .onboarding-scope-option { display: flex; align-items: flex-start; gap: 10px; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 5px; cursor: pointer; }
 .onboarding-scope-option:has(input:checked) { border-color: var(--blue); background: var(--canvas); }

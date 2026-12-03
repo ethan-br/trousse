@@ -5,8 +5,7 @@ import { adoptionKey, defaultAdoptionKeys } from "../lib/onboarding-selection";
 
 interface Props {
   onClose: (adoptedScope?: ScopeId) => void;
-  defaultScope: `machine:${string}`;
-  machineName: string;
+  machine: { id: string; name: string } | undefined;
   isHub: boolean;
   hasExistingConfig: boolean;
 }
@@ -16,12 +15,14 @@ type Scan =
   | { status: "failed"; message: string }
   | { status: "ready"; result: DiscoveryResult };
 
-export function OnboardingModal({ onClose, defaultScope, machineName, isHub, hasExistingConfig }: Props) {
+export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: Props) {
   const dialogRef = useRef<HTMLElement>(null);
   const [scan, setScan] = useState<Scan>({ status: "loading" });
   const [scanAttempt, setScanAttempt] = useState(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [scope, setScope] = useState<ScopeId>(isHub ? "shared" : defaultScope);
+  const machineScope = machine ? `machine:${machine.id}` as const : undefined;
+  const [selectedScope, setSelectedScope] = useState<ScopeId>(isHub ? "shared" : machineScope ?? "shared");
+  const scope = machineScope === selectedScope ? selectedScope : "shared";
   const [adoptionError, setAdoptionError] = useState("");
   const [adoptionResult, setAdoptionResult] = useState<(AdoptionResult & { requested: number }) | null>(null);
   const [adoptedScope, setAdoptedScope] = useState<ScopeId>();
@@ -115,7 +116,7 @@ export function OnboardingModal({ onClose, defaultScope, machineName, isHub, has
               const key = adoptionKey(item.kind, item);
               return <label className="adopt-item" key={key}>
                 <input type="checkbox" checked={Boolean(item.adopted) || selected.has(key)} disabled={Boolean(item.adopted) || busy || Boolean(adoptionResult)}
-                  onChange={() => toggle(key)} aria-label={`${item.name}, ${item.kind === "skill" ? "skill" : "MCP server"}, ${item.targetId ?? item.harness}`} />
+                  onChange={() => toggle(key)} aria-label={`${item.name}, ${item.kind === "skill" ? "skill" : "MCP server"}, ${item.targetId ?? item.harness}${item.adopted ? ", already adopted" : ""}`} />
                 <span className="onboarding-item-copy">
                   <strong>{item.name}</strong>
                   <small>{item.kind === "skill" ? "Skill" : "MCP server"} · {item.targetId ?? item.harness}</small>
@@ -135,24 +136,31 @@ export function OnboardingModal({ onClose, defaultScope, machineName, isHub, has
             <summary tabIndex={0}>Tool locations checked</summary>
             <ul>{result.harnesses.map(harness => <li key={`${harness.id}:${harness.name}`}>
               <strong>{harness.name}</strong>
-              <code>{harness.available ? (harness.path ?? "No path reported") : "Location unavailable"}</code>
+              {harness.path && <code>{harness.path}</code>}
+              {!harness.available && <p>Location unavailable</p>}
+              {harness.available && !harness.path && <p>No path reported</p>}
             </li>)}</ul>
           </details>}
         </section>
 
-        {hasAdoptableItems && !adoptionResult && <fieldset className="onboarding-section onboarding-destination" disabled={busy}>
-          <legend>2. Choose a destination</legend>
-          <div className="onboarding-scope-options">
-            <label className="onboarding-scope-option">
-              <input type="radio" name="adoption-scope" value={defaultScope} checked={scope === defaultScope} onChange={() => setScope(defaultScope)} />
-              <span><strong>{isHub ? "Hub host" : "This machine"}</strong><small>Save for {machineName} only.</small></span>
-            </label>
-            <label className="onboarding-scope-option">
-              <input type="radio" name="adoption-scope" value="shared" checked={scope === "shared"} onChange={() => setScope("shared")} />
-              <span><strong>Shared</strong><small>Save in the workspace’s shared config for its machines to inherit.</small></span>
-            </label>
-          </div>
-        </fieldset>}
+        {hasAdoptableItems && !adoptionResult && <section className="onboarding-section">
+          {machine && machineScope ? <fieldset className="onboarding-destination" disabled={busy}>
+            <legend>2. Choose a destination</legend>
+            <div className="onboarding-scope-options">
+              <label className="onboarding-scope-option">
+                <input type="radio" name="adoption-scope" value={machineScope} checked={scope === machineScope} onChange={() => setSelectedScope(machineScope)} />
+                <span><strong>{isHub ? "Hub host" : "This machine"}</strong><small>Save for {machine.name} only.</small></span>
+              </label>
+              <label className="onboarding-scope-option">
+                <input type="radio" name="adoption-scope" value="shared" checked={scope === "shared"} onChange={() => setSelectedScope("shared")} />
+                <span><strong>Shared</strong><small>Save in the workspace’s shared config for its machines to inherit.</small></span>
+              </label>
+            </div>
+          </fieldset> : <>
+            <h3>2. Save to Shared</h3>
+            <p>Discovered items will go in the shared config for the workspace’s machines to inherit.</p>
+          </>}
+        </section>}
       </>}
 
       {adoptionError && <div className="onboarding-message onboarding-error" role="alert">
@@ -160,14 +168,14 @@ export function OnboardingModal({ onClose, defaultScope, machineName, isHub, has
         <p>{adoptionError} You can retry with your current selection.</p>
       </div>}
       {adoptionResult && <div className="onboarding-message" role="status">
-        <strong>Adopted {adoptionResult.adopted.length} of {adoptionResult.requested} selected items</strong>
+        <strong>Adopted {adoptionResult.adopted.length} of {adoptionResult.requested} selected {adoptionResult.requested === 1 ? "item" : "items"}</strong>
         {adoptionResult.skipped.length > 0 && <ul>{adoptionResult.skipped.map((reason, index) => <li key={index}>{reason}</li>)}</ul>}
         <p>Scan again to refresh the list and review what can still be adopted.</p>
         <button className="secondary-button" onClick={scanAgain}>Scan again</button>
       </div>}
 
       <div className="drawer-foot onboarding-footer">
-        <button className="quiet-button" onClick={close} disabled={busy}>{adoptionResult ? "Done" : hasExistingConfig ? "Close" : "Skip for now"}</button>
+        <button className="quiet-button" onClick={close} disabled={busy}>{adoptionResult || adoptedScope ? "Done" : hasExistingConfig ? "Close" : "Skip for now"}</button>
         {hasAdoptableItems && !adoptionResult && <div>
           <p>Use <strong>Review &amp; apply</strong> when you’re ready to update your tools.</p>
           <button className="primary-button" disabled={busy || selected.size === 0} onClick={() => void adopt()}>
