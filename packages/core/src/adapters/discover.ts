@@ -39,8 +39,9 @@ export const discoverTargets = async (options: DiscoverOptions = {}): Promise<re
   const existing: AdapterTarget[] = [];
   for (const target of candidates) {
     let present = false;
-    for (const candidate of [target.config, target.skills]) {
-      try { await fs.access(candidate); present = true; break; } catch { /* Not installed here. */ }
+    try { present = (await fs.stat(target.config)).isFile(); } catch { /* Not installed here. */ }
+    if (!present) {
+      try { present = (await fs.stat(target.skills)).isDirectory(); } catch { /* Not installed here. */ }
     }
     if (present) existing.push(target);
   }
