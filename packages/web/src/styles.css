@@ -1359,6 +1359,10 @@ input[type="checkbox"] {
   width: min(680px, 100%);
 }
 
+.apply-drawer .drawer-foot {
+  flex-wrap: wrap;
+}
+
 .apply-content {
   padding: 14px 0;
 }
