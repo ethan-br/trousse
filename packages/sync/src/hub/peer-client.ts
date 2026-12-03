@@ -245,6 +245,11 @@ export class HubPeerClient {
         } catch (error) {
           const tagged = error as { code?: string; _tag?: string; message?: string };
           if (tagged?.message === "peer not ready") return;
+          if (tagged?.code === "interrupted_application") {
+            // Keep the existing conflict prefix for older Hubs.
+            socket.send(JSON.stringify({ type: "rpc_result", requestId: message.requestId, ok: false, error: "stale_plan: interrupted_application" }));
+            return;
+          }
           const code = tagged?.code === "invalid_input" ? "invalid_input" : tagged?._tag === "ConflictError" || (tagged?.message ?? "").toLowerCase().includes("plan changed") ? "stale_plan" : "peer_error";
           socket.send(JSON.stringify({ type: "rpc_result", requestId: message.requestId, ok: false, error: `${code}: remote operation failed` }));
         }

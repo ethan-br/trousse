@@ -264,7 +264,12 @@ const peerResult = (rpc: unknown): { ok: true; result: Record<string, unknown> }
   if (envelope.ok !== true || !envelope.result || typeof envelope.result !== "object" || Array.isArray(envelope.result)) return { ok: false, error: typeof envelope.error === "string" ? envelope.error : "invalid peer response" };
   return { ok: true, result: envelope.result as Record<string, unknown> };
 };
-const peerRejected = (error: string): Response => error.startsWith("stale_plan:") || /plan changed|conflict/i.test(error) ? json({ code: "stale_plan", message: "Plan changed; review it before applying" }, 409) : error.startsWith("invalid_input:") ? json({ code: "invalid_input", message: "Peer request is invalid" }, 400) : json({ code: "peer_error", message: "Peer request failed" }, 502);
+const peerRejected = (error: string): Response => {
+  if (error === "stale_plan: interrupted_application") {
+    return json({ code: "interrupted_application", message: "An operation on the peer was interrupted. Recover it in Application history before applying." }, 409);
+  }
+  return error.startsWith("stale_plan:") || /plan changed|conflict/i.test(error) ? json({ code: "stale_plan", message: "Plan changed; review it before applying" }, 409) : error.startsWith("invalid_input:") ? json({ code: "invalid_input", message: "Peer request is invalid" }, 400) : json({ code: "peer_error", message: "Peer request failed" }, 502);
+};
 
 export const createUiHandler = (options: UiServerOptions): ((request: Request) => Promise<Response | undefined>) => {
   const machineId = options.machineId ?? "default";

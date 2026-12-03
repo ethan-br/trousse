@@ -175,6 +175,10 @@ describe("Hub mounted UI integration", () => {
       expect(applied).toMatchObject({ ok: true, result: { plan: { planDigest: digest } } });
       const { applicationId } = (applied as { result: { applicationId: string } }).result;
       expect(await hub.invokePeerRpc("remote-one", "history")).toMatchObject({ ok: true, result: { applications: [{ id: applicationId, status: "applied" }] } });
+      const journalPath = path.join(stateDir, "backups", `${applicationId}.json`);
+      const journal = JSON.parse(await fs.readFile(journalPath, "utf8"));
+      await fs.writeFile(journalPath, JSON.stringify({ ...journal, status: "rolling-back" }));
+      expect(await hub.invokePeerRpc("remote-one", "apply-reviewed", { expectedPlanDigest: digest })).toMatchObject({ ok: false, error: "stale_plan: interrupted_application" });
       expect(await hub.invokePeerRpc("remote-one", "rollback", { applicationId })).toMatchObject({ ok: true, result: { rolledBack: true } });
       expect(await hub.invokePeerRpc("remote-one", "history")).toMatchObject({ ok: true, result: { applications: [{ id: applicationId, status: "rolled-back" }] } });
     } finally { await daemon.stop(); hub.close(); await rm(dir, { recursive: true, force: true }); }
