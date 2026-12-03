@@ -7,9 +7,10 @@ interface Props {
   onExport: () => void;
   onImport: () => void;
   onDiscover: () => void;
+  canApply?: boolean;
 }
 
-export function TopBar({ inventory, title, onApply, onExport, onImport, onDiscover }: Props) {
+export function TopBar({ inventory, title, onApply, onExport, onImport, onDiscover, canApply = true }: Props) {
   return (
     <header className="topbar">
       <div className="breadcrumbs">
@@ -22,7 +23,7 @@ export function TopBar({ inventory, title, onApply, onExport, onImport, onDiscov
         <button className="quiet-button" onClick={onDiscover}>Discover & adopt</button>
         <button className="quiet-button" onClick={onExport}>Export</button>
         <button className="quiet-button" onClick={onImport}>Import</button>
-        <button className="primary-button" onClick={onApply}>Review & apply</button>
+        <button className="primary-button" onClick={onApply} disabled={!canApply} title={!canApply ? "Machine scopes store settings. Apply from the registered machine." : undefined}>Review & apply</button>
       </div>
     </header>
   );

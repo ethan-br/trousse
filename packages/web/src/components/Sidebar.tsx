@@ -64,7 +64,7 @@ export function Sidebar({ inventory, section, onChange }: Props) {
       <nav className="management-nav" aria-label="Management">
         {item("vault", "Vault & auth", "vault", inventory?.vaultUnlocked ? "green" : "amber")}
         {item("doctor", "Doctor", "doctor", (inventory?.doctorSummary.warnings ?? 0) > 0 ? "amber" : "green")}
-        {inventory?.mode === "hub" && item("peers", "Peers", "peers")}
+        {item("peers", "Machines", "peers")}
       </nav>
       <div className="sidebar-bottom">
         <span className="connection-indicator" />
