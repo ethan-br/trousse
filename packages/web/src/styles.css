@@ -16,3 +16,57 @@
 @media(max-width:760px){.topbar{height:auto;min-height:88px;padding:48px 13px 8px;flex-wrap:wrap;align-content:flex-end;gap:5px}.breadcrumbs>strong{margin-left:0}.top-actions{width:100%;justify-content:flex-end}}
 @media(max-width:760px){.mobile-machine-picker{display:flex;align-items:center;gap:6px;white-space:nowrap;position:fixed;left:64px;top:8px;height:30px;width:calc(100vw - 76px);min-width:0;max-width:calc(100vw - 76px);font-size:10px;color:#596675}.mobile-machine-picker select{display:block;flex:1;width:100%;height:30px;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
 @media(max-width:375px){.topbar{padding:48px 7px 8px}.top-actions{display:flex;width:100%;min-width:0;justify-content:flex-end;flex-wrap:wrap}.mobile-machine-picker{left:57px;top:8px;height:30px;width:calc(100vw - 66px);max-width:calc(100vw - 66px)}.mobile-machine-picker select{flex:1;width:100%;height:30px;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}}
+
+/* Discover & adopt */
+.discover-button { white-space: nowrap; }
+.onboarding-drawer { width: min(660px, 100%); gap: 16px; font-size: 14px; line-height: 1.5; }
+.onboarding-drawer .drawer-head { align-items: center; }
+.onboarding-drawer p { margin: 0; color: var(--muted); }
+.onboarding-drawer code { font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+.onboarding-intro { display: grid; gap: 4px; }
+.onboarding-section { border-top: 1px solid var(--line); padding-top: 12px; }
+.onboarding-section h3, .onboarding-destination legend { margin: 0 0 8px; font-size: 15px; font-weight: 650; }
+.onboarding-section > .secondary-button { margin-top: 12px; }
+.onboarding-drawer .adopt-item { align-items: flex-start; min-width: 0; padding: 10px 0; }
+.onboarding-drawer .adopt-item:first-of-type { margin-top: 10px; }
+.onboarding-drawer .adopt-item input { margin-top: 4px; flex: none; }
+.onboarding-drawer .onboarding-item-copy { display: grid; gap: 2px; min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.onboarding-drawer .adopt-item strong { font-size: 14px; }
+.onboarding-drawer .adopt-item small { font-size: 12px; color: var(--muted); white-space: normal; }
+.onboarding-drawer .adopt-item code { color: var(--muted); }
+.onboarding-drawer .adopt-item .tag { flex: none; }
+.onboarding-sources { margin-top: 12px; }
+.onboarding-sources summary { cursor: pointer; }
+.onboarding-sources ul, .onboarding-message ul { list-style: disc; padding-left: 20px; }
+.onboarding-sources li code { display: block; color: var(--muted); }
+.onboarding-sources li + li { margin-top: 6px; }
+.onboarding-sources p { margin-top: 6px; }
+.onboarding-destination { margin: 0; min-width: 0; }
+.onboarding-scope-options { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.onboarding-scope-option { display: flex; align-items: flex-start; gap: 10px; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 5px; cursor: pointer; }
+.onboarding-scope-option:has(input:checked) { border-color: var(--blue); background: var(--canvas); }
+.onboarding-scope-option:focus-within { outline: 2px solid var(--blue); outline-offset: 2px; }
+.onboarding-scope-option input { margin: 4px 0 0; flex: none; accent-color: var(--blue); }
+.onboarding-scope-option span { display: grid; gap: 3px; overflow-wrap: anywhere; }
+.onboarding-scope-option small { color: var(--muted); font-size: 13px; }
+.onboarding-loading { display: flex; align-items: center; gap: 10px; color: var(--muted); }
+.onboarding-loading .loader { width: 18px; height: 18px; flex: none; }
+.onboarding-message { display: grid; justify-items: start; gap: 6px; padding: 12px; border: 1px solid var(--line); border-radius: 5px; background: var(--canvas); overflow-wrap: anywhere; }
+.onboarding-error { border-left: 3px solid var(--red); }
+.onboarding-footer { align-items: center; justify-content: space-between; }
+.onboarding-footer > div { display: flex; align-items: center; gap: 12px; }
+.onboarding-footer p { font-size: 12px; }
+.onboarding-footer .primary-button { flex: none; }
+.onboarding-drawer button { font-size: 13px; }
+.onboarding-drawer .close-button { font-size: 19px; }
+@media (max-width: 560px) {
+  .onboarding-drawer { gap: 12px; }
+  .onboarding-scope-options { grid-template-columns: 1fr; }
+  .onboarding-footer > div { flex-direction: column-reverse; align-items: flex-end; gap: 5px; text-align: right; }
+}
+@media (max-width: 760px) {
+  .top-actions { flex-wrap: wrap; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .onboarding-loading .loader { animation: none; }
+}

@@ -7,6 +7,50 @@ import { computeStoreRevision, snapshotPath } from "@trousse/core";
 import { recoverPendingUiTransactions, startLocalUiServer } from "../src/ui-server";
 
 describe("local UI server", () => {
+  test("first-run eligibility follows saved local and shared config, independent of discovery", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-onboarding-"));
+    const storeRoot = path.join(dir, "store");
+    const stateDir = path.join(dir, "state");
+    const shared = path.join(storeRoot, "shared", "config.json");
+    const local = path.join(storeRoot, "machines", "laptop", "config.json");
+    const config = path.join(dir, "native", "config.toml");
+    const skills = path.join(dir, "native", "skills");
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "laptop", port: 0 });
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      await mkdir(path.dirname(shared), { recursive: true });
+      await mkdir(path.dirname(local), { recursive: true });
+      await mkdir(skills, { recursive: true });
+      await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({
+        machine: "laptop", sync: { mode: "folder", storePath: storeRoot }, targets: { codex: { adapter: "codex", config, skills } },
+      }));
+      const session = await fetch(`${origin}/api/auth/me`);
+      const { csrfToken } = await session.json() as { csrfToken: string };
+      const cookie = session.headers.get("set-cookie")!.split(";")[0]!;
+      const inventory = async () => {
+        const response = await fetch(`${origin}/api/inventory`, { headers: { cookie } });
+        expect(response.status).toBe(200);
+        return await response.json() as { onboardingNeeded: boolean; onboardingWorkspace: string; adoptionMachine: string };
+      };
+      const fresh = await inventory();
+      expect(fresh.onboardingNeeded).toBe(true);
+      expect(fresh.adoptionMachine).toBe("laptop");
+      await writeFile(local, JSON.stringify({ mcps: { local: { command: "local-tool" } } }));
+      expect(await inventory()).toMatchObject({ onboardingNeeded: false, onboardingWorkspace: fresh.onboardingWorkspace });
+      await writeFile(config, '[mcp_servers.new-tool]\ncommand = "new-tool"\n');
+      const discovery = await fetch(`${origin}/api/discover`, { method: "POST", headers: { cookie, origin, "x-csrf-token": csrfToken } });
+      expect(discovery.status).toBe(200);
+      expect(await discovery.json()).toMatchObject({ mcps: [{ id: "new-tool", adopted: false }] });
+      expect((await inventory()).onboardingNeeded).toBe(false);
+      await writeFile(local, "{}");
+      await writeFile(shared, JSON.stringify({ mcps: { shared: { command: "shared-tool" } } }));
+      expect(await inventory()).toMatchObject({ onboardingNeeded: false, onboardingWorkspace: fresh.onboardingWorkspace });
+    } finally {
+      await server.stop(true);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("redacts inline credentials, preserves redacted edits, and routes encoded machine scopes", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-redaction-")); const storeRoot = path.join(dir, "store"); await mkdir(path.join(storeRoot, "shared"), { recursive: true });
     const manifestPath = path.join(storeRoot, "shared", "config.json"); const source = { mcps: { private: { url: "https://example.test/mcp", headers: { Authorization: "Bearer inline-secret", "X-Mode": "safe" }, env: { API_SECRET: "env-secret", MODE: "safe" }, args: ["--token", "argv-secret", "--mode=safe"] }, overridden: { url: "https://example.test/mcp?api_key=url-secret", overrides: { codex: { args: ["--api-key=override-secret"] } } }, genericquery: { url: "https://example.test/mcp?x=ghp_abcdefghijklmno1234567890", args: ["--client-secret", "abc", "--mode=safe"], overrides: { codex: { oauth: { resource: "https://example.test/resource?access_token=resource-secret" } } } } } };
