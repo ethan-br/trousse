@@ -80,7 +80,7 @@ export class HubPeerClient {
       const keys = Object.keys(snapshot.files);
       validateSnapshotPaths(keys, this.options.machineId);
       for (const [relative, file] of Object.entries(snapshot.files)) {
-        if (relative !== "shared/config.json" && !/^machines\/[^/]+\/config\.json$/.test(relative)) continue;
+        if (relative.toLowerCase() !== "shared/config.json" && !/^machines\/[^/]+\/config\.json$/i.test(relative)) continue;
         decodeScopeManifest(JSON.parse(Buffer.from(file.bytes, "base64").toString("utf8")) as unknown);
       }
       const guard = await containRoot(this.options.cachePath);

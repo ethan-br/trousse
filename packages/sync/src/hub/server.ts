@@ -285,7 +285,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
               else if (entry.isFile()) {
                 if (!isPortableRelativePath(childRel)) { nonportable = `${prefix}/${childRel}`; return; }
                 const bytes = await fs.readFile(child);
-                if (childRel === "config.json") {
+                if (childRel.toLowerCase() === "config.json") {
                   try { decodeScopeManifest(JSON.parse(bytes.toString("utf8")) as unknown); }
                   catch { invalidManifest = `${prefix}/${childRel}`; return; }
                 }

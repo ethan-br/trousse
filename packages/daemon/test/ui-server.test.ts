@@ -524,6 +524,22 @@ describe("local UI server", () => {
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   });
 
+  test("discards a pending journal whose manifest still contains legacy MCP data", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-legacy-journal-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
+    const treePath = path.join(storeRoot, "shared", "skills", "sample"); const manifestPath = path.join(storeRoot, "shared", "config.json"); const journal = path.join(stateDir, "ui-tx", "0123456789abcdef01234567.json");
+    await mkdir(treePath, { recursive: true }); await mkdir(path.dirname(journal), { recursive: true });
+    await writeFile(path.join(treePath, "SKILL.md"), "---\nname: sample\ndescription: Current.\n---\n");
+    const cleaned = JSON.stringify({ skills: { keep: { enabled: true } } });
+    await writeFile(manifestPath, cleaned);
+    const legacyBytes = Buffer.from(JSON.stringify({ skills: {}, mcps: { old: { headers: { authorization: "Bearer old-secret" } } } }));
+    await writeFile(journal, JSON.stringify({ treePath, tree: { kind: "dir", files: {}, dirs: [] }, manifestPath, manifest: { kind: "file", bytes: legacyBytes.toString("base64"), sha256: "0".repeat(64), mode: 0o600 } }));
+    try {
+      await recoverPendingUiTransactions(stateDir, storeRoot);
+      expect(await readFile(manifestPath, "utf8")).toBe(cleaned);
+      expect(await Bun.file(journal).exists()).toBe(false);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
   test("retains a UI transaction journal when rollback fails", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-journal-failure-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
     const treePath = path.join(storeRoot, "shared", "skills", "sample"); const manifestPath = path.join(storeRoot, "shared", "config.json"); const journal = path.join(stateDir, "ui-tx", "abcdef0123456789abcdef01.json");

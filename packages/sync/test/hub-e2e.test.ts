@@ -205,11 +205,11 @@ describe("Hub peer protocol", () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  test("refuses to send a snapshot containing a legacy MCP manifest", async () => {
+  for (const manifestName of ["config.json", "Config.json"]) test(`refuses to send a snapshot containing a legacy MCP manifest (${manifestName})`, async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-legacy-manifest-"));
     const storeRoot = path.join(root, "store");
     await mkdir(path.join(storeRoot, "shared"), { recursive: true });
-    await writeFile(path.join(storeRoot, "shared", "config.json"), JSON.stringify({ skills: {}, mcps: { legacy: { headers: { authorization: "Bearer hub-secret" } } } }));
+    await writeFile(path.join(storeRoot, "shared", manifestName), JSON.stringify({ skills: {}, mcps: { legacy: { headers: { authorization: "Bearer hub-secret" } } } }));
     const hub = await startHubServer({ storeRoot, dbPath: path.join(root, "hub.sqlite"), hostname: "127.0.0.1", port: 0, trustLocalhost: true });
     try {
       const paired = hub.db.consumeInvite(hub.db.createInvite().token, "peer-a")!;

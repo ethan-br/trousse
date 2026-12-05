@@ -144,6 +144,14 @@ const recoverPendingUiTransactionsUnlocked = async (stateDir: string, storeRoot:
     const journalPath = path.join(txRoot, name); await txGuard.assertContained(journalPath);
     const tx = decodeUiTransaction(JSON.parse(await fs.readFile(journalPath, "utf8")));
     await storeGuard.assertContained(tx.treePath); await storeGuard.assertContained(tx.manifestPath);
+    try {
+      if (tx.manifest?.kind === "file") decodeUiManifest(JSON.parse(Buffer.from(tx.manifest.bytes, "base64").toString("utf8")) as unknown);
+    } catch {
+      // A journal from an older version can hold a manifest with removed MCP
+      // data. Restoring it would undo the upgrade cleanup, so discard it.
+      await fs.rm(journalPath, { force: true });
+      continue;
+    }
     await rollbackUiTransaction(journalPath, tx);
   }
 };
