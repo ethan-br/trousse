@@ -2,10 +2,13 @@ import { constants as fsConstants, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import type { McpConfig } from "../schema";
 import { canonicalizePath } from "../storage";
-import { mcpFromNative, objectOrEmpty, type AdapterTarget, type HarnessAdapter } from "./types";
-import { readTomlConfigDoc } from "./codex";
+import type { AdapterTarget, HarnessAdapter } from "./types";
+
+const objectOrEmpty = (value: unknown): Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+    ? Object.assign(Object.create(null) as Record<string, unknown>, value)
+    : Object.create(null) as Record<string, unknown>;
 
 const expandHome = (value: string, homeDir: string, paths: typeof path): string => {
   if (value === "~") return homeDir;
@@ -88,34 +91,7 @@ export const findGrokTargets = async (home: string, env: NodeJS.ProcessEnv, path
 
 export const grokAdapter: HarnessAdapter = {
   id: "grok", displayName: "Grok Build",
-  capabilities: {
-    supportsRemoteOAuth: true, supportsEnvInterpolation: true, supportsCustomHeaders: true,
-    supportsSse: true, supportsStreamableHttp: true, loginCommandHint: "grok mcp login <name>",
-    verifyCommand: ["grok", "mcp", "list"],
-  },
   defaultPaths: (home, env) => grokTarget("grok", resolveGrokHome(home, env)),
-  readDocument: (configPath) => readTomlConfigDoc(configPath, "grok"),
-  encodeMcp: (_id, config: McpConfig) => config.url !== undefined
-    ? {
-      ...(config.transport === "sse" ? { type: "sse" } : {}),
-      url: config.url,
-      headers: config.headers ?? {},
-      enabled: config.enabled ?? true,
-    }
-    : {
-      command: config.command,
-      args: config.args ?? [],
-      env: config.env ?? {},
-      ...(config.cwd === undefined ? {} : { cwd: config.cwd }),
-      enabled: config.enabled ?? true,
-    },
-  decodeMcp: (_id, value) => {
-    const decoded = mcpFromNative(_id, value);
-    if (!decoded) return null;
-    const withTransport = value["type"] === "sse" && decoded.url !== undefined ? { ...decoded, transport: "sse" as const } : decoded;
-    const enabled = typeof value["enabled"] === "boolean" ? value["enabled"] : undefined;
-    return enabled === undefined ? withTransport : { ...withTransport, enabled };
-  },
 };
 
 /** Resolve Grok's executable even when its install directory is not on PATH. */

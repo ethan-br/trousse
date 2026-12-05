@@ -9,6 +9,21 @@ describe("harness adapters", () => {
     expect(Object.keys(ADAPTER_REGISTRY).sort()).toEqual(["antigravity", "claude-code", "codex", "cursor", "grok", "opencode"]);
   });
 
+  test("every adapter exposes its id, display name and default paths", () => {
+    const home = path.join(path.sep, "home", "tester");
+    for (const id of Object.keys(ADAPTER_REGISTRY) as (keyof typeof ADAPTER_REGISTRY)[]) {
+      const adapter = ADAPTER_REGISTRY[id];
+      expect(adapter.id).toBe(id);
+      expect(adapter.displayName.length).toBeGreaterThan(0);
+    }
+    expect(ADAPTER_REGISTRY["claude-code"].defaultPaths(home)).toEqual({ id: "claude-code", config: path.join(home, ".claude.json"), skills: path.join(home, ".claude", "skills") });
+    expect(ADAPTER_REGISTRY.codex.defaultPaths(home)).toEqual({ id: "codex", config: path.join(home, ".codex", "config.toml"), skills: path.join(home, ".codex", "skills") });
+    expect(ADAPTER_REGISTRY.cursor.defaultPaths(home)).toEqual({ id: "cursor", config: path.join(home, ".cursor", "mcp.json"), skills: path.join(home, ".cursor", "skills") });
+    expect(ADAPTER_REGISTRY.opencode.defaultPaths(home)).toEqual({ id: "opencode", config: path.join(home, ".config", "opencode", "opencode.json"), skills: path.join(home, ".config", "opencode", "skills") });
+    expect(ADAPTER_REGISTRY.antigravity.defaultPaths(home)).toEqual({ id: "antigravity", config: path.join(home, ".gemini", "config", "mcp_config.json"), skills: path.join(home, ".gemini", "skills") });
+    expect(ADAPTER_REGISTRY.grok.defaultPaths(home, {})).toEqual({ id: "grok", adapter: "grok", config: path.join(home, ".grok", "config.toml"), skills: path.join(home, ".grok", "skills") });
+  });
+
   test("discovers an installed CLI even when it has no user config or skills directory", async () => {
     if (process.platform === "win32") return;
     await withTempDir(async (machineHome) => {
@@ -27,98 +42,6 @@ describe("harness adapters", () => {
         skills: path.join(machineHome, ".codex", "skills"),
       });
     });
-  });
-
-  test("Codex patches one nested table and preserves comments and unrelated settings", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "config.toml");
-      const original = '# keep this comment\nmodel = "gpt-5"\n\n[mcp_servers.old]\ncommand = "old"\n\n[features]\nfast = true\n';
-      await writeTextFile(file, original);
-      const doc = await ADAPTER_REGISTRY.codex.readDocument(file);
-      doc.setEntry("fresh", { command: "node", args: ["server.js"], env: { TOKEN: "hidden" } });
-      const output = doc.render();
-      expect(output).toContain("# keep this comment");
-      expect(output).toContain("[features]");
-      expect(output).toContain("[mcp_servers.fresh]");
-      expect(doc.readEntries().map((entry) => entry.id)).toEqual(["fresh", "old"]);
-    });
-  });
-
-  test("Cursor JSONC preserves comments and trailing commas", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "mcp.json");
-      await writeTextFile(file, '{\n  // existing note\n  "mcpServers": { "old": { "command": "x", }, },\n}\n');
-      const doc = await ADAPTER_REGISTRY.cursor.readDocument(file);
-      doc.setEntry("new", { command: "node", args: [] });
-      expect(doc.render()).toContain("// existing note");
-      expect(doc.readEntries().map((entry) => entry.id)).toEqual(["new", "old"]);
-    });
-  });
-
-  test("OpenCode refuses legacy layout writes without changing existing servers", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "opencode.json");
-      await writeTextFile(file, '{"mcp":{"servers":{"legacy":{"command":"x"}}}}\n');
-      const doc = await ADAPTER_REGISTRY.opencode.readDocument(file);
-      expect(doc.legacyEntries).toEqual(["legacy"]);
-      expect(() => doc.setEntry("new", { type: "local", command: ["node"] })).toThrow("migrate entries");
-      expect(doc.render()).toContain('"legacy"');
-    });
-  });
-
-
-  test("Codex updates and removes nested server tables while preserving next-section comments", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "config.toml");
-      await writeTextFile(file, '[mcp_servers.demo]\ncommand = "old"\n\n[mcp_servers.demo.env]\nTOKEN = "old"\n\n[mcp_servers.demo.http_headers]\nAuthorization = "old"\n\n# keep feature comment\n[features]\nfast = true\n');
-      const doc = await ADAPTER_REGISTRY.codex.readDocument(file);
-      doc.setEntry("demo", { command: "new", env: { NEW: "yes" } });
-      expect(doc.render()).not.toContain("http_headers");
-      expect(doc.render()).toContain("# keep feature comment");
-      expect(doc.render()).toContain("[features]");
-      doc.removeEntry("demo");
-      expect(doc.readEntries()).toEqual([]);
-      expect(doc.render()).toContain("# keep feature comment");
-      expect(doc.render()).toContain("[features]");
-    });
-  });
-
-  test("Codex parse diagnostics redact offending source", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "config.toml");
-      await writeTextFile(file, 'token = "TOP_SECRET_VALUE"\ninvalid = [');
-      try { await ADAPTER_REGISTRY.codex.readDocument(file); throw new Error("expected parse failure"); }
-      catch (error) {
-        expect(String(error)).not.toContain("TOP_SECRET_VALUE");
-        expect((error as Error).message).toContain("invalid TOML config");
-      }
-    });
-  });
-
-  test("Grok Build patches mcp_servers while preserving unrelated TOML and redacting parse details", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "config.toml");
-      await writeTextFile(file, '# Grok settings\nmodel = "grok-1"\n\n[mcp_servers.old]\ncommand = "node"\nargs = ["old.js"]\n\n[features]\nfast = true\n');
-      const doc = await ADAPTER_REGISTRY.grok.readDocument(file);
-      doc.setEntry("fresh", ADAPTER_REGISTRY.grok.encodeMcp("fresh", { command: "node", args: ["new.js"] }));
-      expect(doc.render()).toContain("# Grok settings");
-      expect(doc.render()).toContain('[features]\nfast = true');
-      expect(doc.readEntries().map((entry) => entry.id)).toEqual(["fresh", "old"]);
-      await writeTextFile(file, 'token = "PRIVATE_FIXTURE_VALUE"\ninvalid = [');
-      try { await ADAPTER_REGISTRY.grok.readDocument(file); throw new Error("expected TOML parse failure"); }
-      catch (error) {
-        expect(String(error)).not.toContain("PRIVATE_FIXTURE_VALUE");
-        expect((error as Error).message).toContain("invalid TOML config");
-      }
-    });
-  });
-
-  test("Grok Build encodes and decodes native stdio, HTTP, and SSE MCP entries", () => {
-    const adapter = ADAPTER_REGISTRY.grok;
-    expect(adapter.encodeMcp("local", { command: "node", args: ["server.js"], env: { MODE: "fixture" } })).toEqual({ command: "node", args: ["server.js"], env: { MODE: "fixture" }, enabled: true });
-    expect(adapter.encodeMcp("remote", { url: "https://mcp.example/mcp", headers: { "x-mode": "fixture" } })).toEqual({ url: "https://mcp.example/mcp", headers: { "x-mode": "fixture" }, enabled: true });
-    expect(adapter.encodeMcp("events", { transport: "sse", url: "https://mcp.example/events", headers: { "x-mode": "fixture" } })).toEqual({ type: "sse", url: "https://mcp.example/events", headers: { "x-mode": "fixture" }, enabled: true });
-    expect(adapter.decodeMcp("events", { type: "sse", url: "https://mcp.example/events", headers: { "x-mode": "fixture" }, enabled: false })).toEqual({ transport: "sse", url: "https://mcp.example/events", headers: { "x-mode": "fixture" }, enabled: false });
   });
 
   test("Grok path identity treats a tilde config as the same file as its absolute path", async () => {
@@ -160,8 +83,8 @@ describe("harness adapters", () => {
       const grokHome = path.join(home, "grok-data");
       const grokConfig = path.join(grokHome, "config.toml");
       const cursorConfig = path.join(home, ".cursor", "mcp.json");
-      await writeTextFile(grokConfig, '[mcp_servers.native]\ncommand = "node"\nargs = ["fixture.js"]\n');
-      await writeTextFile(cursorConfig, '{"mcpServers":{"cursor-native":{"command":"node"}}}\n');
+      await writeTextFile(grokConfig, 'model = "grok-1"\n');
+      await writeTextFile(cursorConfig, "{}\n");
       const { discoverTargets } = await import("../src/adapters/discover");
       const targets = await discoverTargets({ homeDir: home, env: { HOME: home, GROK_HOME: grokHome } });
       expect(targets.map((target) => target.adapter).sort()).toEqual(["cursor", "grok"]);
@@ -177,7 +100,7 @@ describe("harness adapters", () => {
       const otherHome = path.join(home, "other-profile");
       const binary = path.join(home, "managed-install", process.platform === "win32" ? "grok.exe" : "grok");
       const modernBinary = path.join(home, "modern-install", path.basename(binary));
-      await writeTextFile(path.join(grokHome, "config.toml"), '[mcp_servers.native]\ncommand = "node"\n');
+      await writeTextFile(path.join(grokHome, "config.toml"), 'model = "grok-1"\n');
       await writeTextFile(path.join(cursorHome, "mcp.json"), "{}\n");
       await writeTextFile(path.join(otherHome, "config.toml"), "");
       await writeTextFile(binary, "fixture binary");
@@ -212,117 +135,6 @@ describe("harness adapters", () => {
     });
   });
 
-  test("Codex does not mistake multiline string contents for TOML tables", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "config.toml");
-      await writeTextFile(file, '[mcp_servers.demo.env]\nPROMPT = """first line\n[not_a_table]\nlast line"""\n\n[other]\nvalue = true\n');
-      const doc = await ADAPTER_REGISTRY.codex.readDocument(file);
-      doc.setEntry("fresh", { command: "new" });
-      expect(doc.render()).toContain("[not_a_table]");
-      expect(doc.render()).toContain("[other]");
-    });
-  });
-
-  test("Codex updates and removes server tables before commented table and array headers", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "config.toml");
-      await writeTextFile(file, '[mcp_servers.demo]\ncommand = "old"\n\n[features] # user settings\nfast = true\n\n[[items]] # comment\nname = "kept"\n');
-      const doc = await ADAPTER_REGISTRY.codex.readDocument(file);
-      doc.setEntry("demo", { command: "new" });
-      expect(doc.render()).toContain("[features] # user settings");
-      expect(doc.render()).toContain("[[items]] # comment");
-      expect(doc.render()).toContain('command = "new"');
-      doc.removeEntry("demo");
-      expect(doc.render()).not.toContain("[mcp_servers.demo]");
-      expect(doc.render()).toContain("[features] # user settings");
-      expect(doc.render()).toContain("[[items]] # comment");
-    });
-  });
-
-  test("OpenCode refuses to mix a new MCP into an empty nested servers container", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "opencode.json");
-      await writeTextFile(file, '{"mcp":{"servers":{}}}\n');
-      const doc = await ADAPTER_REGISTRY.opencode.readDocument(file);
-      expect(() => doc.setEntry("demo", { type: "local", command: ["node"] })).toThrow("migrate entries");
-      const parsed = JSON.parse(doc.render()) as { mcp: Record<string, unknown> };
-      expect(parsed.mcp).toHaveProperty("servers", {});
-      expect(parsed.mcp).not.toHaveProperty("demo");
-    });
-  });
-
-  test("JSONC trailing comma repair preserves UTF-16 offsets after an emoji comment", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "mcp.json");
-      await writeTextFile(file, '{\n  // 😀 note\n  "mcpServers": {\n    "demo": { "command": "node" },\n  },\n}\n');
-      const doc = await ADAPTER_REGISTRY.cursor.readDocument(file);
-      doc.removeEntry("demo");
-      expect(doc.render()).toContain("😀 note");
-      await writeTextFile(file, doc.render());
-      expect((await ADAPTER_REGISTRY.cursor.readDocument(file)).readEntries()).toEqual([]);
-    });
-  });
-
-  test("strict JSON documents remain strict after editing", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "claude.json");
-      await writeTextFile(file, '{"mcpServers":{"old":{"command":"node"}}}');
-      const doc = await ADAPTER_REGISTRY["claude-code"].readDocument(file);
-      doc.setEntry("new", { command: "next" });
-      await writeTextFile(file, doc.render());
-      expect((await ADAPTER_REGISTRY["claude-code"].readDocument(file)).readEntries().map((entry) => entry.id)).toEqual(["new", "old"]);
-    });
-  });
-
-  test("OpenCode legacy servers cannot be clobbered by an MCP named servers", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "opencode.json");
-      await writeTextFile(file, '{"mcp":{"servers":{"legacy":{"command":"keep"}}}}');
-      const doc = await ADAPTER_REGISTRY.opencode.readDocument(file);
-      expect(() => doc.setEntry("servers", { command: ["replace"] })).toThrow("migrate entries");
-      expect(doc.render()).toContain('"legacy"');
-    });
-  });
-
-  test("JSONC removes the sole property from a trailing-comma object cleanly", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "mcp.json");
-      await writeTextFile(file, '{"mcpServers":{"demo":{"command":"node"},}}');
-      const doc = await ADAPTER_REGISTRY.cursor.readDocument(file);
-      doc.removeEntry("demo");
-      expect(doc.readEntries()).toEqual([]);
-      expect(() => JSON.parse(doc.render())).not.toThrow();
-    });
-  });
-
-  test("OpenCode keeps a top-level MCP named servers visible", async () => {
-    await withTempDir(async (dir) => {
-      const file = path.join(dir, "opencode.json");
-      await writeTextFile(file, '{"mcp":{"servers":{"type":"local","command":["node"]}}}');
-      const doc = await ADAPTER_REGISTRY.opencode.readDocument(file);
-      expect(doc.legacyEntries).toEqual([]);
-      expect(doc.readEntries().map((entry) => entry.id)).toEqual(["servers"]);
-    });
-  });
-
-  test("Antigravity encodes a remote MCP as httpUrl and preserves headers", () => {
-    const encoded = ADAPTER_REGISTRY.antigravity.encodeMcp("demo", { url: "http://127.0.0.1:9/mcp/antigravity/demo", headers: { "x-trousse-proxy-token": "a".repeat(24) } });
-    expect(encoded).toEqual({ httpUrl: "http://127.0.0.1:9/mcp/antigravity/demo", headers: { "x-trousse-proxy-token": "a".repeat(24) } });
-    expect(encoded).not.toHaveProperty("serverUrl");
-  });
-
-  test("OpenCode disables native OAuth when the remote MCP is proxied", () => {
-    const proxied = ADAPTER_REGISTRY.opencode.encodeMcp("demo", { url: "http://127.0.0.1:9/mcp/opencode/demo", headers: { "x-trousse-proxy-token": "a".repeat(24) } });
-    expect(proxied).toMatchObject({ type: "remote", oauth: false });
-    expect(ADAPTER_REGISTRY.opencode.encodeMcp("demo", { url: "https://mcp.example/mcp" })).not.toHaveProperty("oauth");
-  });
-
-  test("Antigravity has no native OAuth or env interpolation", () => {
-    const adapter = ADAPTER_REGISTRY.antigravity;
-    expect(adapter.capabilities.supportsRemoteOAuth).toBe(false);
-    expect(adapter.capabilities.supportsEnvInterpolation).toBe(false);
-  });
-
   test("T3 provider discovery resolves provider scoped config and skill paths", async () => {
     await withTempDir(async (home) => {
       const provider = path.join(home, ".t3", "userdata", "providers", "antigravity", "hash123");
@@ -350,7 +162,7 @@ describe("harness adapters", () => {
   test("a provider config symlink does not suppress standalone Antigravity discovery", async () => {
     await withTempDir(async (home) => {
       const standalone = path.join(home, ".gemini", "config", "mcp_config.json");
-      await writeTextFile(standalone, '{"mcpServers":{}}');
+      await writeTextFile(standalone, "{}\n");
       const provider = path.join(home, ".t3", "userdata", "providers", "antigravity", "hash-link");
       await fs.mkdir(path.join(provider, "config", "skills"), { recursive: true });
       await fs.symlink(standalone, path.join(provider, "config", "mcp_config.json"));
@@ -370,55 +182,5 @@ describe("harness adapters", () => {
       const targets = await discoverTargets({ homeDir: home, sourcesOnly: true });
       expect(targets.map((target) => target.id)).toEqual(["codex"]);
     });
-  });
-
-  test("identifies provider-default MCPs per adapter without matching user-added MCPs", async () => {
-    const { detectShadowMcps, isProviderDefaultMcp } = await import("../src/adapters/discover");
-
-    // Codex built-ins and bundled binaries
-    expect(isProviderDefaultMcp("codex", { id: "node_repl", value: { command: "C:\\Users\\Ethan\\AppData\\Local\\OpenAI\\Codex\\bin\\abc123\\node_repl.exe", args: [] } })).toBe(true);
-    expect(isProviderDefaultMcp("codex", { id: "node_repl", value: { enabled: false } })).toBe(true);
-    expect(isProviderDefaultMcp("codex", { id: "codex_apps", value: { url: "https://example.test/apps" } })).toBe(true);
-    expect(isProviderDefaultMcp("codex", { id: "codex_app", value: { command: "codex" } })).toBe(true);
-    expect(isProviderDefaultMcp("codex", { id: "bundled_helper", value: { command: "/Applications/Codex.app/Contents/Resources/helper" } })).toBe(true);
-    expect(isProviderDefaultMcp("codex", { id: "bundled_plugin", value: { command: "/home/user/.codex/plugins/cache/openai-bundled/browser/run" } })).toBe(true);
-    expect(isProviderDefaultMcp("codex", { id: "github", value: { command: "npx", args: ["-y", "@modelcontextprotocol/server-github"] } })).toBe(false);
-    expect(isProviderDefaultMcp("codex", { id: "openaiDeveloperDocs", value: { url: "https://developers.openai.com/mcp" } })).toBe(false);
-
-    // Claude Code reserved built-ins
-    expect(isProviderDefaultMcp("claude-code", { id: "claude-in-chrome", value: { command: "claude" } })).toBe(true);
-    expect(isProviderDefaultMcp("claude-code", { id: "computer-use", value: { command: "claude" } })).toBe(true);
-    expect(isProviderDefaultMcp("claude-code", { id: "workspace", value: { command: "claude" } })).toBe(true);
-    expect(isProviderDefaultMcp("claude-code", { id: "Claude Preview", value: { command: "claude" } })).toBe(true);
-    expect(isProviderDefaultMcp("claude-code", { id: "Claude Browser", value: { command: "claude" } })).toBe(true);
-    expect(isProviderDefaultMcp("claude-code", { id: "node_repl", value: { command: "node" } })).toBe(false);
-    expect(isProviderDefaultMcp("claude-code", { id: "linear", value: { url: "https://mcp.linear.app/mcp" } })).toBe(false);
-
-    // Cursor built-ins
-    expect(isProviderDefaultMcp("cursor", { id: "cursor-ide-browser", value: { command: "cursor" } })).toBe(true);
-    expect(isProviderDefaultMcp("cursor", { id: "cursor-browser-extension", value: { command: "cursor" } })).toBe(true);
-    expect(isProviderDefaultMcp("cursor", { id: "playwright", value: { command: "npx", args: ["@playwright/mcp"] } })).toBe(false);
-
-    // Antigravity / OpenCode
-    const entry = { id: "t3-code", value: { command: "node" } };
-    expect(isProviderDefaultMcp("antigravity", entry, "t3-antigravity-test")).toBe(true);
-    expect(isProviderDefaultMcp("antigravity", entry, "antigravity")).toBe(false);
-    expect(isProviderDefaultMcp("antigravity", { id: "github", value: { httpUrl: "https://api.githubcopilot.com/mcp/" } })).toBe(false);
-    expect(isProviderDefaultMcp("opencode", { id: "node_repl", value: { type: "local", command: ["node"] } })).toBe(false);
-
-    // Shadow MCP detection ignores provider defaults across targets while still flagging duplicate user MCPs
-    const shadows = await detectShadowMcps(
-      [
-        { id: "t3-antigravity-a", adapter: "antigravity", config: "/tmp/a.json", skills: "/tmp/a-skills" },
-        { id: "t3-antigravity-b", adapter: "antigravity", config: "/tmp/b.json", skills: "/tmp/b-skills" },
-      ],
-      {
-        entriesByTarget: new Map([
-          ["t3-antigravity-a", [{ id: "t3-code", value: { command: "node" } }, { id: "shared-user", value: { command: "node" } }]],
-          ["t3-antigravity-b", [{ id: "t3-code", value: { command: "node" } }, { id: "shared-user", value: { command: "node" } }]],
-        ]),
-      },
-    );
-    expect(shadows.map((item) => item.mcpId)).toEqual(["shared-user", "shared-user"]);
   });
 });

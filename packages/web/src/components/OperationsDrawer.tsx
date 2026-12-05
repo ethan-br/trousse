@@ -93,8 +93,8 @@ export function OperationsDrawer({ inventory, machineId, onClose, onRefresh, onO
         <button className="secondary-button" onClick={() => { onClose(); onOpenApply(); }}>Review sync status and apply</button>
         {loading && <div className="loading-line">Resolving effective configuration…</div>}
         {!loading && error && <div className="load-error"><p>{error}</p><button className="secondary-button" onClick={() => void refreshEffective()}>Retry</button></div>}
-        {!loading && effective?.machineId === effectiveMachine && <pre className="effective-json">{JSON.stringify({ machineId: effective.machineId, skills: effective.skills, mcps: effective.mcps }, null, 2)}</pre>}
-        {!loading && effective?.machineId === effectiveMachine && !Object.keys(effective.skills).length && !Object.keys(effective.mcps).length && <div className="empty-state compact"><strong>No effective items</strong><p>Add skills or MCPs to this machine or the shared scope.</p></div>}
+        {!loading && effective?.machineId === effectiveMachine && <pre className="effective-json">{JSON.stringify({ machineId: effective.machineId, skills: effective.skills }, null, 2)}</pre>}
+        {!loading && effective?.machineId === effectiveMachine && !Object.keys(effective.skills).length && <div className="empty-state compact"><strong>No effective items</strong><p>Add skills to this machine or the shared scope.</p></div>}
       </div> : inventory.mode === "hub" ? <div className="operations-content"><p>Open the local workbench on the machine that owns these paths to refresh or remap them.</p></div> : <div className="operations-content">
         <div className="operations-summary"><div><strong>Harness paths on <code>{targetOwner}</code></strong><small>Refreshing adds newly detected targets. Remapping can move managed files to a new location.</small></div><button className="secondary-button" disabled={busy} onClick={() => void refreshTargets()}>{busy ? "Working…" : "Refresh detected targets"}</button></div>
         {targets.length ? <div className="target-mapping-list">{targets.map(target => <article className="target-mapping-row" key={target.id}>

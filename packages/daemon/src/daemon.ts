@@ -1,13 +1,62 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { applyPlan, atomicWriteFile, containRoot, listApplications, planMachine, protectStateDirectory, readProxyEndpoint, rollbackApplication, runDoctor, StorageError, withStateLock, writeProxyEndpoint, type EngineContext, type SyncModeConfig } from "@trousse/core";
-import { acquireFileLock, startHttpProxy, type FileLockHandle, type HttpProxyOptions } from "@trousse/proxy";
-import type { RefreshLease } from "@trousse/proxy";
+import { acquireFileLock, applyPlan, atomicWriteFile, containRoot, listApplications, planMachine, protectStateDirectory, readProxyEndpoint, rollbackApplication, runDoctor, StorageError, withStateLock, writeProxyEndpoint, type EngineContext, type FileLockHandle, type SyncModeConfig } from "@trousse/core";
 import { HubPeerClient, syncConfigSignature, type HubPeerClientOptions } from "@trousse/sync";
-import type { VaultApi } from "@trousse/proxy";
 
-export interface DaemonOptions extends Omit<HttpProxyOptions, "loopbackToken"> { readonly stateDir: string; readonly machineId?: string; readonly proxyToken?: string; readonly hub?: HubPeerClientOptions; readonly syncConfig?: SyncModeConfig; readonly engineContext?: EngineContext; readonly beforeStart?: () => Promise<void>; readonly afterStop?: () => Promise<void>; readonly protectStateFile?: (path: string) => Promise<void>; readonly drainTimeoutMs?: number; readonly readProxyEndpoint?: typeof readProxyEndpoint; readonly startHttpProxy?: typeof startHttpProxy; readonly writeProxyEndpoint?: typeof writeProxyEndpoint }
+export interface DaemonHttpServerOptions {
+  readonly proxyPort?: number;
+  readonly loopbackToken?: string;
+  readonly extraRoutes?: (request: Request) => Promise<Response | undefined>;
+}
+const authorized = (request: Request, expected: string): boolean => {
+  const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? request.headers.get("x-trousse-proxy-token") ?? "";
+  const a = Buffer.from(supplied), b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+};
+/**
+ * The daemon's own loopback HTTP server. It exposes only liveness and
+ * authenticated identity; MCP proxying no longer exists.
+ */
+export const startHttpServer = (options: DaemonHttpServerOptions = {}): ReturnType<typeof Bun.serve> => {
+  const loopbackToken = options.loopbackToken ?? randomBytes(32).toString("base64url");
+  if (!loopbackToken.trim()) throw new Error("loopbackToken must not be empty");
+  return Bun.serve({
+    hostname: "127.0.0.1",
+    port: options.proxyPort ?? 0,
+    idleTimeout: 255,
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/health" && request.method === "GET") return Response.json({ status: "ok" });
+      if (url.pathname === "/__trousse/identity" && request.method === "GET") {
+        if (!authorized(request, loopbackToken)) return new Response("Unauthorized", { status: 401 });
+        return Response.json({ status: "ok", pid: process.pid });
+      }
+      const extension = await options.extraRoutes?.(request);
+      if (extension) return extension;
+      return new Response("Not found", { status: 404 });
+    },
+  });
+};
+
+export interface DaemonOptions {
+  readonly stateDir: string;
+  readonly machineId?: string;
+  readonly proxyToken?: string;
+  readonly proxyPort?: number;
+  readonly port?: number;
+  readonly hub?: HubPeerClientOptions;
+  readonly syncConfig?: SyncModeConfig;
+  readonly engineContext?: EngineContext;
+  readonly beforeStart?: () => Promise<void>;
+  readonly afterStop?: () => Promise<void>;
+  readonly protectStateFile?: (path: string) => Promise<void>;
+  readonly drainTimeoutMs?: number;
+  readonly readProxyEndpoint?: typeof readProxyEndpoint;
+  readonly startHttpServer?: typeof startHttpServer;
+  readonly writeProxyEndpoint?: typeof writeProxyEndpoint;
+  readonly extraRoutes?: (request: Request) => Promise<Response | undefined>;
+}
 export interface DaemonHandle { readonly port: number; readonly proxyToken: string; readonly statePath: string; stop(): Promise<void> }
 export const protectWindowsState = async (dirPath: string): Promise<void> => {
   await protectStateDirectory(dirPath);
@@ -28,7 +77,7 @@ export class TrousseDaemon {
     if (this.handle) return this.handle;
     return stateLock(this.options.stateDir, async()=>{
     await this.options.beforeStart?.(); await fs.mkdir(this.options.stateDir, { recursive: true, mode: 0o700 }); if (process.platform === "win32") await protectWindowsState(this.options.stateDir); const lockPath=path.join(path.resolve(this.options.stateDir),"daemon.lock");
-    let server: ReturnType<typeof startHttpProxy> | undefined;
+    let server: ReturnType<typeof startHttpServer> | undefined;
     try {
       try {
         this.stateLockHandle = await acquireFileLock(lockPath, { maxAttempts: 3, retryDelayMs: 25 });
@@ -36,7 +85,7 @@ export class TrousseDaemon {
         if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new StorageError({ message: "A daemon already owns this state directory", path: lockPath });
         throw error;
       }
-      const explicitPort = this.options.proxyPort;
+      const explicitPort = this.options.proxyPort ?? this.options.port;
       const explicitToken = this.options.proxyToken;
       if (this.options.hub) {
         const hub = this.options.hub;
@@ -74,14 +123,13 @@ export class TrousseDaemon {
         this.syncSignature = syncConfigSignature(machineId, this.options.syncConfig ?? fallbackSync);
         await fs.rm(path.join(this.options.stateDir, "sync-connection.json"), { force: true }).catch(() => undefined);
       }
-      const refreshLease = this.peerClient ? createHubRefreshLease(this.peerClient, this.options.vault) : this.options.refreshLease;
       const readEndpoint = this.options.readProxyEndpoint ?? readProxyEndpoint;
-      const startProxy = this.options.startHttpProxy ?? startHttpProxy;
+      const startServer = this.options.startHttpServer ?? startHttpServer;
       const writeEndpoint = this.options.writeProxyEndpoint ?? writeProxyEndpoint;
-      const launch = (proxyPort: number, loopbackToken: string) => startProxy({ ...this.options, refreshLease, proxyPort, loopbackToken });
+      const launch = (proxyPort: number, loopbackToken: string) => startServer({ proxyPort, loopbackToken, extraRoutes: this.options.extraRoutes });
       let proxyToken = "";
       let port = 0;
-      // Read, bind, and persist under one state lock. startHttpProxy either
+      // Read, bind, and persist under one state lock. The server either
       // listens or throws, so a failed port never replaces the saved endpoint.
       await withStateLock(this.options.stateDir, async () => {
         const stored = await readEndpoint(this.options.stateDir);
@@ -125,7 +173,7 @@ export class TrousseDaemon {
     await fs.rm(path.join(this.options.stateDir, "sync-connection.json"), { force: true }).catch(() => undefined);
     try { await fs.rm(handle.statePath, { force: true }); await this.options.afterStop?.(); } finally { await this.releaseStateLock(); }
   }
-  private activeServer?: ReturnType<typeof startHttpProxy>;
+  private activeServer?: ReturnType<typeof startHttpServer>;
   private writeConnectionStatus(state: "connecting" | "connected" | "disconnected"): void {
     const file = path.join(this.options.stateDir, "sync-connection.json");
     this.connectionStatusWrite = this.connectionStatusWrite.then(async () => {
@@ -135,30 +183,3 @@ export class TrousseDaemon {
   }
 }
 export const startTrousseDaemon = (options: DaemonOptions): Promise<DaemonHandle> => new TrousseDaemon(options).start();
-
-export const createHubRefreshLease = (client: HubPeerClient, vault?: VaultApi): RefreshLease => ({
-  acquire: (mcpId) => client.acquireOAuthLease(mcpId),
-  release: (mcpId, leaseToken) => client.releaseOAuthLease(mcpId, leaseToken),
-  withLease: (mcpId, fn) => client.withOAuthRefreshLease(mcpId, async lease => fn({
-    signal: lease.signal,
-    beforeRefresh: async () => {},
-    afterCommit: async (envelopeJson, committed) => {
-      if (!envelopeJson || !committed) return;
-      const vaultPath = path.join(client.options.cachePath, "vault", "vault.enc.json");
-      if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
-      try { await lease.commitVault(envelopeJson); }
-      catch (error) {
-        if (!vault || !(error instanceof Error) || !error.message.includes("(409)")) throw error;
-        const authoritative = await client.pullVaultState(lease.signal);
-        const guard = await containRoot(client.options.cachePath);
-        await guard.assertContained(vaultPath);
-        if (!vault.commitOAuthTokenFromEnvelope) throw error;
-        const outcome = await vault.commitOAuthTokenFromEnvelope(mcpId, committed.expected, committed.token, authoritative.envelope, async retryEnvelope => {
-          if (lease.signal.aborted) throw lease.signal.reason ?? new Error("OAuth refresh lease lost");
-          await lease.commitVault(retryEnvelope, authoritative.revision);
-        });
-        if (outcome.replaced) return outcome.token;
-      }
-    },
-  })),
-});

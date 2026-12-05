@@ -5,10 +5,9 @@ import path from "node:path";
 import { StorageError } from "./errors";
 import { atomicWriteFile, containRoot } from "./storage";
 
-/** Local MCP proxy listens here unless `stateDir/proxy.json` records another port. */
+/** Loopback daemon listens here unless `stateDir/proxy.json` records another port. */
 export const DEFAULT_PROXY_PORT = 3142;
 export const PROXY_STATE_FILENAME = "proxy.json";
-export const PROXY_TOKEN_HEADER = "x-trousse-proxy-token";
 
 export interface ProxyEndpoint {
   readonly port: number;
@@ -121,7 +120,7 @@ export const readProxyEndpoint = async (stateDir: string): Promise<ProxyEndpoint
   return parsed;
 };
 
-/** Atomically replaces `proxy.json`. Callers pass a positive port and the token the daemon will accept. */
+/** Atomically replaces the loopback endpoint file. Callers pass a positive port and the token the daemon will accept. */
 export const writeProxyEndpoint = async (stateDir: string, endpoint: ProxyEndpoint): Promise<void> => {
   if (!validPort(endpoint.port) || !validToken(endpoint.proxyToken)) {
     throw new StorageError({ message: "proxy endpoint is invalid", path: proxyStatePath(stateDir) });
@@ -185,11 +184,6 @@ export const ensureProxyEndpoint = async (
   await writeProxyEndpoint(stateDir, next);
   return next;
 };
-
-export const proxyMcpUrl = (port: number, id: string, adapterId?: string): string =>
-  adapterId
-    ? `http://127.0.0.1:${port}/mcp/${encodeURIComponent(adapterId)}/${encodeURIComponent(id)}`
-    : `http://127.0.0.1:${port}/mcp/${encodeURIComponent(id)}`;
 
 export interface DaemonRecord { readonly pid: number; readonly port: number; readonly proxyToken: string }
 export interface LocalDaemonStatus { readonly running: boolean; readonly port?: number; readonly proxyToken?: string }

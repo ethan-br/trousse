@@ -39,7 +39,6 @@ export class HubDatabase {
       CREATE TABLE IF NOT EXISTS invite_tokens (token_hash TEXT PRIMARY KEY, machine_id TEXT, expires_at TEXT NOT NULL, used_at TEXT, revoked_at TEXT, allow_existing INTEGER NOT NULL DEFAULT 1);
       CREATE TABLE IF NOT EXISTS peers (machine_id TEXT PRIMARY KEY, label TEXT NOT NULL, token_hash TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT, last_seen_at TEXT, applied_revision TEXT, drift_summary_json TEXT, online INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS revisions (id INTEGER PRIMARY KEY AUTOINCREMENT, revision TEXT NOT NULL, actor TEXT NOT NULL, summary TEXT NOT NULL, created_at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS oauth_leases (mcp_id TEXT PRIMARY KEY, lease_token TEXT NOT NULL, holder_machine_id TEXT NOT NULL, expires_at TEXT NOT NULL);
     `);
     this.db.transaction(() => {
       const inviteColumns = this.db.query("PRAGMA table_info(invite_tokens)").all() as { name: string }[];
@@ -132,22 +131,5 @@ export class HubDatabase {
   }
   revokePeer(machineId: string): void { this.db.query("UPDATE peers SET revoked_at=?,online=0 WHERE machine_id=?").run(new Date(this.now()).toISOString(), machineId); }
 
-  acquireOAuthLease(mcpId: string, machineId: string, ttlMs = 60_000): { leaseToken: string; expiresAt: string } | null {
-    const leaseToken = token(24); const expiresAt = new Date(this.now() + ttlMs).toISOString(); const now = new Date(this.now()).toISOString();
-    const row = this.db.query("INSERT INTO oauth_leases(mcp_id,lease_token,holder_machine_id,expires_at) VALUES(?,?,?,?) ON CONFLICT(mcp_id) DO UPDATE SET lease_token=excluded.lease_token,holder_machine_id=excluded.holder_machine_id,expires_at=excluded.expires_at WHERE oauth_leases.expires_at<=? RETURNING lease_token,expires_at").get(mcpId, leaseToken, machineId, expiresAt, now) as { lease_token: string; expires_at: string } | null;
-    return row === null ? null : { leaseToken: row.lease_token, expiresAt: row.expires_at };
-  }
-  releaseOAuthLease(mcpId: string, holderMachineId: string, leaseToken: string): boolean {
-    const result = this.db.query("DELETE FROM oauth_leases WHERE mcp_id=? AND holder_machine_id=? AND lease_token=? RETURNING mcp_id").get(mcpId, holderMachineId, leaseToken);
-    return result !== null;
-  }
-  renewOAuthLease(mcpId: string, holderMachineId: string, leaseToken: string, ttlMs = 60_000): boolean {
-    const now = this.now();
-    const result = this.db.query("UPDATE oauth_leases SET expires_at=? WHERE mcp_id=? AND holder_machine_id=? AND lease_token=? AND expires_at>? RETURNING mcp_id").get(new Date(now + ttlMs).toISOString(), mcpId, holderMachineId, leaseToken, new Date(now).toISOString());
-    return result !== null;
-  }
-  isOAuthLeaseActive(mcpId: string, holderMachineId: string, leaseToken: string): boolean {
-    return this.db.query("SELECT 1 AS value FROM oauth_leases WHERE mcp_id=? AND holder_machine_id=? AND lease_token=? AND expires_at>?").get(mcpId, holderMachineId, leaseToken, new Date(this.now()).toISOString()) !== null;
-  }
   recordRevision(revision: string, actor: string, summary: string): void { this.db.query("INSERT INTO revisions(revision,actor,summary,created_at) VALUES(?,?,?,?)").run(revision, actor, summary, new Date().toISOString()); }
 }

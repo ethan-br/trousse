@@ -5,7 +5,7 @@ describe("Hub snapshot path validation", () => {
   test("accepts only portable files in shared and paired machine scopes", () => {
     expect(() => validateSnapshotPaths(["shared/config.json", "machines/machine-a/skills/demo/SKILL.md"], "machine-a")).not.toThrow();
     expect(() => validateSnapshotPaths(["machines/machine-b/config.json"], "machine-a")).toThrow("unsafe snapshot path");
-    expect(() => validateSnapshotPaths(["vault/vault.enc.json"], "machine-a")).toThrow("unsafe snapshot path");
+    expect(() => validateSnapshotPaths(["other/file"], "machine-a")).toThrow("unsafe snapshot path");
     expect(() => validateSnapshotPaths(["shared/../outside"], "machine-a")).toThrow("unsafe snapshot path");
   });
 

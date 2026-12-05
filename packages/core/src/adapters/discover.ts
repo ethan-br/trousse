@@ -1,12 +1,10 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { ADAPTER_IDS, type AdapterId, type MachineLocalConfig } from "../schema";
-import { ADAPTER_REGISTRY } from "./index";
 import { findT3AntigravityTargets } from "./antigravity";
 import { findGrokTargets, grokPathIdentity } from "./grok";
 import { detectInstalledAdapters } from "./installed";
-import type { AdapterTarget, NativeEntry } from "./types";
-import { containRoot } from "../storage";
+import type { AdapterTarget } from "./types";
 
 export interface DiscoverOptions {
   readonly homeDir?: string;
@@ -83,50 +81,3 @@ export const newTargetMappings = async (
   return additions;
 };
 
-export const isProviderDefaultMcp = (
-  adapterId: AdapterId,
-  entry: NativeEntry,
-  targetId: string = adapterId,
-): boolean => ADAPTER_REGISTRY[adapterId].isDefaultMcp?.(entry.id, entry.value, targetId) ?? false;
-
-export interface ShadowMcp {
-  readonly targetId: string;
-  readonly mcpId: string;
-  readonly reason: string;
-}
-
-export const detectShadowMcps = async (
-  targets: readonly AdapterTarget[],
-  options: { readonly entriesByTarget?: ReadonlyMap<string, readonly NativeEntry[]> } = {},
-): Promise<readonly ShadowMcp[]> => {
-  const result: ShadowMcp[] = [];
-  const owners = new Map<string, string[]>();
-  const legacyEntries: ShadowMcp[] = [];
-  for (const target of targets) {
-    const adapterId = target.adapter ?? (ADAPTER_IDS as readonly string[]).find((id) => target.id.startsWith(id)) as AdapterId | undefined;
-    if (adapterId === undefined) continue;
-    const adapter = ADAPTER_REGISTRY[adapterId];
-    let entries = options.entriesByTarget?.get(target.id);
-    let legacy: readonly string[] = [];
-    if (entries === undefined) {
-      try {
-        await (await containRoot(path.dirname(target.config))).assertContained(target.config);
-        const doc = await adapter.readDocument(target.config);
-        entries = doc.readEntries();
-        legacy = doc.legacyEntries ?? [];
-      } catch { entries = []; }
-    }
-    for (const entry of entries) {
-      if (isProviderDefaultMcp(adapterId, entry, target.id)) continue;
-      const targetIds = owners.get(entry.id) ?? [];
-      targetIds.push(target.id);
-      owners.set(entry.id, targetIds);
-    }
-    for (const id of legacy) legacyEntries.push({ targetId: target.id, mcpId: id, reason: "legacy OpenCode mcp.servers entry" });
-  }
-  for (const [mcpId, targetIds] of owners) if (targetIds.length > 1) {
-    for (const targetId of targetIds) result.push({ targetId, mcpId, reason: `duplicate MCP is configured in ${targetIds.length} host stores` });
-  }
-  result.push(...legacyEntries);
-  return result;
-};

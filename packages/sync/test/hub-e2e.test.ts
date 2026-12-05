@@ -1,7 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { startHubServer } from "../src/hub/server";
 import { HubPeerClient, joinHub } from "../src/hub/peer-client";
@@ -82,7 +81,7 @@ describe("Hub peer protocol", () => {
     } finally { finish?.(); await client.stop(); hub.close(); await rm(root, { recursive: true, force: true }); }
   }, 10_000);
 
-  test("pairs peers, syncs metadata and vault, performs explicit RPC, and leases refreshes", async () => {
+  test("pairs peers, syncs metadata, performs explicit RPC, and reconnects", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-e2e-"));
     const hub = await startHubServer({ storeRoot: path.join(root, "store"), dbPath: path.join(root, "hub.sqlite"), hostname: "127.0.0.1", port: 0, ownerPassphrase: "correct horse battery staple", trustLocalhost: true, publicUrl: "https://advertised.example", rpcTimeoutMs: 2_000 });
     const hubUrl = "http://127.0.0.1:" + hub.server.port;
@@ -140,9 +139,8 @@ describe("Hub peer protocol", () => {
       await writeFile(path.join(root, "store/shared/from-hub.txt"), "present", { flag: "w" });
       await writeFile(path.join(root, "store/shared/a/file"), "nested", { flag: "w" });
       await writeFile(path.join(root, "store/shared/a.txt"), "sibling", { flag: "w" });
-      const orderedSnapshot = await (await fetch(new URL("/api/sync/snapshot?machine=peer-a", hubUrl), { headers: { authorization: `Bearer ${credA.token}` } })).json() as { revision: string; vaultRevision: string; vault?: string };
+      const orderedSnapshot = await (await fetch(new URL("/api/sync/snapshot?machine=peer-a", hubUrl), { headers: { authorization: `Bearer ${credA.token}` } })).json() as { revision: string };
       expect(orderedSnapshot.revision).toBe(await computeStoreRevision(path.join(root, "store"), "peer-a"));
-      if (orderedSnapshot.vault !== undefined) expect(orderedSnapshot.vaultRevision).toBe(createHash("sha256").update(orderedSnapshot.vault).digest("hex"));
       await mkdir(path.join(root, "cache-a/shared"), { recursive: true });
       await writeFile(path.join(root, "cache-a/shared/stale.txt"), "stale", { flag: "w", mode: 0o600 });
       a.start(); b.start();
@@ -169,17 +167,6 @@ describe("Hub peer protocol", () => {
       const invalidMachine = await fetch(new URL("/api/hub/peers/bad%21/rpc", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ method: "plan" }) });
       expect(invalidMachine.status).toBe(400); expect(await invalidMachine.json()).toEqual({ error: "invalid machine id", code: "invalid_machine_id" });
 
-      const vaultEnvelope = JSON.stringify({ version: 1, ciphertext: "opaque-ciphertext" });
-      const emptyVault = await (await fetch(new URL("/api/sync/vault?machine=peer-a", hubUrl), { headers: { authorization: `Bearer ${credA.token}` } })).json() as { vaultRevision: string };
-      expect(emptyVault.vaultRevision).toBe("empty");
-      const vaultRev = await a.pushVault(vaultEnvelope, emptyVault.vaultRevision);
-      expect(vaultRev).not.toBe("empty");
-      await expect(a.pushVault(vaultEnvelope, "empty")).rejects.toThrow("hub vault push failed (409)");
-      expect(JSON.parse((await b.pullVault())!).ciphertext).toBe("opaque-ciphertext");
-      await rm(path.join(root, "store/vault/vault.enc.json"));
-      await a.pullSnapshot();
-      expect(await Bun.file(path.join(root, "cache-a/vault/vault.enc.json")).exists()).toBe(false);
-
       for (const method of ["plan", "apply", "rollback"] as const) {
         const response = await fetch(new URL("/api/hub/peers/peer-a/rpc", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ method, input: { id: "shared" } }) });
         expect(response.ok).toBe(true);
@@ -189,13 +176,6 @@ describe("Hub peer protocol", () => {
       const malformed = await fetch(new URL("/api/hub/peers/peer-a/rpc", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl, "content-type": "application/json" }, body: JSON.stringify({ method: "plan" }) });
       expect(malformed.status).toBe(502); expect(await malformed.json()).toEqual({ error: "malformed peer response", code: "malformed_peer_response" });
       malformedPlan = false;
-
-      let active = 0; let maxActive = 0;
-      await Promise.all([
-        a.withOAuthRefreshLease("github", async ({ commitVault }) => { active += 1; maxActive = Math.max(maxActive, active); await expect(a.pushVault(vaultEnvelope, undefined, { mcpId: "github", leaseToken: "wrong-token" })).rejects.toThrow("hub vault push failed (409)"); await commitVault(vaultEnvelope); await new Promise((resolve) => setTimeout(resolve, 60)); active -= 1; }),
-        b.withOAuthRefreshLease("github", async () => { active += 1; maxActive = Math.max(maxActive, active); await new Promise((resolve) => setTimeout(resolve, 30)); active -= 1; }),
-      ]);
-      expect(maxActive).toBe(1);
 
       const pullResults = await Promise.all([a.pullSnapshot(), a.pullSnapshot(), a.pullSnapshot()]);
       const installedRevision = await computeStoreRevision(path.join(root, "cache-a"), "peer-a");
@@ -210,7 +190,7 @@ describe("Hub peer protocol", () => {
       const revoke = await fetch(new URL("/api/hub/peers/peer-a/revoke", hubUrl), { method: "POST", headers: { cookie, "x-csrf-token": csrfToken, origin: hubUrl } });
       expect(revoke.ok).toBe(true);
       await waitFor(() => hub.db.peer("peer-a")?.online === 0);
-      expect((await fetch(new URL("/api/sync/vault?machine=peer-a", hubUrl), { headers: { authorization: "Bearer " + credA.token } })).status).toBe(401);
+      expect((await fetch(new URL("/api/sync/snapshot?machine=peer-a", hubUrl), { headers: { authorization: "Bearer " + credA.token } })).status).toBe(401);
     } finally {
       for (const client of clients) client.stop();
       hub.close();

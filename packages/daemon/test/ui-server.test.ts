@@ -2,18 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, mkdir, writeFile, readFile, readdir, chmod, stat, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { computeStoreRevision, PROXY_TOKEN_HEADER, snapshotPath } from "@trousse/core";
+import { computeStoreRevision, snapshotPath } from "@trousse/core";
 import { recoverPendingUiTransactions, startLocalUiServer } from "../src/ui-server";
 
-const makeAdoptionFixture = async (dir: string, withInlineCredentials = false, targetId = "cursor") => {
+const makeAdoptionFixture = async (dir: string, targetId = "cursor") => {
   const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
-  const config = path.join(dir, "config", ".cursor", "mcp.json"); const skills = path.join(dir, "config", ".cursor", "skills");
+  const config = path.join(dir, "config", ".cursor", "config.json"); const skills = path.join(dir, "config", ".cursor", "skills");
   await mkdir(path.join(skills, "fixture-skill"), { recursive: true }); await mkdir(path.dirname(config), { recursive: true });
   await writeFile(path.join(skills, "fixture-skill", "SKILL.md"), "---\nname: fixture-skill\ndescription: Fixture skill.\n---\n# Fixture\n");
-  await writeFile(config, JSON.stringify({ mcpServers: { "fixture-mcp": withInlineCredentials
-    ? { url: "https://fixture.test/mcp", headers: { Authorization: "Bearer inline-fixture-token" } }
-    : { command: "node", args: ["fixture-mcp"] } } }));
   await mkdir(stateDir, { recursive: true });
   await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "test", sync: { mode: "folder", storePath: storeRoot }, targets: { [targetId]: { adapter: "cursor", config, skills } } }));
   return { storeRoot, stateDir, skills };
@@ -58,47 +54,23 @@ describe("local UI server", () => {
       const fresh = await inventory();
       expect(fresh.onboardingNeeded).toBe(true);
       expect(fresh.adoptionMachine).toBe("laptop");
-      await writeFile(local, JSON.stringify({ mcps: { local: { command: "local-tool" } } }));
+      await writeFile(local, JSON.stringify({ skills: { local: { enabled: false } } }));
       expect(await inventory()).toMatchObject({ onboardingNeeded: false, onboardingWorkspace: fresh.onboardingWorkspace });
-      await writeFile(config, '[mcp_servers.new-tool]\ncommand = "new-tool"\n');
+      await mkdir(path.join(skills, "new-skill"), { recursive: true });
+      await writeFile(path.join(skills, "new-skill", "SKILL.md"), "---\nname: new-skill\ndescription: New skill.\n---\n# New\n");
       const discovery = await fetch(`${origin}/api/discover`, { method: "POST", headers: { cookie, origin, "x-csrf-token": csrfToken } });
       expect(discovery.status).toBe(200);
-      expect(await discovery.json()).toMatchObject({ mcps: [{ id: "new-tool", adopted: false }] });
+      const discovered = await discovery.json() as { skills: { id: string; adopted: boolean }[] };
+      expect(discovered.skills).toContainEqual(expect.objectContaining({ id: "new-skill", adopted: false }));
       expect((await inventory()).onboardingNeeded).toBe(false);
       await writeFile(local, "{}");
-      await writeFile(shared, JSON.stringify({ mcps: { shared: { command: "shared-tool" } } }));
+      await writeFile(shared, JSON.stringify({ skills: { shared: { enabled: false } } }));
       expect(await inventory()).toMatchObject({ onboardingNeeded: false, onboardingWorkspace: fresh.onboardingWorkspace });
     } finally {
       await server.stop(true);
       await rm(dir, { recursive: true, force: true });
     }
   });
-
-  test("redacts inline credentials, preserves redacted edits, and routes encoded machine scopes", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-redaction-")); const storeRoot = path.join(dir, "store"); await mkdir(path.join(storeRoot, "shared"), { recursive: true });
-    const manifestPath = path.join(storeRoot, "shared", "config.json"); const source = { mcps: { private: { url: "https://example.test/mcp", headers: { Authorization: "Bearer inline-secret", "X-Mode": "safe" }, env: { API_SECRET: "env-secret", MODE: "safe" }, args: ["--token", "argv-secret", "--mode=safe"] }, overridden: { url: "https://example.test/mcp?api_key=url-secret", overrides: { codex: { args: ["--api-key=override-secret"] } } }, genericquery: { url: "https://example.test/mcp?x=ghp_abcdefghijklmno1234567890", args: ["--client-secret", "abc", "--mode=safe"], overrides: { codex: { oauth: { resource: "https://example.test/resource?access_token=resource-secret" } } } } } };
-    await writeFile(manifestPath, JSON.stringify(source));
-    const server = await startLocalUiServer({ storeRoot, stateDir: path.join(dir, "state"), machineId: "test", port: 0, webAssets: { "/index.html": { contentType: "text/html", base64: "", cacheControl: "no-cache" } } }); const origin = `http://127.0.0.1:${server.port}`;
-    try {
-      const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
-      const inventoryResponse = await fetch(`${origin}/api/inventory`, { headers: { cookie } }); const inventory = await inventoryResponse.json() as { revision: string; scopes: { shared: unknown } };
-      const printed = JSON.stringify(inventory); expect(printed).not.toContain("inline-secret"); expect(printed).not.toContain("env-secret"); expect(printed).not.toContain("argv-secret"); expect(printed).not.toContain("url-secret"); expect(printed).not.toContain("override-secret"); expect(printed).not.toContain("abcdefghijklmno"); expect(printed).not.toContain("resource-secret"); expect(printed).toContain("<redacted>"); expect(printed).toContain("safe");
-      const update = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: inventory.scopes.shared, expectedRevision: inventory.revision }) }); if (update.status !== 200) throw new Error(`redacted round-trip failed (${update.status}): ${await update.text()}`); expect(update.status).toBe(200);
-      const stored = await readFile(manifestPath, "utf8"); expect(stored).toContain("inline-secret"); expect(stored).toContain("env-secret");
-      expect(stored).toContain("argv-secret"); expect(stored).toContain("url-secret"); expect(stored).toContain("override-secret"); expect(stored).toContain("abcdefghijklmno"); expect(stored).toContain("resource-secret"); expect(stored).toContain("abc");
-      const edited = structuredClone(inventory.scopes.shared) as { mcps: Record<string, { args?: string[] }> };
-      edited.mcps.genericquery!.args![2] = "--mode=edited";
-      const latestRevision = (await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string }).revision;
-      const editedResponse = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: edited, expectedRevision: latestRevision }) });
-      expect(editedResponse.status).toBe(200); const editedStored = await readFile(manifestPath, "utf8"); expect(editedStored).toContain("--client-secret"); expect(editedStored).toContain("--mode=edited"); expect(editedStored).toContain("abc");
-      const rejected = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: { mcps: { leaked: { url: "https://example.test/mcp", headers: { Authorization: "Bearer new-secret" } } } }, expectedRevision: (await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string }).revision }) }); expect(rejected.status).toBe(400); expect(await rejected.text()).not.toContain("new-secret");
-      const exported = await fetch(`${origin}/api/bundle/export`, { headers: { cookie } }); const bundle = await exported.json() as { files: { path: string; data: string }[] }; const exportedShared = JSON.parse(Buffer.from(bundle.files.find(file => file.path === "shared/config.json")!.data, "base64").toString()); expect(JSON.stringify(exportedShared)).not.toContain("abcdefghijklmno"); expect(JSON.stringify(exportedShared)).not.toContain("resource-secret");
-      const imported = await fetch(`${origin}/api/bundle/import`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ bundle, overwrite: true }) }); if (imported.status !== 200) throw new Error(`sanitized bundle import failed (${imported.status}): ${await imported.text()}`); expect(imported.status).toBe(200);
-      const badBundle = structuredClone(bundle); const sharedFile = badBundle.files.find(file => file.path === "shared/config.json")!; const leaked = JSON.parse(Buffer.from(sharedFile.data, "base64").toString()); leaked.mcps.genericquery.overrides.codex.oauth.resource = "https://example.test/resource?access_token=import-secret"; sharedFile.data = Buffer.from(JSON.stringify(leaked)).toString("base64");
-      const importedBad = await fetch(`${origin}/api/bundle/import`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ bundle: badBundle }) }); expect(importedBad.status).toBe(400);
-      const encodedScope = await fetch(`${origin}/api/scopes/machine%3Alaptop`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: {}, expectedRevision: (await (await fetch(`${origin}/api/inventory`, { headers: { cookie } })).json() as { revision: string }).revision }) }); expect(encodedScope.status).toBe(200);
-    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
-  }, 15_000);
 
   test("issues a loopback session, enforces CSRF, serves inventory and static assets", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-"));
@@ -117,9 +89,6 @@ describe("local UI server", () => {
       expect(write.status).toBe(200);
       const conflict = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: {}, expectedRevision: body.revision }) });
       expect(conflict.status).toBe(409);
-      const setSecret = await fetch(`${origin}/api/vault/secrets`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ name: "API_KEY", value: "never-return-this" }) });
-      expect(setSecret.status).toBe(200); expect(await setSecret.text()).not.toContain("never-return-this");
-      const vault = await fetch(`${origin}/api/vault/status`, { headers: { cookie } }); expect((await vault.json() as { secrets: { name: string }[] }).secrets.map(x => x.name)).toContain("API_KEY");
       const bundle = await fetch(`${origin}/api/bundle/export`, { headers: { cookie } }); expect(bundle.status).toBe(200); const document = await bundle.json();
       const imported = await fetch(`${origin}/api/bundle/import`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ bundle: document, overwrite: true }) }); expect(imported.status).toBe(200);
       const asset = await fetch(`${origin}/index.html`); expect(asset.status).toBe(200); expect(asset.headers.get("content-type")).toContain("text/html");
@@ -150,11 +119,11 @@ describe("local UI server", () => {
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 
-  test("adopts skills and MCPs into This machine and Shared through one scoped transaction", async () => {
+  test("adopts skills into This machine and Shared through one scoped transaction", async () => {
     for (const scope of ["machine:test", "shared"] as const) {
       const dir = await mkdtemp(path.join(os.tmpdir(), `trousse-ui-adopt-${scope === "shared" ? "shared" : "machine"}-`));
       const targetId = scope === "shared" ? `T3-Antigravity-${"a".repeat(64)}` : "cursor";
-      const { storeRoot, stateDir } = await makeAdoptionFixture(dir, false, targetId);
+      const { storeRoot, stateDir } = await makeAdoptionFixture(dir, targetId);
       const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
       try {
         const session = await establishUiSession(origin); const headers = { ...browserHeaders(origin, session.cookie, session.csrfToken), "content-type": "application/json" };
@@ -162,23 +131,22 @@ describe("local UI server", () => {
         expect(discovery.status).toBe(200);
         const items = [
           { id: "fixture-skill", kind: "skill", harness: "cursor", targetId, scope },
-          { id: "fixture-mcp", kind: "mcp", harness: "cursor", ...(targetId === "cursor" ? {} : { targetId }), scope },
         ];
         const adopt = () => fetch(`${origin}/api/adopt`, { method: "POST", headers, body: JSON.stringify({ items }) });
         const adopted = await adopt();
         expect(adopted.status).toBe(200);
-        expect(await adopted.json()).toEqual({ adopted: [`${targetId}/fixture-mcp`, `${targetId}/fixture-skill`], skipped: [] });
+        expect(await adopted.json()).toEqual({ adopted: [`${targetId}/fixture-skill`], skipped: [] });
         const repeated = await adopt();
         expect(repeated.status).toBe(200);
         expect(await repeated.json()).toMatchObject({ adopted: [] });
         const refreshes = await Promise.all([fetch(`${origin}/api/inventory`, { headers }), fetch(`${origin}/api/inventory`, { headers })]);
         expect(refreshes.map(response => response.status)).toEqual([200, 200]);
         const layer = scope === "shared" ? path.join(storeRoot, "shared") : path.join(storeRoot, "machines", "test");
-        const manifest = JSON.parse(await readFile(path.join(layer, "config.json"), "utf8")) as { skills: Record<string, unknown>; mcps: Record<string, unknown> };
-        expect(manifest.skills["fixture-skill"]).toBeDefined(); expect(manifest.mcps["fixture-mcp"]).toBeDefined();
+        const manifest = JSON.parse(await readFile(path.join(layer, "config.json"), "utf8")) as { skills: Record<string, unknown> };
+        expect(manifest.skills["fixture-skill"]).toBeDefined();
         expect(await readFile(path.join(layer, "skills", "fixture-skill", "SKILL.md"), "utf8")).toContain("# Fixture");
         const ownership = JSON.parse(await readFile(path.join(stateDir, "ownership.json"), "utf8")) as { entries: { id: string }[] };
-        expect(ownership.entries.map(entry => entry.id).sort()).toEqual(["fixture-mcp", "fixture-skill"]);
+        expect(ownership.entries.map(entry => entry.id).sort()).toEqual(["fixture-skill"]);
       } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
     }
   }, 30_000);
@@ -200,7 +168,8 @@ describe("local UI server", () => {
         method: "POST", headers: browserHeaders(origin, session.cookie, session.csrfToken), body: "{}",
       });
       expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ skills: [{ id: "fixture-skill", adopted: false }] });
+      const recovered = await response.json() as { skills: { id: string; adopted: boolean }[] };
+      expect(recovered.skills).toContainEqual(expect.objectContaining({ id: "fixture-skill", adopted: false }));
       expect(await Bun.file(journal).exists()).toBe(false);
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   });
@@ -224,26 +193,6 @@ describe("local UI server", () => {
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 
-  test("rejects later inline credentials without partially adopting earlier groups", async () => {
-    for (const scope of ["machine:test", "shared"] as const) {
-      const dir = await mkdtemp(path.join(os.tmpdir(), `trousse-ui-adopt-inline-${scope === "shared" ? "shared" : "machine"}-`));
-      const { storeRoot, stateDir } = await makeAdoptionFixture(dir, true);
-      const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
-      try {
-        const session = await establishUiSession(origin); const headers = { ...browserHeaders(origin, session.cookie, session.csrfToken), "content-type": "application/json" };
-        const response = await fetch(`${origin}/api/adopt`, { method: "POST", headers, body: JSON.stringify({ items: [
-          { id: "fixture-skill", kind: "skill", harness: "cursor", targetId: "cursor", scope },
-          { id: "fixture-mcp", kind: "mcp", harness: "cursor", targetId: "cursor", scope },
-        ] }) });
-        expect(response.status).toBe(400); expect(await response.json()).toMatchObject({ code: "inline_credentials" });
-        const layer = scope === "shared" ? path.join(storeRoot, "shared") : path.join(storeRoot, "machines", "test");
-        expect(await Bun.file(path.join(layer, "config.json")).exists()).toBe(false);
-        expect(await Bun.file(path.join(layer, "skills", "fixture-skill", "SKILL.md")).exists()).toBe(false);
-        expect(await Bun.file(path.join(stateDir, "ownership.json")).exists()).toBe(false);
-      } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
-    }
-  }, 30_000);
-
   test("leaves earlier adoption groups untouched when a later scope fails its store boundary check", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-adopt-rollback-")); const { storeRoot, stateDir } = await makeAdoptionFixture(dir);
     const externalManifest = path.join(dir, "external-config.json"); await writeFile(externalManifest, "{}");
@@ -253,7 +202,7 @@ describe("local UI server", () => {
       const session = await establishUiSession(origin); const headers = { ...browserHeaders(origin, session.cookie, session.csrfToken), "content-type": "application/json" };
       const response = await fetch(`${origin}/api/adopt`, { method: "POST", headers, body: JSON.stringify({ items: [
         { id: "fixture-skill", kind: "skill", harness: "cursor", targetId: "cursor", scope: "machine:test" },
-        { id: "fixture-mcp", kind: "mcp", harness: "cursor", targetId: "cursor", scope: "shared" },
+        { id: "fixture-skill", kind: "skill", harness: "cursor", targetId: "cursor", scope: "shared" },
       ] }) });
       expect(response.status).toBe(400); expect(await response.json()).toMatchObject({ code: "request_failed" });
       expect(await Bun.file(path.join(storeRoot, "machines", "test", "skills", "fixture-skill", "SKILL.md")).exists()).toBe(false);
@@ -268,7 +217,7 @@ describe("local UI server", () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-machines-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
     const localScope = path.join(storeRoot, "machines", "default");
     const localManifest = path.join(localScope, "config.json");
-    const manifestBytes = '{ "skills": {}, "mcps": {} }\n';
+    const manifestBytes = '{ "skills": {} }\n';
     await mkdir(localScope, { recursive: true });
     await writeFile(localManifest, manifestBytes);
     await mkdir(path.join(storeRoot, "machines", "z-existing"), { recursive: true });
@@ -342,7 +291,7 @@ describe("local UI server", () => {
       expect(duplicateRefresh.status).toBe(200);
       expect(await duplicateRefresh.json()).toEqual({ added: [] });
       expect(await readFile(path.join(stateDir, "machine.json"), "utf8")).toBe(JSON.stringify(aliased));
-      await mkdir(path.join(storeRoot, "machines", "test"), { recursive: true }); await writeFile(path.join(storeRoot, "machines", "test", "config.json"), JSON.stringify({ mcps: { hidden: { url: "https://example.test/mcp?token=effective-secret" } } }));
+      await mkdir(path.join(storeRoot, "machines", "test"), { recursive: true }); await writeFile(path.join(storeRoot, "machines", "test", "config.json"), JSON.stringify({ skills: { hidden: { enabled: true } } }));
       const effective = await fetch(`${origin}/api/effective?machineId=other`, { headers: { cookie } }); expect(effective.status).toBe(400);
       const bundle = await fetch(`${origin}/api/bundle/export?includeMachines=false`, { headers: { cookie } }); const document = await bundle.json() as { files: { path: string }[] };
       expect(document.files.some(file => file.path.startsWith("machines/"))).toBe(false); expect(document.files.some(file => file.path.startsWith("shared/"))).toBe(true);
@@ -390,12 +339,10 @@ describe("local UI server", () => {
       expect((await post("rollback", { applicationId: id, machineId: "wrong" })).status).toBe(409);
       expect((await post("rollback", { applicationId: id })).status).toBe(200);
       expect(await history()).toMatchObject({ applications: [{ id, canRollback: false, status: "rolled-back" }] });
-      const verify = await post("verify", {});
-      expect(await verify.json()).toMatchObject({ ok: true, results: [] });
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   });
 
-  test("doctor and verify web routes omit notices for a stale target whose CLI is unavailable", async () => {
+  test("doctor web route omits notices for a stale target whose CLI is unavailable", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-stale-target-"));
     const stateDir = path.join(dir, "state");
     const storeRoot = path.join(dir, "store");
@@ -408,12 +355,9 @@ describe("local UI server", () => {
     const origin = `http://127.0.0.1:${server.port}`;
     try {
       const authResponse = await fetch(`${origin}/api/auth/me`);
-      const auth = await authResponse.json() as { csrfToken: string };
       const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
       const doctor = await fetch(`${origin}/api/doctor`, { headers: { cookie } });
       expect(await doctor.json()).toMatchObject({ diagnostics: [] });
-      const verify = await fetch(`${origin}/api/verify`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" });
-      expect(await verify.json()).toEqual({ ok: true, checked: 0, diagnostics: [], results: [] });
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 
@@ -430,21 +374,21 @@ describe("local UI server", () => {
       const authResponse = await fetch(`${origin}/api/auth/me`);
       const auth = await authResponse.json() as { csrfToken: string };
       const headers = { cookie: authResponse.headers.get("set-cookie")!.split(";")[0]!, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" };
-      const mcp = path.join(homeDir, ".cursor", "mcp.json");
-      await mkdir(path.dirname(mcp), { recursive: true });
-      await writeFile(mcp, JSON.stringify({ mcpServers: { example: { command: "example", args: [] } } }));
+      const skillsDir = path.join(homeDir, ".cursor", "skills");
+      await mkdir(path.join(skillsDir, "example"), { recursive: true });
+      await writeFile(path.join(skillsDir, "example", "SKILL.md"), "---\nname: example\ndescription: Example skill.\n---\n# Example\n");
       const discover = await fetch(`${origin}/api/discover`, { method: "POST", headers, body: "{}" });
-      const discovery = await discover.json() as { mcps: { id: string; targetId: string }[] };
-      expect(discovery.mcps).toContainEqual(expect.objectContaining({ id: "example", targetId: "cursor" }));
+      const discovery = await discover.json() as { skills: { id: string; targetId: string }[] };
+      expect(discovery.skills).toContainEqual(expect.objectContaining({ id: "example", targetId: "cursor" }));
       const adopted = await fetch(`${origin}/api/adopt`, { method: "POST", headers, body: JSON.stringify({
-        items: [{ id: "example", kind: "mcp", harness: "cursor", scope: "shared" }],
+        items: [{ id: "example", kind: "skill", harness: "cursor", scope: "shared" }],
       }) });
       expect(adopted.status).toBe(200);
       expect(await adopted.json()).toMatchObject({ adopted: ["cursor/example"] });
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 
-  test("discovers and adopts Grok Build beside Cursor through the UI API", async () => {
+  test("discovers and adopts Grok Build skills beside Cursor through the UI API", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-grok-"));
     const home = path.join(dir, "home");
     const storeRoot = path.join(dir, "store");
@@ -452,7 +396,7 @@ describe("local UI server", () => {
     const grokHome = path.join(home, ".grok");
     const grokConfig = path.join(grokHome, "config.toml");
     const grokSkills = path.join(grokHome, "skills");
-    const cursorConfig = path.join(home, ".cursor", "mcp.json");
+    const cursorConfig = path.join(home, ".cursor", "config.json");
     const cursorSkills = path.join(home, ".cursor", "skills");
     await mkdir(stateDir, { recursive: true });
     await mkdir(path.join(storeRoot, "shared"), { recursive: true });
@@ -460,14 +404,8 @@ describe("local UI server", () => {
     await writeFile(path.join(storeRoot, "shared", "config.json"), "{}\n");
     await writeFile(path.join(storeRoot, "machines", "test", "config.json"), "{}\n");
     await mkdir(path.join(grokSkills, "grok_guide"), { recursive: true });
-    await mkdir(path.dirname(cursorConfig), { recursive: true });
-    await writeFile(grokConfig, [
-      '[mcp_servers.grok_demo]\ncommand = "node"',
-      `[mcp_servers.managed_proxy]\nurl = "http://127.0.0.1:40142/mcp/grok/managed_proxy"\nheaders = { ${PROXY_TOKEN_HEADER} = "synthetic-proxy-token" }`,
-      '[mcp_servers.managed_exec]\ncommand = "trousse"\nargs = ["exec", "managed_exec", "--trousse-managed", "--adapter", "grok"]\n',
-    ].join("\n\n"));
+    await mkdir(cursorSkills, { recursive: true });
     await writeFile(path.join(grokSkills, "grok_guide", "SKILL.md"), "---\nname: grok_guide\ndescription: Grok fixture skill.\n---\n# Guide\n");
-    await writeFile(cursorConfig, '{"mcpServers":{"cursor_demo":{"command":"node","args":["cursor.js"]}}}\n');
     await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({
       machine: "test",
       sync: { mode: "folder", storePath: storeRoot },
@@ -484,32 +422,19 @@ describe("local UI server", () => {
       const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
       const discoveredResponse = await fetch(`${origin}/api/discover`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" });
       expect(discoveredResponse.status).toBe(200);
-      const discovered = await discoveredResponse.json() as { harnesses: { id: string; name: string }[]; skills: { id: string; harness: string; targetId: string }[]; mcps: { id: string; harness: string; targetId: string }[] };
+      const discovered = await discoveredResponse.json() as { harnesses: { id: string; name: string }[]; skills: { id: string; harness: string; targetId: string }[] };
       expect(discovered.harnesses.map((harness) => [harness.id, harness.name])).toContainEqual(["grok", "Grok Build"]);
       expect(discovered.harnesses.map((harness) => harness.id).sort()).toEqual(["cursor", "grok"]);
       expect(discovered.skills).toContainEqual(expect.objectContaining({ id: "grok_guide", harness: "grok", targetId: "grok" }));
-      expect(discovered.mcps).toContainEqual(expect.objectContaining({ id: "grok_demo", harness: "grok", targetId: "grok" }));
-      expect(discovered.mcps.map((item) => item.id).sort()).toEqual(["cursor_demo", "grok_demo"]);
       expect(JSON.stringify(discovered)).not.toContain("fixture");
       const items = [
         { id: "grok_guide", kind: "skill", harness: "grok", targetId: "grok", scope: "shared" },
-        { id: "grok_demo", kind: "mcp", harness: "grok", targetId: "grok", scope: "shared" },
       ];
       const adopt = () => fetch(`${origin}/api/adopt`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ items }) });
-      await writeFile(grokConfig, '[mcp_servers.grok_demo]\nurl = "https://example.invalid/mcp"\nheaders = { Authorization = "synthetic" }\n');
-      const rejected = await adopt();
-      expect(rejected.status).toBe(400);
-      expect(await rejected.json()).toMatchObject({ code: "inline_credentials" });
-      expect(await readFile(path.join(storeRoot, "shared", "config.json"), "utf8")).toBe("{}\n");
-      await expect(readFile(path.join(storeRoot, "shared", "skills", "grok_guide", "SKILL.md"))).rejects.toMatchObject({ code: "ENOENT" });
-      await expect(readFile(path.join(stateDir, "ownership.json"))).rejects.toMatchObject({ code: "ENOENT" });
-
-      await writeFile(grokConfig, '[mcp_servers.grok_demo]\ncommand = "node"\n');
       const adoptedResponse = await adopt();
       if (adoptedResponse.status !== 200) throw new Error(JSON.stringify(await adoptedResponse.json()));
-      expect(await adoptedResponse.json()).toMatchObject({ adopted: ["grok/grok_demo", "grok/grok_guide"] });
+      expect(await adoptedResponse.json()).toMatchObject({ adopted: ["grok/grok_guide"] });
       const manifest = await readFile(path.join(storeRoot, "shared", "config.json"), "utf8");
-      expect(manifest).toContain('"grok_demo"');
       expect(manifest).toContain('"grok_guide"');
       expect(manifest).toContain('"grok"');
     } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
@@ -607,53 +532,6 @@ describe("local UI server", () => {
     } finally { releaseWrite(); await server.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
 
-  test("keeps inventory responsive while an OAuth flow waits for the browser callback", async () => {
-    let provider!: ReturnType<typeof Bun.serve>; provider = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request): Response => {
-      const url = new URL(request.url); const issuer = `http://127.0.0.1:${provider.port}`;
-      if (url.pathname === "/mcp") return new Response("", { status: 401 });
-      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") return Response.json({ resource: `${issuer}/mcp`, authorization_servers: [issuer] });
-      if (url.pathname === "/.well-known/oauth-authorization-server") return Response.json({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, registration_endpoint: `${issuer}/register`, code_challenge_methods_supported: ["S256"] });
-      if (url.pathname === "/register") return Response.json({ client_id: "test-client" });
-      if (url.pathname === "/token") return Response.json({ access_token: "access-token", token_type: "Bearer", expires_in: 3600 });
-      return new Response("not found", { status: 404 });
-    } });
-    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-oauth-lock-")); const storeRoot = path.join(dir, "store"); await mkdir(path.join(storeRoot, "machines", "test"), { recursive: true });
-    await writeFile(path.join(storeRoot, "machines", "test", "config.json"), JSON.stringify({ mcps: { sample: { url: `http://127.0.0.1:${provider.port}/mcp`, oauth: { mode: "proxy" } } } }));
-    const server = await startLocalUiServer({ storeRoot, stateDir: path.join(dir, "state"), machineId: "test", localMachine: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
-    try {
-      const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
-      const vaultStatus = await fetch(`${origin}/api/vault/status`, { headers: { cookie } }); expect((await vaultStatus.json() as { oauth: { mcpId: string }[] }).oauth.map(item => item.mcpId)).toContain("sample");
-      const flow = await fetch(`${origin}/api/auth/mcp/sample`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" }); expect(flow.status).toBe(200); const authFlow = await flow.json() as { url: string };
-      const start = Date.now(); const inventory = await fetch(`${origin}/api/inventory`, { headers: { cookie } }); expect(inventory.status).toBe(200); expect(Date.now() - start).toBeLessThan(500);
-      const authorize = new URL(authFlow.url);       const callback = new URL(authorize.searchParams.get("redirect_uri")!); callback.searchParams.set("state", authorize.searchParams.get("state")!); callback.searchParams.set("code", "test-code"); expect((await fetch(callback)).status).toBe(200);
-    } finally { await server.stop(true); provider.stop(true); await rm(dir, { recursive: true, force: true }); }
-  }, 15_000);
-
-  test("round-trips inline flags, standalone secrets, and repeated credential query keys without masking neighbors", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-redaction-roundtrip-")); const storeRoot = path.join(dir, "store"); await mkdir(path.join(storeRoot, "shared"), { recursive: true });
-    const manifestPath = path.join(storeRoot, "shared", "config.json");
-    const source = { mcps: { inline: { url: "https://example.com/inline", args: ["--token=fixture-token", "--mode=safe"] }, bearer: { url: "https://example.com/bearer", args: ["Bearer secret-abc"] }, pat: { url: "https://example.com/pat", args: ["ghp_1234567890abcdef"] }, repeated: { url: "https://example.com/mcp?token=first-secret&mode=1&token=second-secret" } } };
-    await writeFile(manifestPath, JSON.stringify(source));
-    const server = await startLocalUiServer({ storeRoot, stateDir: path.join(dir, "state"), machineId: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
-    try {
-      const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
-      const inventoryResponse = await fetch(`${origin}/api/inventory`, { headers: { cookie } }); if (!inventoryResponse.ok) throw new Error(`inventory ${inventoryResponse.status}: ${await inventoryResponse.text()}`);
-      const inventory = await inventoryResponse.json() as { revision: string; scopes: { shared: { mcps: { inline: { args: string[] }; bearer: { args: string[] }; pat: { args: string[] }; repeated: { url: string } } } } };
-      expect(inventory.scopes.shared.mcps.inline.args).toEqual(["--token=<redacted>", "--mode=safe"]);
-      expect(inventory.scopes.shared.mcps.bearer.args).toEqual(["<redacted>"]);
-      expect(inventory.scopes.shared.mcps.pat.args).toEqual(["<redacted>"]);
-      expect([...new URL(inventory.scopes.shared.mcps.repeated.url).searchParams.entries()]).toEqual([["token", "redacted"], ["mode", "1"], ["token", "redacted"]]);
-      const printed = JSON.stringify(inventory.scopes.shared); expect(printed).not.toContain("fixture-token"); expect(printed).not.toContain("secret-abc"); expect(printed).not.toContain("ghp_1234567890abcdef"); expect(printed).not.toContain("first-secret"); expect(printed).not.toContain("second-secret");
-      const update = await fetch(`${origin}/api/scopes/shared`, { method: "PUT", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ manifest: inventory.scopes.shared, expectedRevision: inventory.revision }) });
-      expect(update.status).toBe(200);
-      const stored = JSON.parse(await readFile(manifestPath, "utf8")) as typeof source;
-      expect(stored.mcps.inline.args).toEqual(["--token=fixture-token", "--mode=safe"]);
-      expect(stored.mcps.bearer.args).toEqual(["Bearer secret-abc"]);
-      expect(stored.mcps.pat.args).toEqual(["ghp_1234567890abcdef"]);
-      expect([...new URL(stored.mcps.repeated.url).searchParams.entries()]).toEqual([["token", "first-secret"], ["mode", "1"], ["token", "second-secret"]]);
-    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
-  }, 15_000);
-
   test("startup recovery waits for an in-flight skill save instead of rolling it back", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-startup-lock-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
     const skillDir = path.join(storeRoot, "shared", "skills", "sample"); const manifestPath = path.join(storeRoot, "shared", "config.json");
@@ -730,10 +608,9 @@ describe("local UI server", () => {
     await writeFile(manifestPath, JSON.stringify({ skills: { sample: { enabled: false } } }));
     const readyFile = path.join(dir, "lock-ready");
     const journalPath = path.join(stateDir, "ui-tx", "fedcba9876543210fedcba98.json");
-    const fileLockModule = pathToFileURL(path.resolve(import.meta.dir, "../../proxy/src/file-lock.ts")).href;
     const script = [
       `import { writeFile, rm } from "node:fs/promises";`,
-      `import { acquireFileLock } from ${JSON.stringify(fileLockModule)};`,
+      `import { acquireFileLock } from "@trousse/core";`,
       `const lock = await acquireFileLock(${JSON.stringify(path.join(stateDir, "ui-tx.lock"))});`,
       `try {`,
       `  await writeFile(${JSON.stringify(journalPath)}, JSON.stringify({ treePath: ${JSON.stringify(skillDir)}, tree: null, manifestPath: ${JSON.stringify(manifestPath)}, manifest: null }));`,
@@ -764,52 +641,6 @@ describe("local UI server", () => {
       await server?.stop(true);
       await rm(dir, { recursive: true, force: true });
     }
-  }, 20_000);
-
-  test("authenticates an adapter OAuth override under its own token id and proxies that token", async () => {
-    let provider!: ReturnType<typeof Bun.serve>; provider = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request): Response => {
-      const url = new URL(request.url); const issuer = `http://127.0.0.1:${provider.port}`;
-      if (url.pathname === "/base" || url.pathname === "/codex") return new Response("", { status: 401 });
-      if (url.pathname === "/.well-known/oauth-protected-resource/base") return Response.json({ resource: `${issuer}/base`, authorization_servers: [issuer] });
-      if (url.pathname === "/.well-known/oauth-protected-resource/codex") return Response.json({ resource: `${issuer}/codex`, authorization_servers: [issuer] });
-      if (url.pathname === "/.well-known/oauth-authorization-server") return Response.json({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, registration_endpoint: `${issuer}/register`, code_challenge_methods_supported: ["S256"] });
-      if (url.pathname === "/register") return Response.json({ client_id: "test-client" });
-      if (url.pathname === "/token") return Response.json({ access_token: "adapter-access", token_type: "Bearer", expires_in: 3600 });
-      return new Response("not found", { status: 404 });
-    } });
-    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-adapter-oauth-")); const storeRoot = path.join(dir, "store"); const stateDir = path.join(dir, "state");
-    await mkdir(path.join(storeRoot, "machines", "test"), { recursive: true });
-    const issuer = `http://127.0.0.1:${provider.port}`;
-    await writeFile(path.join(storeRoot, "machines", "test", "config.json"), JSON.stringify({ mcps: { sample: { url: `${issuer}/base`, oauth: { mode: "proxy" }, overrides: { codex: { url: `${issuer}/codex`, oauth: { mode: "proxy" } } } } } }));
-    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", localMachine: "test", port: 0 }); const origin = `http://127.0.0.1:${server.port}`;
-    try {
-      const authResponse = await fetch(`${origin}/api/auth/me`); const auth = await authResponse.json() as { csrfToken: string }; const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
-      const listed = await fetch(`${origin}/api/vault/status`, { headers: { cookie } });
-      expect((await listed.json() as { oauth: { mcpId: string }[] }).oauth.map(item => item.mcpId)).toEqual(expect.arrayContaining(["sample", "sample:codex"]));
-      const fromVaultView = await fetch(`${origin}/api/auth/mcp/${encodeURIComponent("sample:codex")}`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: "{}" });
-      expect(fromVaultView.status).toBe(200);
-      expect((await fromVaultView.json() as { url: string }).url).toContain(encodeURIComponent(`${issuer}/codex`));
-      const flow = await fetch(`${origin}/api/auth/mcp/sample`, { method: "POST", headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ adapter: "codex" }) });
-      expect(flow.status).toBe(200);
-      const authFlow = await flow.json() as { url: string };
-      expect(authFlow.url).toContain(encodeURIComponent(`${issuer}/codex`));
-      const authorize = new URL(authFlow.url); const callback = new URL(authorize.searchParams.get("redirect_uri")!); callback.searchParams.set("state", authorize.searchParams.get("state")!); callback.searchParams.set("code", "test-code");
-      expect((await fetch(callback)).status).toBe(200);
-      const { makeLiveKeychain, makeVaultService, startHttpProxy } = await import("@trousse/proxy");
-      const { Effect } = await import("effect");
-      const key = await makeLiveKeychain({ configDir: path.join(stateDir, "keychain") }).getVaultKey();
-      const vault = makeVaultService(path.join(storeRoot, "vault", "vault.enc.json"), key!);
-      let adapterToken: { accessToken?: string } | undefined;
-      for (let attempt = 0; attempt < 50 && adapterToken?.accessToken !== "adapter-access"; attempt += 1) {
-        try { adapterToken = await Effect.runPromise(vault.getOAuthToken("sample:codex")); } catch { adapterToken = undefined; }
-        if (adapterToken?.accessToken !== "adapter-access") await new Promise(resolve => setTimeout(resolve, 20));
-      }
-      expect(adapterToken?.accessToken).toBe("adapter-access");
-      expect(await Effect.runPromise(vault.getOAuthToken("sample"))).toBeUndefined();
-      const proxy = startHttpProxy({ mcps: async () => ({ sample: { url: `${issuer}/base`, oauth: { mode: "proxy" } } }), resolveMcp: (id, adapterId) => adapterId === "codex" && id === "sample" ? { url: `${issuer}/codex`, oauth: { mode: "proxy" } } : undefined, vault, loopbackToken: "local", fetcher: async (_input, init) => new Response(new Headers(init?.headers).get("authorization") ?? "none") });
-      try { expect(await (await fetch(`http://127.0.0.1:${proxy.port}/mcp/codex/sample`, { headers: { authorization: "Bearer local" } })).text()).toBe("Bearer adapter-access"); }
-      finally { proxy.stop(true); }
-    } finally { await server.stop(true); provider.stop(true); await rm(dir, { recursive: true, force: true }); }
   }, 20_000);
 
   test("joins a Hub through the local sync API without returning credentials or moving Folder data", async () => {
@@ -910,12 +741,12 @@ describe("local UI server", () => {
     const claudeSkills = path.join(home, ".claude", "skills");
     const codexConfig = path.join(home, ".codex", "config.toml");
     const codexSkills = path.join(home, ".codex", "skills");
-    const cursorConfig = path.join(home, ".cursor", "mcp.json");
+    const cursorConfig = path.join(home, ".cursor", "config.json");
     const cursorSkills = path.join(home, ".cursor", "skills");
     await mkdir(path.join(claudeSkills, "demo-skill"), { recursive: true });
     await writeFile(path.join(claudeSkills, "demo-skill", "SKILL.md"), "---\nname: demo-skill\ndescription: Demo skill.\n---\n# Demo\n");
     await mkdir(path.dirname(codexConfig), { recursive: true });
-    await writeFile(codexConfig, '[mcp_servers.docs]\nurl = "https://docs.example/mcp"\n');
+    await writeFile(codexConfig, "");
     await mkdir(stateDir, { recursive: true });
     await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({
       machine: "test",
@@ -941,7 +772,6 @@ describe("local UI server", () => {
       const body = await response.json() as {
         harnesses: { id: string; name: string; path?: string; available: boolean }[];
         skills: { id: string; name: string; harness: string; targetId: string; path: string; adopted: boolean }[];
-        mcps: { id: string; name: string; harness: string; targetId: string; path: string; adopted: boolean }[];
       };
       expect(body.harnesses).toEqual([
         { id: "claude-code", name: "claude-code", path: claudeSkills, available: true },
@@ -951,100 +781,11 @@ describe("local UI server", () => {
       expect(body.skills).toEqual([
         { id: "demo-skill", name: "demo-skill", harness: "claude-code", targetId: "claude-code", path: path.join(claudeSkills, "demo-skill", "SKILL.md"), adopted: false },
       ]);
-      expect(body.mcps).toEqual([
-        { id: "docs", name: "docs", harness: "codex", targetId: "codex", path: codexConfig, adopted: false },
-      ]);
     } finally {
       await server.stop(true);
       await rm(dir, { recursive: true, force: true });
     }
   }, 15_000);
 
-  test("discover excludes provider-default MCPs and returns only user-added MCPs", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-discover-defaults-"));
-    const storeRoot = path.join(dir, "store");
-    const stateDir = path.join(dir, "state");
-    const codexConfig = path.join(dir, "codex", "config.toml");
-    const claudeConfig = path.join(dir, "claude", ".claude.json");
-    const cursorConfig = path.join(dir, "cursor", "mcp.json");
-    const antigravityConfig = path.join(dir, "antigravity", "mcp_config.json");
-    const standaloneConfig = path.join(dir, "antigravity", "standalone.json");
-    await mkdir(path.dirname(codexConfig), { recursive: true });
-    await mkdir(path.dirname(claudeConfig), { recursive: true });
-    await mkdir(path.dirname(cursorConfig), { recursive: true });
-    await mkdir(path.dirname(antigravityConfig), { recursive: true });
-    await mkdir(stateDir, { recursive: true });
-    await writeFile(
-      codexConfig,
-      '[mcp_servers.node_repl]\ncommand = "C:\\\\Users\\\\Ethan\\\\AppData\\\\Local\\\\OpenAI\\\\Codex\\\\bin\\\\abc\\\\node_repl.exe"\nargs = []\n\n'
-      + '[mcp_servers.codex_apps]\nurl = "https://chatgpt.com/mcp"\n\n'
-      + '[mcp_servers.github]\ncommand = "npx"\nargs = ["-y", "@modelcontextprotocol/server-github"]\n\n'
-      + '[mcp_servers.filesystem]\ncommand = "trousse"\nargs = ["exec", "filesystem", "--trousse-managed"]\n\n'
-      + '[mcp_servers.unsupported]\nname = "No transport"\n',
-    );
-    await writeFile(
-      claudeConfig,
-      JSON.stringify({
-        mcpServers: {
-          "claude-in-chrome": { command: "claude" },
-          "computer-use": { command: "claude" },
-          linear: { type: "http", url: "https://mcp.linear.app/mcp" },
-        },
-      }),
-    );
-    await writeFile(
-      cursorConfig,
-      JSON.stringify({
-        mcpServers: {
-          "cursor-ide-browser": { command: "cursor" },
-          filesystem: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem"] },
-        },
-      }),
-    );
-    await writeFile(
-      antigravityConfig,
-      JSON.stringify({
-        mcpServers: {
-          "t3-code": { command: "node", args: ["acp-mcp"] },
-          custom: { httpUrl: "https://mcp.example.com/mcp" },
-        },
-      }),
-    );
-    await writeFile(standaloneConfig, JSON.stringify({ mcpServers: { "t3-code": { command: "custom" } } }));
-    await writeFile(
-      path.join(stateDir, "machine.json"),
-      JSON.stringify({
-        machine: "test",
-        sync: { mode: "folder", storePath: storeRoot },
-        targets: {
-          codex: { adapter: "codex", config: codexConfig, skills: path.join(dir, "codex", "skills") },
-          "claude-code": { adapter: "claude-code", config: claudeConfig, skills: path.join(dir, "claude", "skills") },
-          cursor: { adapter: "cursor", config: cursorConfig, skills: path.join(dir, "cursor", "skills") },
-          "t3-antigravity-test": { adapter: "antigravity", config: antigravityConfig, skills: path.join(dir, "antigravity", "skills") },
-          antigravity: { adapter: "antigravity", config: standaloneConfig, skills: path.join(dir, "antigravity", "standalone-skills") },
-        },
-      }),
-    );
-    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "test", port: 0 });
-    const origin = `http://127.0.0.1:${server.port}`;
-    try {
-      const authResponse = await fetch(`${origin}/api/auth/me`);
-      const auth = await authResponse.json() as { csrfToken: string };
-      const cookie = authResponse.headers.get("set-cookie")!.split(";")[0]!;
-      const response = await fetch(`${origin}/api/discover`, {
-        method: "POST",
-        headers: { cookie, origin, "x-csrf-token": auth.csrfToken, "content-type": "application/json" },
-        body: "{}",
-      });
-      expect(response.status).toBe(200);
-      const discovered = await response.json() as { mcps: { id: string; harness: string }[] };
-      expect(discovered.mcps.map((item) => `${item.harness}/${item.id}`).sort()).toEqual([
-        "antigravity/custom",
-        "antigravity/t3-code",
-        "claude-code/linear",
-        "codex/github",
-        "cursor/filesystem",
-      ]);
-    } finally { await server.stop(true); await rm(dir, { recursive: true, force: true }); }
-  }, 15_000);
+
 });

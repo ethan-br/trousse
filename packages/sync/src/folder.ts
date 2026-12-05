@@ -1,5 +1,4 @@
 import { promises as fs } from "node:fs";
-import { createHash } from "node:crypto";
 import path from "node:path";
 import { Effect } from "effect";
 import {
@@ -12,9 +11,8 @@ import {
   MachineId,
   ScopeManifest,
   SyncConflictError,
-  ValidationError,
 } from "@trousse/core";
-import { type SyncBackendShape, decodeVaultEnvelope } from "./backend";
+import { type SyncBackendShape } from "./backend";
 
 const revisionMismatch = (): Error => new Error("store revision changed; retry the sync operation");
 class AsyncMutex {
@@ -23,10 +21,6 @@ class AsyncMutex {
 }
 const storeLocks = new Map<string, AsyncMutex>();
 const lockFor = (root: string): AsyncMutex => { const key = path.resolve(root); let lock = storeLocks.get(key); if (!lock) { lock = new AsyncMutex(); storeLocks.set(key, lock); } return lock; };
-const vaultRevision = async (storeRoot: string): Promise<string> => {
-  const guard = await containRoot(storeRoot); const target = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(target);
-  try { return createHash("sha256").update(await fs.readFile(target)).digest("hex"); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return "empty"; throw error; }
-};
 
 export const makeFolderSyncBackend = (storeRoot: string): SyncBackendShape => ({
   mode: "folder",
@@ -59,32 +53,6 @@ export const makeFolderSyncBackend = (storeRoot: string): SyncBackendShape => ({
       },
       catch: (e) => e as Error,
     }),
-  pushVaultBlob: (envelopeJson: string, options?: { expectedRevision?: string; oauthLease?: { mcpId: string; leaseToken: string } }) =>
-    Effect.tryPromise({
-      try: async () => {
-        return lockFor(storeRoot).run(async () => {
-        let envelope: unknown;
-        try { envelope = JSON.parse(envelopeJson); } catch { throw new ValidationError({ message: "invalid vault envelope JSON" }); }
-        decodeVaultEnvelope(envelope);
-        const conflicts = await detectSyncConflicts(storeRoot);
-        if (conflicts.length > 0) throw new SyncConflictError({ message: "resolve sync conflict copies before syncing", files: conflicts });
-        const actual = await vaultRevision(storeRoot);
-        if (options?.expectedRevision !== undefined && actual !== options.expectedRevision) throw revisionMismatch();
-        const guard = await containRoot(storeRoot);
-        const target = path.join(guard.root, "vault", "vault.enc.json");
-        await guard.assertContained(target);
-        await atomicWriteFile(target, `${JSON.stringify(envelope)}\n`, 0o600);
-        return await vaultRevision(storeRoot);
-        });
-      },
-      catch: (e) => e as Error,
-    }),
-  pullVaultBlob: () => Effect.tryPromise({ try: async () => {
-    const guard = await containRoot(storeRoot);
-    const target = path.join(guard.root, "vault", "vault.enc.json");
-    await guard.assertContained(target);
-    try { return await fs.readFile(target, "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
-  }, catch: (e) => e as Error }),
   listMachines: () => Effect.tryPromise({ try: async () => {
     const guard = await containRoot(storeRoot);
     const root = path.join(guard.root, "machines");

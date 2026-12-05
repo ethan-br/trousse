@@ -3,14 +3,9 @@ import path from "node:path";
 import { isAlias, isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import { ValidationError } from "./errors";
 import {
-  ADAPTER_IDS,
   ID_PATTERN,
-  type AdapterId,
-  type McpAdapterOverride,
-  type McpConfig,
   type ScopeManifest,
   type SkillConfig,
-  type TransportMode,
   decodeScopeManifest,
 } from "./schema";
 import { type ContainedRoot, containRoot } from "./storage";
@@ -35,11 +30,9 @@ export interface MergedItem<T> {
 }
 
 export type MergedSkill = MergedItem<SkillConfig>;
-export type MergedMcp = MergedItem<McpConfig>;
 
 export interface MergedScope {
   readonly skills: Readonly<Record<string, MergedSkill>>;
-  readonly mcps: Readonly<Record<string, MergedMcp>>;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -48,39 +41,6 @@ export interface MergedScope {
 
 const compareStrings = (left: string, right: string): number =>
   left < right ? -1 : left > right ? 1 : 0;
-
-/* -------------------------------------------------------------------------- */
-/* Transports                                                                 */
-/* -------------------------------------------------------------------------- */
-
-const REMOTE_ONLY_FIELDS = ["url", "headers", "header_refs", "bearer_env", "oauth"] as const;
-const STDIO_ONLY_FIELDS = ["command", "args", "cwd", "env", "env_refs"] as const;
-
-const isTransportMode = (value: unknown): value is TransportMode =>
-  value === "stdio" || value === "streamable-http" || value === "sse";
-
-const transportKind = (mode: TransportMode): "stdio" | "remote" =>
-  mode === "stdio" ? "stdio" : "remote";
-
-/**
- * Infers the transport a config fragment implies, preserving an inherited
- * remote protocol (`sse` vs `streamable-http`) when a layer changes only `url`.
- */
-const inferTransport = (
-  config: Readonly<Record<string, unknown>>,
-  inherited?: TransportMode,
-): TransportMode | undefined => {
-  if (isTransportMode(config["transport"])) return config["transport"];
-  if (config["url"] !== undefined) {
-    return inherited !== undefined && inherited !== "stdio" ? inherited : "streamable-http";
-  }
-  if (config["command"] !== undefined) return "stdio";
-  return undefined;
-};
-
-/** Transport-specific fields that must not survive a switch between stdio and remote. */
-const incompatibleFieldsForTarget = (to: TransportMode): readonly string[] =>
-  to === "stdio" ? REMOTE_ONLY_FIELDS : STDIO_ONLY_FIELDS;
 
 const mergeFields = <T extends object>(
   layers: readonly Layer<T>[],
@@ -100,120 +60,8 @@ const mergeFields = <T extends object>(
   return { config: config as T, sources };
 };
 
-const mergeOverrides = (
-  layers: readonly Layer<McpConfig>[],
-): {
-  overrides: Partial<Record<AdapterId, McpAdapterOverride>>;
-  sources: Record<string, SourceLayer>;
-  lastSource: SourceLayer | undefined;
-} => {
-  const overrides: Partial<Record<AdapterId, McpAdapterOverride>> = {};
-  const sources: Record<string, SourceLayer> = {};
-  const adapterTransports: Partial<Record<AdapterId, TransportMode>> = {};
-  let baseTransport: TransportMode | undefined;
-  let lastSource: SourceLayer | undefined;
-
-  for (const { source, value } of layers) {
-    if (value !== undefined) {
-      const inferredBase = inferTransport(value as unknown as Readonly<Record<string, unknown>>, baseTransport);
-      if (inferredBase !== undefined) baseTransport = inferredBase;
-    }
-    if (value?.overrides === undefined) continue;
-    for (const adapter of ADAPTER_IDS) {
-      const override = value.overrides[adapter];
-      if (override === undefined) continue;
-      const target = (overrides[adapter] ??= {}) as Record<string, unknown>;
-      const overrideRecord = override as Readonly<Record<string, unknown>>;
-      const inheritedTransport = adapterTransports[adapter] ?? baseTransport;
-      const nextTransport = inferTransport(overrideRecord, inheritedTransport);
-
-      if (nextTransport !== undefined) {
-        // Clear any earlier-layer fields belonging to the opposite transport kind,
-        // even when the earlier override only set partial fields (e.g. headers/args).
-        for (const field of incompatibleFieldsForTarget(nextTransport)) {
-          const sourceKey = `overrides.${adapter}.${field}`;
-          if (sources[sourceKey] !== undefined && sources[sourceKey] !== source) {
-            delete target[field];
-            delete sources[sourceKey];
-          }
-        }
-        if (
-          inheritedTransport !== undefined &&
-          transportKind(inheritedTransport) !== transportKind(nextTransport)
-        ) {
-          target["transport"] = nextTransport;
-          sources[`overrides.${adapter}.transport`] = source;
-        }
-      }
-
-      for (const [field, fieldValue] of Object.entries(overrideRecord)) {
-        if (fieldValue === undefined) continue;
-        target[field] = fieldValue;
-        sources[`overrides.${adapter}.${field}`] = source;
-      }
-
-      if (nextTransport !== undefined) adapterTransports[adapter] = nextTransport;
-      sources[`overrides.${adapter}`] = source;
-      // Even an empty override object comes from this layer; attribution must
-      // not fall back to the shared layer.
-      lastSource = source;
-    }
-  }
-
-  for (const adapter of ADAPTER_IDS) {
-    const target = overrides[adapter] as Record<string, unknown> | undefined;
-    const adapterTransport = adapterTransports[adapter];
-    if (
-      target !== undefined &&
-      adapterTransport !== undefined &&
-      target["transport"] === undefined &&
-      adapterTransport !== baseTransport
-    ) {
-      target["transport"] = adapterTransport;
-      sources[`overrides.${adapter}.transport`] =
-        sources[`overrides.${adapter}.url`] ?? sources[`overrides.${adapter}`] ?? "shared";
-    }
-  }
-
-  return { overrides, sources, lastSource };
-};
-
 const mergeSkill = (id: string, layers: readonly Layer<SkillConfig>[]): MergedSkill => {
   const { config, sources } = mergeFields(layers);
-  return { id, config, sources, enabled: config.enabled !== false };
-};
-
-const mergeMcp = (id: string, layers: readonly Layer<McpConfig>[]): MergedMcp => {
-  const { config, sources } = mergeFields(layers);
-  const configRecord = config as Record<string, unknown>;
-
-  let transport: TransportMode | undefined;
-  for (const layer of layers) {
-    if (layer.value === undefined) continue;
-    const nextTransport = inferTransport(layer.value as unknown as Record<string, unknown>, transport);
-    if (nextTransport === undefined) continue;
-
-    if (transport !== undefined && transportKind(transport) !== transportKind(nextTransport)) {
-      for (const field of incompatibleFieldsForTarget(nextTransport)) {
-        if (sources[field] !== undefined && sources[field] !== layer.source) {
-          delete configRecord[field];
-          delete sources[field];
-        }
-      }
-      configRecord["transport"] = nextTransport;
-      sources["transport"] = layer.source;
-    }
-
-    transport = nextTransport;
-  }
-
-  const overrideMerge = mergeOverrides(layers);
-  if (Object.keys(overrideMerge.overrides).length > 0) {
-    configRecord["overrides"] = overrideMerge.overrides;
-    sources["overrides"] = overrideMerge.lastSource ?? "shared";
-    Object.assign(sources, overrideMerge.sources);
-  }
-
   return { id, config, sources, enabled: config.enabled !== false };
 };
 
@@ -238,103 +86,12 @@ export const mergeManifests = (
     ]);
   }
 
-  const mcpIds = new Set([...Object.keys(shared.mcps ?? {}), ...Object.keys(machine.mcps ?? {})]);
-  const mcps: Record<string, MergedMcp> = {};
-  for (const id of [...mcpIds].sort(compareStrings)) {
-    assertItemId(id, "mcp");
-    mcps[id] = mergeMcp(id, [
-      { source: "shared", value: shared.mcps?.[id] },
-      { source: machineSource, value: machine.mcps?.[id] },
-    ]);
-  }
-
-  return { skills, mcps };
+  return { skills };
 };
 
 const assertItemId = (id: string, kind: string): void => {
   if (!ID_PATTERN.test(id)) {
     throw new ValidationError({ message: `invalid ${kind} id: ${id}` });
-  }
-};
-
-/* -------------------------------------------------------------------------- */
-/* Per-adapter effective specs                                                */
-/* -------------------------------------------------------------------------- */
-
-export type EffectiveMcp = Omit<McpConfig, "overrides" | "transport"> & {
-  readonly transport: TransportMode;
-};
-
-/**
- * Applies `overrides[adapter]` to the base MCP spec. Overrides are shallow:
- * fields the override omits are inherited from the base spec, and arrays are
- * replaced rather than concatenated.
- */
-export const resolveForAdapter = (mcp: McpConfig, adapter: AdapterId): EffectiveMcp => {
-  const override = mcp.overrides?.[adapter];
-  const baseRecord = mcp as Readonly<Record<string, unknown>>;
-  const overrideRecord = (override ?? {}) as Readonly<Record<string, unknown>>;
-  const baseTransport = inferTransport(baseRecord);
-  const overrideTransport = override === undefined ? undefined : inferTransport(overrideRecord, baseTransport);
-
-  const fields: Record<string, unknown> = {};
-  for (const [field, value] of Object.entries(baseRecord)) {
-    if (field === "overrides" || field === "transport" || value === undefined) continue;
-    fields[field] = value;
-  }
-
-  if (
-    overrideTransport !== undefined &&
-    (baseTransport === undefined || transportKind(baseTransport) !== transportKind(overrideTransport))
-  ) {
-    for (const field of incompatibleFieldsForTarget(overrideTransport)) {
-      delete fields[field];
-    }
-  }
-
-  if (override !== undefined) {
-    for (const [field, value] of Object.entries(overrideRecord)) {
-      if (field === "transport" || value === undefined) continue;
-      fields[field] = value;
-    }
-  }
-
-  let transport: TransportMode;
-  if (override?.transport !== undefined) {
-    transport = override.transport;
-  } else if (overrideTransport !== undefined) {
-    transport = overrideTransport;
-  } else {
-    transport = mcp.transport ?? (fields["url"] === undefined ? "stdio" : "streamable-http");
-  }
-
-  return { ...fields, transport } as EffectiveMcp;
-};
-
-export const isEnabledForAdapter = (mcp: McpConfig, adapter: AdapterId): boolean => {
-  if (mcp.enabled === false) return false;
-  if (mcp.overrides?.[adapter]?.enabled === false) return false;
-  return mcp.targets === undefined || mcp.targets.includes(adapter);
-};
-
-const validateMcpSpec = (id: string, adapter: AdapterId, spec: EffectiveMcp): void => {
-  const where = `mcp "${id}" for adapter "${adapter}"`;
-
-  if (spec.transport === "stdio") {
-    if (spec.url !== undefined) {
-      throw new ValidationError({ message: `${where}: stdio transport cannot define a url` });
-    }
-    if (spec.command === undefined || spec.command.trim() === "") {
-      throw new ValidationError({ message: `${where}: stdio transport requires a command` });
-    }
-    return;
-  }
-
-  if (spec.command !== undefined) {
-    throw new ValidationError({ message: `${where}: remote transport cannot define a command` });
-  }
-  if (spec.url === undefined) {
-    throw new ValidationError({ message: `${where}: remote transport requires a url` });
   }
 };
 
@@ -503,15 +260,10 @@ export interface ResolvedSkill extends MergedSkill {
   readonly skillFile?: string;
 }
 
-export interface ResolvedMcp extends MergedMcp {
-  readonly specs: Readonly<Partial<Record<AdapterId, EffectiveMcp>>>;
-}
-
 export interface ResolvedScope {
   readonly storeRoot: string;
   readonly machineId: string;
   readonly skills: Readonly<Record<string, ResolvedSkill>>;
-  readonly mcps: Readonly<Record<string, ResolvedMcp>>;
 }
 
 const isDirectory = async (candidate: string): Promise<boolean> => {
@@ -633,22 +385,5 @@ export const resolveScope = async (storeRoot: string, machineId: string): Promis
     skills[id] = { ...item, directory, skillFile };
   }
 
-  const mcps: Record<string, ResolvedMcp> = {};
-  for (const [id, item] of Object.entries(merged.mcps)) {
-    const specs: Partial<Record<AdapterId, EffectiveMcp>> = {};
-    const targets = item.config.targets;
-
-    if (item.enabled && (targets === undefined || targets.length > 0)) {
-      for (const adapter of targets ?? ADAPTER_IDS) {
-        if (item.config.overrides?.[adapter]?.enabled === false) continue;
-        const spec = resolveForAdapter(item.config, adapter);
-        validateMcpSpec(id, adapter, spec);
-        specs[adapter] = spec;
-      }
-    }
-
-    mcps[id] = { ...item, specs };
-  }
-
-  return { storeRoot: guard.root, machineId, skills, mcps };
+  return { storeRoot: guard.root, machineId, skills };
 };

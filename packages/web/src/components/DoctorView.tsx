@@ -8,7 +8,6 @@ interface Props {
 
 export function DoctorView({ machineId, canVerify }: Props) {
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
-  const [proxy, setProxy] = useState<Awaited<ReturnType<typeof api.doctor>>["proxy"]>();
   const [verification, setVerification] = useState<Awaited<ReturnType<typeof api.verify>>>();
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -20,7 +19,6 @@ export function DoctorView({ machineId, canVerify }: Props) {
     try {
       const result = await api.doctor(machineId);
       setDiagnostics(result.diagnostics);
-      setProxy(result.proxy);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Diagnostics unavailable.");
     } finally {
@@ -44,7 +42,6 @@ export function DoctorView({ machineId, canVerify }: Props) {
       {canVerify && <button className="primary-button" disabled={busy || loading} onClick={() => void verify()}>{busy ? "Verifying…" : "Run native verify"}</button>}
     </div>
     {!canVerify && <p className="muted">Run native verification from the local workbench on the target machine.</p>}
-    {proxy && <p className="muted">{proxy.running ? `MCP proxy running on port ${proxy.port}` : "MCP proxy stopped. Start it with `trousse daemon start`."}</p>}
     {verification && <section className={`verify-banner ${verification.ok ? "ok" : "bad"}`} aria-label="Native verification results" role="status">
       <strong>{verification.results.some(row => row.status === "verified" || row.status === "failed")
         ? verification.ok ? "Native verification passed." : "Native verification found issues."

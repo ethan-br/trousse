@@ -1,28 +1,12 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { McpConfig } from "../schema";
-import { JsonConfigDoc } from "./json-doc";
-import { mcpFromNative, type AdapterTarget, type HarnessAdapter, type NativeEntry } from "./types";
+import type { AdapterTarget, HarnessAdapter } from "./types";
 
 const T3_ANTIGRAVITY_TARGET_PREFIX = "t3-antigravity-";
 
 export const antigravityAdapter: HarnessAdapter = {
   id: "antigravity", displayName: "Antigravity",
-  capabilities: {
-    supportsRemoteOAuth: false, supportsEnvInterpolation: false, supportsCustomHeaders: false,
-    supportsSse: false, supportsStreamableHttp: true,
-    verifyCommand: ["gemini", "mcp", "list"],
-  },
   defaultPaths: (homeDir) => ({ id: "antigravity", config: path.join(homeDir, ".gemini", "config", "mcp_config.json"), skills: path.join(homeDir, ".gemini", "skills") }),
-  readDocument: (configPath) => JsonConfigDoc.read(configPath, ["mcpServers"], false),
-  encodeMcp: (_id, config: McpConfig) => config.url !== undefined
-    ? { httpUrl: config.url, headers: config.headers ?? {} }
-    : { command: config.command, args: config.args ?? [], env: config.env ?? {}, cwd: config.cwd },
-  decodeMcp: (_id, value) => mcpFromNative(_id, value["url"] === undefined && typeof value["httpUrl"] === "string" ? { ...value, url: value["httpUrl"] } : value),
-  isDefaultMcp: (id, _value, targetId) => targetId.startsWith(T3_ANTIGRAVITY_TARGET_PREFIX) && id.toLowerCase() === "t3-code",
-  doctorWarnings: (_target, entries: readonly NativeEntry[]) => entries.some((entry) => entry.value["oauth"] !== undefined)
-    ? ["Antigravity uses headless ACP and does not support native OAuth; configure proxy-managed auth instead."]
-    : [],
 };
 
 export const findT3AntigravityTargets = async (homeDir: string, pathModule: typeof path = path): Promise<readonly AdapterTarget[]> => {

@@ -1,11 +1,9 @@
 import path from "node:path";
-import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { Effect } from "effect";
 import { atomicWriteFile, computeStoreRevision, containRoot, isPortableRelativePath, MachineId } from "@trousse/core";
 import { type SyncBackendShape, decodeSnapshot } from "../backend";
 import { type PeerRpcMethod, decodeHubMessage } from "./protocol";
-import { withVaultLock } from "@trousse/proxy";
 import { validateHubUrl } from "./url";
 
 export interface JoinHubOptions { readonly hubUrl: string; readonly inviteToken: string; readonly machineId: MachineId; readonly label?: string; readonly allowInsecureRemote?: boolean; }
@@ -59,16 +57,11 @@ export class HubPeerClient {
   private installTail: Promise<void> = Promise.resolve();
   private readonly socketReadiness = new WeakMap<WebSocket, { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void; ready: boolean; failed: boolean }>();
   private installFailure: Error | null = null;
-  private vaultWriteTail: Promise<void> = Promise.resolve();
   private readonly activeTasks = new Set<Promise<void>>();
   constructor(readonly options: HubPeerClientOptions) { validateHubUrl(options.hubUrl, options.allowInsecureRemote); }
 
   private newReadiness(socket: WebSocket): Promise<void> { let resolve!: () => void; let reject!: (error: Error) => void; const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; }); promise.catch(() => {}); this.socketReadiness.set(socket, { promise, resolve, reject, ready: false, failed: false }); return promise; }
   private runCacheTask<A>(fn: () => Promise<A>): Promise<A> { let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; }); const previous = this.installTail; this.installTail = previous.then(() => gate); return previous.then(fn).finally(release); }
-  private async withVaultWriteLock<A>(fn: () => Promise<A>): Promise<A> {
-    const previous = this.vaultWriteTail; let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; }); this.vaultWriteTail = previous.then(() => gate); await previous;
-    try { return await fn(); } finally { release(); }
-  }
 
   private async request(pathname: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
@@ -81,9 +74,6 @@ export class HubPeerClient {
   async pullSnapshot(): Promise<{ revision: string; conflicts: readonly string[]; syncedAt: string }> { return this.runCacheTask(() => this.pullSnapshotUnlocked()); }
   private async pullSnapshotUnlocked(): Promise<{ revision: string; conflicts: readonly string[]; syncedAt: string }> {
     try {
-      const vaultPath = path.join(this.options.cachePath, "vault", "vault.enc.json");
-      let vaultFingerprint: string | null = null;
-      try { vaultFingerprint = createHash("sha256").update(await fs.readFile(vaultPath)).digest("hex"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
       const response = await this.request(`/api/sync/snapshot?machine=${encodeURIComponent(this.options.machineId)}`);
       if (!response.ok) throw new Error(`hub snapshot failed (${response.status})`);
       const snapshot = decodeSnapshot(await response.json());
@@ -107,20 +97,6 @@ export class HubPeerClient {
         const target = path.join(guard.root, ...relative.split("/")); await guard.assertContained(target);
         await atomicWriteFile(target, Buffer.from(file.bytes, "base64"), file.mode);
       }
-      const vault = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(vault);
-      await this.withVaultWriteLock(() => withVaultLock(vault, async () => {
-        if (this.controller.signal.aborted) throw this.controller.signal.reason ?? new Error("peer stopped");
-        let currentBytes: Buffer | null = null; try { currentBytes = await fs.readFile(vault); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-        const currentFingerprint = currentBytes === null ? null : createHash("sha256").update(currentBytes).digest("hex");
-        if (currentFingerprint !== vaultFingerprint) return;
-        let incoming: { revision?: number; vaultId?: string } = {};
-        let current: { revision?: number; vaultId?: string } = {};
-        try { if (snapshot.vault !== undefined) incoming = JSON.parse(snapshot.vault) as typeof incoming; } catch {}
-        try { if (currentBytes !== null) current = JSON.parse(currentBytes.toString("utf8")) as typeof current; } catch {}
-        if (snapshot.vault !== undefined) {
-          if (!(incoming.vaultId && incoming.vaultId === current.vaultId && typeof incoming.revision === "number" && typeof current.revision === "number" && current.revision > incoming.revision)) await atomicWriteFile(vault, snapshot.vault, 0o600);
-        } else await fs.rm(vault, { force: true });
-      }));
       this.revision = snapshot.revision;
       this.installFailure = null;
       return { revision: snapshot.revision, conflicts: [], syncedAt: new Date().toISOString() };
@@ -134,71 +110,6 @@ export class HubPeerClient {
     });
     if (!response.ok) throw new Error(`hub manifest push failed (${response.status})`);
     const body = await response.json() as { revision: string }; this.revision = body.revision; return body.revision;
-  }
-
-  async pushVault(envelope: string, expectedRevision?: string, oauthLease?: { mcpId: string; leaseToken: string }, signal?: AbortSignal): Promise<string> {
-    const response = await this.request(`/api/sync/vault?machine=${encodeURIComponent(this.options.machineId)}`, { method: "PUT", body: JSON.stringify({ envelope, ...(expectedRevision === undefined ? {} : { expectedRevision }), ...(oauthLease === undefined ? {} : { oauthLease }) }), signal });
-    if (!response.ok) throw new Error(`hub vault push failed (${response.status})`);
-    const body = await response.json() as { vaultRevision: string }; return body.vaultRevision;
-  }
-  async pullVault(): Promise<string | null> {
-    const response = await this.request(`/api/sync/vault?machine=${encodeURIComponent(this.options.machineId)}`);
-    if (!response.ok) throw new Error(`hub vault pull failed (${response.status})`);
-    return (await response.json() as { envelope: string | null }).envelope;
-  }
-  async pullVaultState(signal?: AbortSignal): Promise<{ envelope: string | null; revision: string }> {
-    const response = await this.request(`/api/sync/vault?machine=${encodeURIComponent(this.options.machineId)}`, { signal });
-    if (!response.ok) throw new Error(`hub vault pull failed (${response.status})`);
-    const body = await response.json() as { envelope: string | null; vaultRevision: string };
-    return { envelope: body.envelope, revision: body.vaultRevision };
-  }
-
-  async acquireOAuthLease(mcpId: string): Promise<string | undefined> {
-    const response = await this.request(`/api/sync/oauth-lease/${encodeURIComponent(mcpId)}/acquire?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST" });
-    if (response.status === 409) return undefined;
-    if (!response.ok) throw new Error(`OAuth lease acquire failed (${response.status})`);
-    return (await response.json() as { leaseToken: string }).leaseToken;
-  }
-  async releaseOAuthLease(mcpId: string, leaseToken: string): Promise<void> {
-    const response = await this.request(`/api/sync/oauth-lease/${encodeURIComponent(mcpId)}/release?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken }) });
-    if (!response.ok) throw new Error(`OAuth lease release failed (${response.status})`);
-  }
-
-  async withOAuthRefreshLease<A>(mcpId: string, fn: (lease: { leaseToken: string; signal: AbortSignal; commitVault: (envelopeJson: string, expectedRevision?: string) => Promise<string> }) => Promise<A>): Promise<A> {
-    const leaseUrl = `/api/sync/oauth-lease/${encodeURIComponent(mcpId)}`;
-    const controller = new AbortController();
-    const abortOnShutdown = () => controller.abort(this.controller.signal.reason ?? new Error("peer stopped"));
-    if (this.controller.signal.aborted) abortOnShutdown(); else this.controller.signal.addEventListener("abort", abortOnShutdown, { once: true });
-    let lease: { leaseToken: string } | null = null;
-    for (let attempt = 0; attempt < 120; attempt += 1) {
-      if (controller.signal.aborted) throw controller.signal.reason ?? new Error("peer stopped");
-      const response = await this.request(`${leaseUrl}/acquire?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", signal: controller.signal });
-      if (response.ok) { lease = await response.json() as { leaseToken: string }; break; }
-      if (response.status !== 409) throw new Error(`OAuth lease acquire failed (${response.status})`);
-      await new Promise<void>((resolve, reject) => { const timer = setTimeout(resolve, 250); controller.signal.addEventListener("abort", () => { clearTimeout(timer); reject(controller.signal.reason ?? new Error("peer stopped")); }, { once: true }); });
-    }
-    if (lease === null) throw new Error("timed out waiting for OAuth refresh lease");
-    let renewal: ReturnType<typeof setInterval> | null = setInterval(() => {
-      void this.request(`${leaseUrl}/renew?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken: lease!.leaseToken }), signal: controller.signal }).then((response) => {
-        if (!response.ok) controller.abort(new Error("OAuth refresh lease lost"));
-      }).catch(() => controller.abort(new Error("OAuth refresh lease renewal failed")));
-    }, 15_000);
-    let failure: unknown;
-    try {
-      return await this.withVaultWriteLock(async () => {
-        const authoritative = await this.pullVaultState(controller.signal);
-        const vaultPath = path.join(this.options.cachePath, "vault", "vault.enc.json"); const guard = await containRoot(this.options.cachePath); await guard.assertContained(vaultPath);
-        await withVaultLock(vaultPath, async () => { if (authoritative.envelope === null) await fs.rm(vaultPath, { force: true }); else await atomicWriteFile(vaultPath, authoritative.envelope, 0o600); });
-        if (controller.signal.aborted) throw controller.signal.reason ?? new Error("OAuth refresh lease lost");
-        return await fn({ leaseToken: lease.leaseToken, signal: controller.signal, commitVault: (envelopeJson, expectedRevision = authoritative.revision) => { if (controller.signal.aborted) return Promise.reject(controller.signal.reason ?? new Error("OAuth refresh lease lost")); return this.pushVault(envelopeJson, expectedRevision, { mcpId, leaseToken: lease!.leaseToken }, controller.signal); } });
-      });
-    } catch (error) { failure = error; throw error; }
-    finally {
-      if (renewal) clearInterval(renewal); renewal = null;
-      try { const response = await this.request(`${leaseUrl}/release?machine=${encodeURIComponent(this.options.machineId)}`, { method: "POST", body: JSON.stringify({ leaseToken: lease.leaseToken }), signal: controller.signal }); if (!response.ok) throw new Error(`OAuth lease release failed (${response.status})`); }
-      catch (error) { if (failure === undefined) throw error; }
-      this.controller.signal.removeEventListener("abort", abortOnShutdown);
-    }
   }
 
   start(): void { this.controller = new AbortController(); this.stopped = false; this.connect(); }
@@ -290,7 +201,5 @@ export const makeHubSyncBackend = (client: HubPeerClient): SyncBackendShape => (
     return client.pullSnapshot();
   }, catch: (error) => error as Error }),
   pushScopeManifest: (scope, manifest, expectedRevision) => Effect.tryPromise({ try: () => client.pushManifest(scope, manifest, expectedRevision), catch: (error) => error as Error }),
-  pushVaultBlob: (envelopeJson, options) => Effect.tryPromise({ try: () => client.pushVault(envelopeJson, options?.expectedRevision, options?.oauthLease), catch: (error) => error as Error }),
-  pullVaultBlob: () => Effect.tryPromise({ try: () => client.pullVault(), catch: (error) => error as Error }),
   listMachines: () => Effect.tryPromise({ try: async () => [client.options.machineId], catch: (error) => error as Error }),
 });
