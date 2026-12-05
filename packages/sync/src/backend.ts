@@ -34,15 +34,5 @@ export interface SyncBackendShape {
 
 export class SyncBackend extends Context.Tag("@trousse/sync/SyncBackend")<SyncBackend, SyncBackendShape>() {}
 
-export const decodeSnapshot = (input: unknown): StoreBundleSnapshot => {
-  // Older Hubs still include the removed vault payload; ignore it so a mixed
-  // version deployment keeps syncing skills.
-  const value = input !== null && typeof input === "object" && !Array.isArray(input)
-    ? { ...(input as Record<string, unknown>) }
-    : input;
-  if (value !== null && typeof value === "object") {
-    delete (value as Record<string, unknown>)["vault"];
-    delete (value as Record<string, unknown>)["vaultRevision"];
-  }
-  return Schema.decodeUnknownSync(StoreBundleSnapshot, { errors: "all", onExcessProperty: "error" })(value);
-};
+export const decodeSnapshot = (input: unknown): StoreBundleSnapshot =>
+  Schema.decodeUnknownSync(StoreBundleSnapshot, { errors: "all", onExcessProperty: "error" })(input);

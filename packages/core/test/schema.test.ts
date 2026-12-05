@@ -100,21 +100,21 @@ describe("store and machine config", () => {
 
     expect(config.targets["claude-code"]?.adapter).toBe("claude-code");
     expect(config).not.toHaveProperty("proxyPort");
-    expect(
+    expect(() =>
       decodeMachineLocalConfig({
         machine: "workstation-01",
         sync: { mode: "folder", storePath: "/x" },
         targets: {},
         proxyPort: 7331,
       }),
-    ).not.toHaveProperty("proxyPort");
+    ).toThrow(ValidationError);
   });
 });
 
 describe("strict persisted decoding", () => {
   test("rejects unknown root and nested keys", () => {
     expect(() => decodeScopeManifest({ skills: {}, extra: true })).toThrow(ValidationError);
-    expect(decodeScopeManifest({ skills: {}, mcps: { legacy: { command: "x" } } })).toEqual({ skills: {} });
+    expect(() => decodeScopeManifest({ skills: {}, mcps: { legacy: { command: "x" } } })).toThrow(ValidationError);
     expect(() =>
       decodeScopeManifest({ skills: { writing: { enabled: true, unexpected: true } } }),
     ).toThrow(ValidationError);
@@ -161,7 +161,7 @@ describe("strict persisted decoding", () => {
   test("ownership entries only accept the skill kind", () => {
     const entry = { id: "x", adapter: "codex", path: "/x", installedAt: "now" } as const;
     expect(decodeOwnershipState({ version: 1, entries: [{ ...entry, kind: "skill" }] }).entries).toHaveLength(1);
-    expect(decodeOwnershipState({ version: 1, entries: [{ ...entry, kind: "mcp" }, { ...entry, kind: "mcp-config" }] }).entries).toHaveLength(0);
+    expect(() => decodeOwnershipState({ version: 1, entries: [{ ...entry, kind: "mcp" }] })).toThrow(ValidationError);
     expect(() => decodeOwnershipState({ version: 1, entries: [{ ...entry, kind: "banana" }] })).toThrow(
       ValidationError,
     );

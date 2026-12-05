@@ -17,11 +17,4 @@ export const HubMessage = Schema.Union(HubWelcome, HubStoreUpdated, HubRpcReques
 export type PeerMessage = Schema.Schema.Type<typeof PeerMessage>;
 export type HubMessage = Schema.Schema.Type<typeof HubMessage>;
 export const decodePeerMessage = (input: unknown): PeerMessage => Schema.decodeUnknownSync(PeerMessage, { errors: "all", onExcessProperty: "error" })(input);
-export const decodeHubMessage = (input: unknown): HubMessage => {
-  // Older Hubs still announce the removed vault revision; ignore it.
-  const value = input !== null && typeof input === "object" && !Array.isArray(input)
-    ? { ...(input as Record<string, unknown>) }
-    : input;
-  if (value !== null && typeof value === "object") delete (value as Record<string, unknown>)["vaultRevision"];
-  return Schema.decodeUnknownSync(HubMessage, { errors: "all", onExcessProperty: "error" })(value);
-};
+export const decodeHubMessage = (input: unknown): HubMessage => Schema.decodeUnknownSync(HubMessage, { errors: "all", onExcessProperty: "error" })(input);
