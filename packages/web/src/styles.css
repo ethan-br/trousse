@@ -1686,26 +1686,6 @@ input[type="checkbox"] {
   font-size: 14px;
 }
 
-.verify-banner {
-  border: 1px solid;
-  padding: 14px;
-  border-radius: var(--control-radius);
-  margin-bottom: 14px;
-  font-size: 14px;
-}
-
-.verify-banner.ok {
-  background: var(--accent-soft);
-  border-color: var(--line);
-  color: var(--success);
-}
-
-.verify-banner.bad {
-  background: var(--danger-soft);
-  border-color: var(--line);
-  color: var(--danger);
-}
-
 .diagnostic-summary {
   border: 1px solid var(--line);
   background: var(--surface);

@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
-import { constants as fsConstants, promises as fs } from "node:fs";
+import { promises as fs } from "node:fs";
 import path from "node:path";
 import { StorageError } from "./errors";
 import { atomicWriteFile, containRoot } from "./storage";
@@ -128,61 +127,6 @@ export const writeProxyEndpoint = async (stateDir: string, endpoint: ProxyEndpoi
   await prepareStateDir(stateDir);
   const filePath = proxyStatePath(stateDir);
   await atomicWriteFile(filePath, `${JSON.stringify({ port: endpoint.port, proxyToken: endpoint.proxyToken })}\n`, 0o600);
-};
-
-/**
- * Creates `proxy.json` only when it is absent. A lost race returns false so the
- * caller can keep the endpoint that won, which keeps plan and apply on one token.
- */
-export const tryCreateProxyEndpoint = async (stateDir: string, endpoint: ProxyEndpoint): Promise<boolean> => {
-  if (!validPort(endpoint.port) || !validToken(endpoint.proxyToken)) return false;
-  await prepareStateDir(stateDir);
-  const filePath = proxyStatePath(stateDir);
-  const temporaryPath = path.join(stateDir, `.proxy.json.${randomUUID()}.tmp`);
-  try {
-    const handle = await fs.open(temporaryPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
-    try {
-      await handle.writeFile(`${JSON.stringify({ port: endpoint.port, proxyToken: endpoint.proxyToken })}\n`);
-      await handle.sync();
-      if (process.platform !== "win32") await handle.chmod(0o600);
-    } finally {
-      await handle.close();
-    }
-    try {
-      await fs.link(temporaryPath, filePath);
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-      throw error;
-    }
-  } finally {
-    await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
-  }
-};
-
-/**
- * Returns the stable proxy endpoint, creating port 3142 and a 32-byte token when
- * the file is missing. An existing valid file is returned unchanged so a later
- * apply recomputes the same plan digest.
- */
-export const ensureProxyEndpoint = async (
-  stateDir: string,
-  overrides: { readonly port?: number; readonly proxyToken?: string } = {},
-): Promise<ProxyEndpoint> => {
-  await prepareStateDir(stateDir);
-  const existing = await readProxyEndpoint(stateDir);
-  const port = validPort(overrides.port) ? overrides.port : existing?.port ?? DEFAULT_PROXY_PORT;
-  const proxyToken = validToken(overrides.proxyToken) ? overrides.proxyToken : existing?.proxyToken ?? randomBytes(32).toString("base64url");
-  const next: ProxyEndpoint = { port, proxyToken };
-  if (existing && existing.port === next.port && existing.proxyToken === next.proxyToken) return existing;
-  const createOnly = existing === undefined && overrides.port === undefined && overrides.proxyToken === undefined;
-  if (createOnly) {
-    if (await tryCreateProxyEndpoint(stateDir, next)) return next;
-    const winner = await readProxyEndpoint(stateDir);
-    if (winner) return winner;
-  }
-  await writeProxyEndpoint(stateDir, next);
-  return next;
 };
 
 export interface DaemonRecord { readonly pid: number; readonly port: number; readonly proxyToken: string }

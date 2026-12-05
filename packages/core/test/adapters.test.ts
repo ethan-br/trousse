@@ -10,7 +10,7 @@ describe("harness adapters", () => {
   });
 
   test("every adapter exposes its id, display name and default paths", () => {
-    const home = path.join(path.sep, "home", "tester");
+    const home = path.resolve("home", "tester");
     for (const id of Object.keys(ADAPTER_REGISTRY) as (keyof typeof ADAPTER_REGISTRY)[]) {
       const adapter = ADAPTER_REGISTRY[id];
       expect(adapter.id).toBe(id);
@@ -65,16 +65,15 @@ describe("harness adapters", () => {
     });
   });
 
-  test("Grok Build defaults to GROK_HOME and resolves a binary outside PATH", async () => {
+  test("Grok Build defaults to GROK_HOME", async () => {
     await withTempDir(async (home) => {
-      const { resolveGrokExecutable, resolveGrokHome } = await import("../src/adapters/grok");
+      const { resolveGrokHome } = await import("../src/adapters/grok");
       const grokHome = path.join(home, "custom-grok-home");
       const binary = path.join(grokHome, "bin", process.platform === "win32" ? "grok.exe" : "grok");
       await fs.mkdir(path.dirname(binary), { recursive: true });
       await fs.writeFile(binary, "fixture binary");
       if (process.platform !== "win32") await fs.chmod(binary, 0o755);
       expect(resolveGrokHome(home, { GROK_HOME: grokHome })).toBe(grokHome);
-      expect((await resolveGrokExecutable(home, { HOME: home, GROK_HOME: grokHome }, async () => null))).toBe(await fs.realpath(binary));
     });
   });
 
@@ -116,7 +115,6 @@ describe("harness adapters", () => {
         },
       }));
       const { discoverTargets } = await import("../src/adapters/discover");
-      const { resolveGrokExecutable } = await import("../src/adapters/grok");
       const env = { HOME: home, USERPROFILE: home, T3CODE_HOME: t3Home };
       const targets = await discoverTargets({ homeDir: home, env });
       expect(targets.map((target) => target.adapter).sort()).toEqual(["cursor", "grok"]);
@@ -128,10 +126,6 @@ describe("harness adapters", () => {
       });
       const sameHome = await discoverTargets({ homeDir: home, env: { ...env, GROK_HOME: grokHome } });
       expect(sameHome).toEqual(targets);
-      expect(await resolveGrokExecutable(home, env, async () => null, "~/grok-profile")).toBe(await fs.realpath(modernBinary));
-      await fs.rm(modernBinary);
-      expect(await resolveGrokExecutable(home, env, async () => null, grokHome)).toBe(await fs.realpath(binary));
-      expect(await resolveGrokExecutable(home, env, async () => null)).toBeNull();
     });
   });
 

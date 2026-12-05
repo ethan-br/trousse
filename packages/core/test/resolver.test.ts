@@ -425,14 +425,16 @@ describe("strict manifest decoding", () => {
     });
   });
 
-  test("rejects removed MCP manifest keys", async () => {
+  test("ignores removed MCP manifest keys", async () => {
     await withTempDir(async (directory) => {
       await createStore(directory, {});
       await writeTextFile(
         path.join(directory, "shared", "config.json"),
         '{"mcps":{"tool":{"command":"x"}}}\n',
       );
-      await expect(resolveScope(directory, "m1")).rejects.toBeInstanceOf(ValidationError);
+      const scope = await resolveScope(directory, "m1");
+      expect(scope.skills).toEqual({});
+      expect(scope).not.toHaveProperty("mcps");
     });
   });
 });

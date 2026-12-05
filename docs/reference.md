@@ -2,6 +2,12 @@
 
 Looking to get started quickly? See the [README](../README.md).
 
+## Upgrading from a version that managed MCP servers
+
+Trousse now manages and syncs skills only. MCP server entries that an earlier version wrote into harness configs may still point at the removed local proxy (`http://127.0.0.1:3142/mcp/...`) or run the removed `trousse exec` command; they will no longer work. Remove those entries with each harness's own MCP settings (or re-add the server directly in the harness). Synced skills are unaffected. The old `vault/` directory and `proxy.json` in the Trousse store/state can be deleted.
+
+In a Hub workspace, upgrade the Hub and every joined machine together. An older peer may drop its cached vault copy on the next sync, since vault syncing no longer exists.
+
 ## Manual install and installer options
 
 The one-line installers in the [README](../README.md#install) download the matching release archive and verify it against `SHA256SUMS.txt`.

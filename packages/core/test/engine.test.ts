@@ -247,7 +247,10 @@ describe("plan/apply/rollback", () => {
       });
       await writeTextFile(path.join(destination, "SKILL.md"), skillMarkdown("demo", "Old content."));
       const existing = await snapshotPath(destination);
-      const existingHash = existing === null ? undefined : sha256Hex(canonicalJsonString(existing));
+      const normalizedExisting = existing === null || process.platform !== "win32" ? existing
+        : existing.kind === "file" ? { ...existing, mode: 0 }
+          : { kind: "dir" as const, files: Object.fromEntries(Object.entries(existing.files).map(([name, file]) => [name, { ...file, mode: 0 }])), dirs: existing.dirs };
+      const existingHash = normalizedExisting === null ? undefined : sha256Hex(canonicalJsonString(normalizedExisting));
       await writeTextFile(path.join(stateDir, "ownership.json"), JSON.stringify({ version: 1, entries: [{ id: "demo", targetId: "codex", kind: "skill", adapter: "codex", path: destination, sha256: existingHash, installedAt: "2026-01-01T00:00:00.000Z" }] }));
       const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: skillsRoot }] };
       const applied = await applyPlan(ctx);

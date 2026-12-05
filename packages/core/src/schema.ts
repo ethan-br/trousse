@@ -151,9 +151,8 @@ export type BackupJournal = Schema.Schema.Type<typeof BackupJournal>;
 
 /**
  * Effect v3 strips unknown properties unless told otherwise. Every persisted
- * config boundary uses these options so a typo such as
- * `overrides.cdoex.enabled` fails loudly instead of silently applying the
- * base configuration.
+ * config boundary uses these options so a typo such as `targets.cdoex` fails
+ * loudly instead of being silently ignored.
  */
 const STRICT_DECODE_OPTIONS = {
   errors: "all",
@@ -170,15 +169,42 @@ const decodeStrict = <A, I>(schema: Schema.Schema<A, I>, input: unknown, label: 
   }
 };
 
-export const decodeScopeManifest = (input: unknown): ScopeManifest => decodeStrict(ScopeManifest, input, "scope manifest");
+/**
+ * Workspaces written before MCP support was removed still carry MCP fields in
+ * their manifests, machine config and ownership state. Drop those legacy fields
+ * at the read boundary so an upgrade keeps all skill data working; the next
+ * write persists the cleaned shape. Malformed values still fail strict decoding.
+ */
+const legacyObject = (input: unknown): unknown =>
+  input !== null && typeof input === "object" && !Array.isArray(input)
+    ? { ...(input as Record<string, unknown>) }
+    : input;
 
-export const decodeMachineLocalConfig = (input: unknown): MachineLocalConfig =>
-  decodeStrict(MachineLocalConfig, input, "machine config");
+export const decodeScopeManifest = (input: unknown): ScopeManifest => {
+  const value = legacyObject(input);
+  if (value !== null && typeof value === "object") delete (value as Record<string, unknown>)["mcps"];
+  return decodeStrict(ScopeManifest, value, "scope manifest");
+};
+
+export const decodeMachineLocalConfig = (input: unknown): MachineLocalConfig => {
+  const value = legacyObject(input);
+  if (value !== null && typeof value === "object") delete (value as Record<string, unknown>)["proxyPort"];
+  return decodeStrict(MachineLocalConfig, value, "machine config");
+};
 
 export const decodeStoreMeta = (input: unknown): StoreMeta => decodeStrict(StoreMeta, input, "store metadata");
 
-export const decodeOwnershipState = (input: unknown): OwnershipState =>
-  decodeStrict(OwnershipState, input, "ownership state");
+export const decodeOwnershipState = (input: unknown): OwnershipState => {
+  const value = legacyObject(input);
+  if (value !== null && typeof value === "object" && Array.isArray((value as Record<string, unknown>)["entries"])) {
+    (value as Record<string, unknown>)["entries"] = ((value as Record<string, unknown>)["entries"] as unknown[])
+      .filter((entry) => {
+        const kind = entry !== null && typeof entry === "object" ? (entry as Record<string, unknown>)["kind"] : undefined;
+        return kind !== "mcp" && kind !== "mcp-config";
+      });
+  }
+  return decodeStrict(OwnershipState, value, "ownership state");
+};
 
 export const decodeBackupJournal = (input: unknown): BackupJournal =>
   decodeStrict(BackupJournal, input, "backup journal");

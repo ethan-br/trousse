@@ -108,7 +108,6 @@ export const api = {
   discover: (): Promise<DiscoveryResult> => post("/api/discover"),
   adopt: (items: readonly { id: string; kind: "skill"; harness: AdapterId; targetId?: string; scope: ScopeId }[]): Promise<AdoptionResult> => post("/api/adopt", { items }),
   doctor: (machineId?: string): Promise<{ diagnostics: readonly Diagnostic[] }> => get(`/api/doctor${query("machineId", machineId)}`),
-  verify: (machineId?: string): Promise<{ ok: boolean; checked: number; diagnostics: readonly Diagnostic[]; results: readonly { targetId: string; status: "verified" | "failed" | "skipped"; message: string }[] }> => post("/api/verify", machineId ? { machineId } : {}),
   targets: {
     refresh: (): Promise<{ added: readonly TargetMapping[] }> => post("/api/targets/refresh"),
     remap: (targetId: string, paths: { config?: string; skills?: string }, expectedMapping: Pick<TargetMapping, "config" | "skills" | "adapter">): Promise<{ targetId: string; remapped: true }> => put(`/api/targets/${segment(targetId)}`, { ...paths, expectedMapping }),
