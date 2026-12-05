@@ -72,6 +72,33 @@ describe("local UI server", () => {
     }
   });
 
+  test("inventory never exposes legacy MCP credentials from an upgraded manifest", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-legacy-mcp-"));
+    const storeRoot = path.join(dir, "store");
+    const stateDir = path.join(dir, "state");
+    const server = await startLocalUiServer({ storeRoot, stateDir, machineId: "laptop", port: 0 });
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      await mkdir(path.join(storeRoot, "shared"), { recursive: true });
+      await mkdir(path.join(storeRoot, "machines", "laptop"), { recursive: true });
+      await writeFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "laptop", sync: { mode: "folder", storePath: storeRoot }, targets: {} }));
+      await mkdir(path.join(storeRoot, "shared", "skills", "keep"), { recursive: true });
+      await writeFile(path.join(storeRoot, "shared", "skills", "keep", "SKILL.md"), "---\nname: keep\ndescription: Keep me.\n---\n# Keep\n");
+      await writeFile(path.join(storeRoot, "shared", "config.json"), JSON.stringify({ skills: { keep: { enabled: true } }, mcps: { legacy: { url: "https://example.test", headers: { authorization: "Bearer legacy-secret" } } } }));
+      const session = await fetch(`${origin}/api/auth/me`);
+      const cookie = session.headers.get("set-cookie")!.split(";")[0]!;
+      const response = await fetch(`${origin}/api/inventory`, { headers: { cookie } });
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect(text).not.toContain("legacy-secret");
+      expect(text).not.toContain("mcps");
+      expect(JSON.parse(text)).toMatchObject({ scopes: { shared: { skills: { keep: { enabled: true } } } } });
+    } finally {
+      await server.stop(true);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("issues a loopback session, enforces CSRF, serves inventory and static assets", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-ui-"));
     const server = await startLocalUiServer({ storeRoot: path.join(dir, "store"), stateDir: path.join(dir, "state"), machineId: "test", port: 0, webAssets: { "/index.html": { contentType: "text/html; charset=utf-8", base64: Buffer.from("<!doctype html><title>test</title>").toString("base64"), cacheControl: "no-cache" } } });

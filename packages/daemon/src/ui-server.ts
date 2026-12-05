@@ -400,7 +400,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const targets = context.targets ?? await listAdoptionTargets(context);
       return withWriteLock(async () => {
       const [scope, rev] = await Promise.all([resolveScope(options.storeRoot, machineId), revision()]);
-      const sharedManifest = await readJson(path.join(options.storeRoot, "shared", "config.json")) as ScopeManifest;
+      const sharedManifest = decodeUiManifest(await readJson(path.join(options.storeRoot, "shared", "config.json")));
       const peers = options.mode === "hub" ? options.hub?.listPeers?.() ?? [] : [];
       const peerIds = peers.map(peer => peer.machine_id);
       const folderScopes = options.mode === "hub" ? [] : await folderMachineScopes(options.storeRoot, machineId);
@@ -420,7 +420,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const localMachine = options.mode === "hub" ? peerIds[0] ?? machineId : machineId;
       const adoptionManifest = Object.hasOwn(machineManifests, machineId)
         ? machineManifests[machineId]!
-        : await readJson(path.join(options.storeRoot, "machines", machineId, "config.json")) as ScopeManifest;
+        : decodeUiManifest(await readJson(path.join(options.storeRoot, "machines", machineId, "config.json")));
       const onboardingNeeded = [sharedManifest, adoptionManifest, ...Object.values(machineManifests)].every(manifest =>
         Object.keys(manifest.skills ?? {}).length === 0);
       return json({ mode: options.mode === "hub" ? "hub" : "folder", localMachine, targetMachineId: machineId, revision: rev, machines, scopes: { shared: sharedManifest, machines: machineManifests }, effective, targets: Object.fromEntries(targets.map(t => [t.id, t])), doctorSummary: { errors: diagnostics.filter(x => x.level === "error").length, warnings: diagnostics.filter(x => x.level === "warning").length }, onboardingNeeded, onboardingWorkspace: hash(JSON.stringify([path.resolve(options.storeRoot), options.mode, machineId])), adoptionMachine: machineId });

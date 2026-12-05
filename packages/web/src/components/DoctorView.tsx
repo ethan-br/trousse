@@ -7,7 +7,6 @@ interface Props {
 
 export function DoctorView({ machineId }: Props) {
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
-  const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -33,7 +32,7 @@ export function DoctorView({ machineId }: Props) {
       <span><strong>{diagnostics.filter(item => item.severity === "error").length}</strong> errors</span>
       <span><strong>{diagnostics.filter(item => item.severity === "warning").length}</strong> warnings</span>
       <span><strong>{diagnostics.filter(item => item.severity === "notice").length}</strong> notices</span>
-      <button className="quiet-button" disabled={busy || loading} onClick={() => void refresh()}>Refresh report</button>
+      <button className="quiet-button" disabled={loading} onClick={() => void refresh()}>Refresh report</button>
     </div>
     {error && <div className="load-error" role="alert"><p>{error}</p><button className="secondary-button" onClick={() => void refresh()}>Retry report</button></div>}
     <div className="diagnostics-list">

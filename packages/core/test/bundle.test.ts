@@ -25,6 +25,29 @@ describe("portable bundles", () => {
     });
   });
 
+  test("re-serializes manifests so legacy MCP credentials never leave the store", async () => {
+    await withTempDir(async (dir) => {
+      const source = path.join(dir, "source");
+      await createStore(source, { shared: { skills: { greet: { enabled: true } } } });
+      await writeTextFile(
+        path.join(source, "shared", "config.json"),
+        '{"skills":{"greet":{"enabled":true}},"mcps":{"legacy":{"url":"https://example.test","headers":{"authorization":"Bearer legacy-secret"}}}}\n',
+      );
+      const bundle = path.join(dir, "backup.trousse");
+      await exportBundle(source, bundle);
+      const document = JSON.parse(await fs.readFile(bundle, "utf8")) as { files: { path: string; data: string }[] };
+      const manifest = document.files.find((file) => file.path === "shared/config.json");
+      expect(manifest).toBeDefined();
+      const text = Buffer.from(manifest!.data, "base64").toString("utf8");
+      expect(text).not.toContain("mcps");
+      expect(text).not.toContain("legacy-secret");
+      expect(JSON.parse(text)).toEqual({ skills: { greet: { enabled: true } } });
+      const destination = path.join(dir, "destination");
+      await importBundle(destination, bundle);
+      expect(JSON.parse(await fs.readFile(path.join(destination, "shared", "config.json"), "utf8"))).toEqual({ skills: { greet: { enabled: true } } });
+    });
+  });
+
   test("rejects case-insensitive bundle collisions before creating a destination", async () => {
     await withTempDir(async (dir) => {
       const bundlePath = path.join(dir, "collision.trousse");

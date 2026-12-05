@@ -37,13 +37,16 @@ export const exportBundle = async (
 ): Promise<{ path: string; files: number; integrity: string }> => {
   const guard = await containRoot(storeRoot);
   const files = await walk(guard.root);
-  const selected = files.filter((file) => file.path.startsWith("shared/") || (options.includeMachines !== false && file.path.startsWith("machines/")));
-  for (const file of selected) {
-    if (file.path === "shared/config.json" || /^machines\/[^/]+\/config\.json$/.test(file.path)) {
-      const decoded: unknown = JSON.parse(Buffer.from(file.data, "base64").toString("utf8"));
-      decodeScopeManifest(decoded);
-    }
-  }
+  const selected = files
+    .filter((file) => file.path.startsWith("shared/") || (options.includeMachines !== false && file.path.startsWith("machines/")))
+    // Manifests are re-serialized from the decoded shape so removed fields
+    // (such as legacy MCP entries and their credentials) never leave the store.
+    .map((file) => {
+      if (file.path !== "shared/config.json" && !/^machines\/[^/]+\/config\.json$/.test(file.path)) return file;
+      const manifest = decodeScopeManifest(JSON.parse(Buffer.from(file.data, "base64").toString("utf8")) as unknown);
+      const data = Buffer.from(canonicalJsonString(manifest));
+      return { ...file, data: data.toString("base64"), sha256: sha256Hex(data) };
+    });
   const payload: BundlePayload = { version: 1, files: selected };
   const integrity = payloadHash(payload);
   const document: BundleDocument = { ...payload, integrity };
