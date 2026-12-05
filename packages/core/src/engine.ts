@@ -966,6 +966,8 @@ export interface DoctorResult { readonly ok: boolean; readonly findings: readonl
 export const runDoctor = async (ctx: EngineContext, options: DoctorOptions = {}): Promise<DoctorResult> => {
   const findings: { level: "error" | "warning"; message: string }[] = [];
   for (const file of await detectSyncConflicts(ctx.storeRoot)) findings.push({ level: "error", message: `sync conflict file: ${file}` });
+  try { await resolveScope(ctx.storeRoot, ctx.machineId); }
+  catch (error) { findings.push({ level: "error", message: `skill scope is invalid: ${error instanceof Error ? error.message : String(error)}` }); }
   const env = ctx.env ?? process.env;
   const installedAdapters = await detectInstalledAdapters({
     env,

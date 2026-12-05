@@ -4,7 +4,7 @@ import path from "node:path";
 import {
   ID_PATTERN, TARGET_ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, canonicalizePath, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
   ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, grokPathIdentity, importBundle, listAdoptionTargets, planMachine, applyPlan, rollbackApplication, remapTarget, runDoctor, withFileLock,
-  assertNoInterruptedJournals, ConflictError, listApplications, localDaemonStatus,
+  assertNoInterruptedJournals, ConflictError, listApplications,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath, normalizeMachineDisplayName,
 } from "@trousse/core";
 import type { AdapterId, EngineContext, ScopeManifest, PathSnapshot } from "@trousse/core";
@@ -765,8 +765,8 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const requestedMachine = url.searchParams.get("machineId") ?? undefined;
       const selectionError = machineSelectionError(requestedMachine); if (selectionError) return selectionError;
       if (requestedMachine && isPeerMachine(requestedMachine)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(requestedMachine, "doctor"); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (!isValidPeerRpcResult("doctor", envelope.result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid doctor result" }, 502); const result = envelope.result as { findings: readonly { level: string; message: string }[] }; return json({ diagnostics: result.findings.map(item => ({ severity: item.level, message: item.message })) }); }
-      const [result, proxy] = await Promise.all([getContext().then(context => runDoctor(context)), localDaemonStatus(options.stateDir)]);
-      return json({ diagnostics: result.findings.map(x => ({ severity: x.level, message: x.message })), proxy: { running: proxy.running, port: proxy.port } });
+      const result = await getContext().then(context => runDoctor(context));
+      return json({ diagnostics: result.findings.map(x => ({ severity: x.level, message: x.message })) });
     }
     return json({ code: "not_found", message: "Not found" }, 404);
   };

@@ -1,7 +1,7 @@
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { Effect } from "effect";
-import { atomicWriteFile, computeStoreRevision, containRoot, isPortableRelativePath, MachineId } from "@trousse/core";
+import { atomicWriteFile, computeStoreRevision, containRoot, decodeScopeManifest, isPortableRelativePath, MachineId } from "@trousse/core";
 import { type SyncBackendShape, decodeSnapshot } from "../backend";
 import { type PeerRpcMethod, decodeHubMessage } from "./protocol";
 import { validateHubUrl } from "./url";
@@ -79,6 +79,10 @@ export class HubPeerClient {
       const snapshot = decodeSnapshot(await response.json());
       const keys = Object.keys(snapshot.files);
       validateSnapshotPaths(keys, this.options.machineId);
+      for (const [relative, file] of Object.entries(snapshot.files)) {
+        if (relative !== "shared/config.json" && !/^machines\/[^/]+\/config\.json$/.test(relative)) continue;
+        decodeScopeManifest(JSON.parse(Buffer.from(file.bytes, "base64").toString("utf8")) as unknown);
+      }
       const guard = await containRoot(this.options.cachePath);
       const expected = new Set(keys);
       for (const managedRoot of ["shared", `machines/${this.options.machineId}`]) {

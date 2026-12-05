@@ -205,6 +205,22 @@ describe("Hub peer protocol", () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  test("refuses to send a snapshot containing a legacy MCP manifest", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-legacy-manifest-"));
+    const storeRoot = path.join(root, "store");
+    await mkdir(path.join(storeRoot, "shared"), { recursive: true });
+    await writeFile(path.join(storeRoot, "shared", "config.json"), JSON.stringify({ skills: {}, mcps: { legacy: { headers: { authorization: "Bearer hub-secret" } } } }));
+    const hub = await startHubServer({ storeRoot, dbPath: path.join(root, "hub.sqlite"), hostname: "127.0.0.1", port: 0, trustLocalhost: true });
+    try {
+      const paired = hub.db.consumeInvite(hub.db.createInvite().token, "peer-a")!;
+      const response = await fetch(`http://127.0.0.1:${hub.server.port}/api/sync/snapshot?machine=peer-a`, { headers: { authorization: `Bearer ${paired.bearerToken}` } });
+      expect(response.status).toBe(409);
+      const text = await response.text();
+      expect(text).not.toContain("hub-secret");
+      expect(text).not.toContain("mcps");
+    } finally { hub.close(); await rm(root, { recursive: true, force: true }); }
+  });
+
   test("join rejects redirects before forwarding invite credentials", async () => {
     const redirector = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(null, { status: 307, headers: { location: "http://127.0.0.1:1/collect" } }) });
     try { await expect(joinHub({ hubUrl: `http://127.0.0.1:${redirector.port}`, inviteToken: "secret-invite", machineId: "redirect-peer" })).rejects.toThrow(); }

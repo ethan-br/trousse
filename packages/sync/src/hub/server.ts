@@ -270,6 +270,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         if (conflicts.length) return json({ error: "sync conflicts", files: conflicts }, 409);
         const files: Record<string, { bytes: string; mode: number }> = Object.create(null) as Record<string, { bytes: string; mode: number }>;
         let nonportable: string | null = null;
+        let invalidManifest: string | null = null;
         for (const prefix of ["shared", `machines/${machineId}`]) {
           const root = path.join(guard.root, ...prefix.split("/"));
           await guard.assertContained(root);
@@ -283,9 +284,14 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
               if (entry.isDirectory()) { await walk(child, childRel); if (nonportable !== null) return; }
               else if (entry.isFile()) {
                 if (!isPortableRelativePath(childRel)) { nonportable = `${prefix}/${childRel}`; return; }
+                const bytes = await fs.readFile(child);
+                if (childRel === "config.json") {
+                  try { decodeScopeManifest(JSON.parse(bytes.toString("utf8")) as unknown); }
+                  catch { invalidManifest = `${prefix}/${childRel}`; return; }
+                }
                 const info = await fs.stat(child);
                 Object.defineProperty(files, `${prefix}/${childRel}`, {
-                  value: { bytes: (await fs.readFile(child)).toString("base64"), mode: info.mode & 0o777 },
+                  value: { bytes: bytes.toString("base64"), mode: info.mode & 0o777 },
                   enumerable: true, writable: true, configurable: true,
                 });
               }
@@ -293,6 +299,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
           };
           await walk(root, "");
           if (nonportable !== null) return json({ error: "nonportable store path", path: nonportable }, 409);
+          if (invalidManifest !== null) return json({ error: "invalid scope manifest", path: invalidManifest }, 409);
         }
         return json({ revision: snapshotRevision(files, machineId), files });
         });

@@ -523,6 +523,16 @@ describe("plan/apply/rollback", () => {
     });
   });
 
+  test("doctor reports an enabled skill that cannot be resolved", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const machineId = await createStore(store, { shared: { skills: { broken: { enabled: true } } } });
+      const doctor = await runDoctor({ storeRoot: store, stateDir: path.join(directory, "state"), machineId, env: { PATH: "" } });
+      expect(doctor.ok).toBe(false);
+      expect(doctor.findings.some((finding) => finding.message.includes("skill scope is invalid"))).toBe(true);
+    });
+  });
+
   test("doctor inspects installed agents with no existing config using machine home", async () => {
     if (process.platform === "win32") return;
     await withTempDir(async (directory) => {

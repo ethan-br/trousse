@@ -141,6 +141,17 @@ describe("harness adapters", () => {
     });
   });
 
+  test("discovers a T3 Antigravity provider that has skills but no MCP config", async () => {
+    await withTempDir(async (home) => {
+      const provider = path.join(home, ".t3", "userdata", "providers", "antigravity", "hash-skills");
+      await fs.mkdir(path.join(provider, "config", "skills"), { recursive: true });
+      const { findT3AntigravityTargets } = await import("../src/adapters/antigravity");
+      const targets = await findT3AntigravityTargets(home);
+      expect(targets.map((target) => target.id)).toContain("t3-antigravity-hash-skills");
+      expect(targets.find((target) => target.id === "t3-antigravity-hash-skills")?.config).toBe(path.join(provider, "config", "mcp_config.json"));
+    });
+  });
+
   test("invalid Antigravity provider config directory does not suppress standalone Gemini", async () => {
     await withTempDir(async (home) => {
       const providerConfig = path.join(home, ".t3", "userdata", "providers", "antigravity", "hash-dir", "config", "mcp_config.json");
