@@ -2,24 +2,19 @@ import { describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { generateVaultKey } from "@trousse/proxy";
 import { startHubServer } from "@trousse/sync";
 
 const cli = path.resolve(import.meta.dir, "../src/index.ts");
-const run = async (home: string, args: string[], input?: string, vaultKey?: string, extraEnv: Record<string, string> = {}) => {
-  const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, HOME: home, USERPROFILE: home, ...extraEnv, ...(vaultKey ? { TROUSSE_VAULT_KEY: vaultKey } : {}) }, stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe" });
+const run = async (home: string, args: string[], input?: string, extraEnv: Record<string, string> = {}) => {
+  const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, HOME: home, USERPROFILE: home, ...extraEnv }, stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 };
 
 describe("integrated CLI commands", () => {
-  test("handles vault input, daemon status, Hub invites, and option validation", async () => {
+  test("handles daemon status, Hub invites, and option validation", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "trousse-cli-integration-"));
-    const vaultKey = generateVaultKey();
     try {
-      const vault = await run(home, ["vault", "set", "API_KEY", "--store", path.join(home, "store"), "--state-dir", path.join(home, "state")], "secret-value\n", vaultKey);
-      expect(vault.exitCode).toBe(0); expect(vault.stdout).not.toContain("secret-value");
-      const listed = await run(home, ["vault", "list", "--store", path.join(home, "store"), "--state-dir", path.join(home, "state")], undefined, vaultKey); expect(listed.stdout).toContain("API_KEY"); expect(listed.stdout).not.toContain("secret-value");
       const status = await run(home, ["daemon", "status", "--state-dir", path.join(home, "missing-state")]); expect(status.exitCode).toBe(0); expect(status.stdout).toContain("false");
       const invite = await run(home, ["hub", "invite", "peer-a", "--db", path.join(home, "hub.sqlite")]); expect(invite.exitCode).toBe(0); expect(invite.stdout).toContain("token");
       const invalid = await run(home, ["ui", "--port", "70000"]); expect(invalid.exitCode).toBe(2); expect(invalid.stderr).toContain("--port");
@@ -42,7 +37,7 @@ describe("integrated CLI commands", () => {
       return Response.json({ hubUrl: "http://127.0.0.1", machineId: "joined", token: "peer-secret-token" });
     } });
     try {
-      const result = await run(home, ["join", `http://127.0.0.1:${server.port}`, "--token-env", "TROUSSE_JOIN_TOKEN", "--machine", "joined", "--label=--Travel laptop"], undefined, undefined, { TROUSSE_JOIN_TOKEN: "invite-value" });
+      const result = await run(home, ["join", `http://127.0.0.1:${server.port}`, "--token-env", "TROUSSE_JOIN_TOKEN", "--machine", "joined", "--label=--Travel laptop"], undefined, { TROUSSE_JOIN_TOKEN: "invite-value" });
       expect(result.exitCode).toBe(0); expect(result.stdout).toContain("joined"); expect(result.stdout).not.toContain("peer-secret-token");
       expect(joinLabel).toBe("--Travel laptop");
       const legacy = await run(home, ["join", `http://127.0.0.1:${server.port}`, "--token", "invite-value", "--machine", "joined"]); expect(legacy.exitCode).toBe(2); expect(legacy.stderr).toContain("option --token is not valid");
@@ -127,7 +122,7 @@ describe("integrated CLI commands", () => {
     const bin = path.join(home, "bin"); const opener = path.join(bin, process.platform === "darwin" ? "open" : "xdg-open"); const capturedUrl = path.join(home, "opened-url.txt");
     await mkdir(bin, { recursive: true }); await mkdir(path.join(home, ".cursor", "skills", "fixture-skill"), { recursive: true });
     await writeFile(opener, "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"$TROUSSE_TEST_OPEN_CAPTURE\"\n"); await chmod(opener, 0o755);
-    await writeFile(path.join(home, ".cursor", "mcp.json"), JSON.stringify({ mcpServers: { "fixture-mcp": { command: "node", args: ["fixture-mcp"] } } }));
+    await writeFile(path.join(home, ".cursor", "mcp.json"), "{}");
     await writeFile(path.join(home, ".cursor", "skills", "fixture-skill", "SKILL.md"), "---\nname: fixture-skill\ndescription: Fixture skill.\n---\n# Fixture\n");
     const proc = Bun.spawn([process.execPath, cli, "--store", store, "--state-dir", state, "--config-dir", home, "--machine", "test", "ui", "--port", "0", "--open"], {
       env: { ...process.env, HOME: home, USERPROFILE: home, PATH: bin + path.delimiter + (process.env.PATH ?? ""), TROUSSE_TEST_OPEN_CAPTURE: capturedUrl },
@@ -165,7 +160,6 @@ describe("integrated CLI commands", () => {
       expect(foreignOrigin.status).toBe(403);
       const adopted = await fetch(origin + "/api/adopt", { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ items: [
         { id: "fixture-skill", kind: "skill", harness: "cursor", targetId: "cursor", scope: "machine:test" },
-        { id: "fixture-mcp", kind: "mcp", harness: "cursor", targetId: "cursor", scope: "machine:test" },
       ] }) });
       expect(adopted.status).toBe(200);
     } finally { proc.kill("SIGTERM"); await proc.exited; await rm(home, { recursive: true, force: true }); }
@@ -257,7 +251,7 @@ describe("integrated CLI commands", () => {
       await mkdir(path.join(home, ".codex", "skills"), { recursive: true });
       await writeFile(path.join(home, ".codex", "config.toml"), "\n");
       const env = { PATH: "" };
-      const init = await run(home, ["--store", store, "--state-dir", state, "--config-dir", home, "init"], undefined, undefined, env);
+      const init = await run(home, ["--store", store, "--state-dir", state, "--config-dir", home, "init"], undefined, env);
       expect(init.exitCode).toBe(0);
       await mkdir(path.join(home, ".cursor"), { recursive: true });
       await writeFile(path.join(home, ".cursor", "mcp.json"), "{}\n");

@@ -30,6 +30,9 @@ const walk = async (root: string, relative = ""): Promise<BundleFile[]> => {
 
 const payloadHash = (payload: BundlePayload): string => sha256Hex(canonicalJsonString(payload));
 
+// Paths are case-insensitive on some filesystems, so a case variant still names a manifest.
+const isManifestPath = (value: string): boolean => value.toLowerCase() === "shared/config.json" || /^machines\/[^/]+\/config\.json$/i.test(value);
+
 export const exportBundle = async (
   storeRoot: string,
   outputPath: string,
@@ -39,7 +42,7 @@ export const exportBundle = async (
   const files = await walk(guard.root);
   const selected = files.filter((file) => file.path.startsWith("shared/") || (options.includeMachines !== false && file.path.startsWith("machines/")));
   for (const file of selected) {
-    if (file.path === "shared/config.json" || /^machines\/[^/]+\/config\.json$/.test(file.path)) {
+    if (isManifestPath(file.path)) {
       const decoded: unknown = JSON.parse(Buffer.from(file.data, "base64").toString("utf8"));
       decodeScopeManifest(decoded);
     }
@@ -91,7 +94,7 @@ export const importBundle = async (
   const raw: unknown = JSON.parse(await fs.readFile(bundlePath, "utf8"));
   const bundle = decodeBundle(raw);
   // Validate every manifest before creating the destination or writing files.
-  for (const entry of bundle.files) if (entry.path === "shared/config.json" || /^machines\/[^/]+\/config\.json$/.test(entry.path)) decodeScopeManifest(JSON.parse(Buffer.from(entry.data, "base64").toString("utf8")) as unknown);
+  for (const entry of bundle.files) if (isManifestPath(entry.path)) decodeScopeManifest(JSON.parse(Buffer.from(entry.data, "base64").toString("utf8")) as unknown);
   const guard = await containRoot(storeRoot);
   for (const entry of bundle.files) {
     const output = path.join(guard.root, ...entry.path.split("/"));

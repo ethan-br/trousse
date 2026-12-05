@@ -1,15 +1,13 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { Effect } from "effect";
 import {
   ID_PATTERN, TARGET_ID_PATTERN, ADAPTER_IDS, atomicWriteFile, canonicalJsonString, canonicalizePath, computeStoreRevision, containRoot, decodeMachineLocalConfig, decodeScopeManifest, withStateLock, snapshotPath, restoreSnapshot, sha256Hex,
-  ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, grokPathIdentity, importBundle, isProviderDefaultMcp, isTrousseManagedNative, listAdoptionTargets, planMachine, applyPlan, rollbackApplication, remapTarget, runDoctor, runVerify, VaultLockedError,
-  assertNoInterruptedJournals, ConflictError, listApplications, localDaemonStatus,
+  ADAPTER_REGISTRY, adoptItemsWithStateLockHeld, discoverTargets, exportBundle, grokPathIdentity, importBundle, listAdoptionTargets, planMachine, applyPlan, rollbackApplication, remapTarget, runDoctor, withFileLock,
+  assertNoInterruptedJournals, ConflictError, listApplications,
   resolveScope, validateSkillFrontmatter, isPortableRelativePath, normalizeMachineDisplayName,
 } from "@trousse/core";
-import type { AdapterId, EngineContext, McpConfig, ScopeManifest, PathSnapshot } from "@trousse/core";
-import { authorizeOAuth, ensureVaultKey, makeLiveKeychain, makeVaultService, oauthTokenId, withFileLock, type VaultApi } from "@trousse/proxy";
+import type { AdapterId, EngineContext, ScopeManifest, PathSnapshot } from "@trousse/core";
 import { serveEmbeddedAsset } from "./embedded-web";
 import { configureFolderSync, configureHubSync, defaultFolderStorePath, getSyncOverview, isValidPeerRpcResult, validateHubUrl, type PeerRpcMethod } from "@trousse/sync";
 
@@ -17,7 +15,6 @@ export interface UiHubContext {
   readonly ownerAuthorized: (request: Request, modifying?: boolean) => boolean;
   readonly invokePeerRpc: (machineId: string, method: PeerRpcMethod, input?: unknown) => Promise<unknown>;
   readonly broadcastStoreUpdated: () => Promise<void>;
-  readonly broadcastVaultUpdated?: () => Promise<void>;
   readonly subscribeEvents: (listener: (event: unknown) => void) => () => void;
   readonly listPeers?: () => readonly { machine_id: string; label: string; revoked_at: string | null; last_seen_at: string | null; applied_revision: string | null; drift_summary_json: string | null; online: number }[];
   readonly runWriteLock?: <A>(fn: () => Promise<A>) => Promise<A>;
@@ -28,140 +25,16 @@ export interface UiServerOptions {
   readonly storeRoot: string; readonly stateDir: string; readonly machineId?: string; readonly mode?: "local" | "hub";
   readonly homeDir?: string;
   readonly env?: NodeJS.ProcessEnv;
-  readonly port?: number; readonly hostname?: string; readonly hub?: UiHubContext; readonly vault?: VaultApi;
+  readonly port?: number; readonly hostname?: string; readonly hub?: UiHubContext;
   readonly publicOrigin?: string; readonly localMachine?: string;
   readonly staticDir?: string; readonly webAssets?: Readonly<Record<string, { readonly contentType: string; readonly base64: string; readonly cacheControl: string }>>;
   readonly writeSkillFile?: (file: string, data: string | Uint8Array, mode?: number) => Promise<void>;
 }
 type LocalSession = { token: string; csrf: string; expires: number };
-class AdoptionInlineCredentialsError extends Error {}
 class SyncRestartRequiredError extends Error {}
 const json = (body: unknown, status = 200, headers?: Record<string, string>) => Response.json(body, { status, headers });
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const validScope = (scope: string): boolean => scope === "shared" || /^machine:[a-z0-9][a-z0-9_-]{0,63}$/.test(scope);
-const secretKey = /authorization|token|(?:api[-_]?)?key|secret|cookie|pass|pwd|credential|cred|bearer|\bpat\b|private[-_]?key|refresh[-_]?token|access[-_]?token|client[-_]?secret|session|jwt|sig/i;
-const urlField = (key: string) => /(?:url|uri|resource)$/i.test(key);
-const credentialFlag = /^--?(?:[a-z0-9]*[-_]*)?(?:client[-_]?secret|secret|token|api[-_]?key|apikey|password|passwd|pwd|pass|auth|bearer|pat|access[-_]?token|refresh[-_]?token|private[-_]?key|credential|cookie|sig|key|k|p)$/i;
-const looksSecret = (value: unknown): boolean => typeof value === "string" && (/^Bearer\s+\S+/i.test(value) || /(?:^|\s)Bearer\s+\S+/i.test(value) || /^(?:sk-[A-Za-z0-9_-]{3,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.)/i.test(value) || (value.length >= 20 && !/\s/.test(value) && /^[A-Za-z0-9._~+/=-]+$/.test(value)));
-const secretUrl = (value: unknown): boolean => {
-  if (typeof value !== "string") return false;
-  try { const url = new URL(value); if (url.username || url.password) return true; for (const [key, item] of url.searchParams) if (item !== "redacted" && (secretKey.test(key) || looksSecret(item))) return true; } catch {}
-  return false;
-};
-const isSplitCredentialFlag = (arg: unknown): arg is string => typeof arg === "string" && !arg.includes("=") && credentialFlag.test(arg);
-const sanitizeArgs = (args: readonly unknown[]): unknown[] => args.map((item, index, all) => {
-  if (typeof item !== "string") return item;
-  const eq = item.indexOf("=");
-  const flag = eq < 0 ? item : item.slice(0, eq);
-  if (credentialFlag.test(flag) && eq >= 0) return `${flag}=<redacted>`;
-  if (index > 0 && isSplitCredentialFlag(all[index - 1])) return "<redacted>";
-  return looksSecret(item) ? "<redacted>" : item;
-});
-const secretArgs = (value: unknown): boolean => Array.isArray(value) && sanitizeArgs(value).some((item, index) => item !== value[index]);
-const sanitizeUrl = (value: string): string => {
-  const url = new URL(value);
-  url.username = "";
-  url.password = "";
-  const entries = [...url.searchParams.entries()];
-  url.search = "";
-  for (const [name, entry] of entries) url.searchParams.append(name, secretKey.test(name) || looksSecret(entry) ? "redacted" : entry);
-  return url.toString();
-};
-const manifestHasInlineCredentials = (value: unknown): boolean => {
-  if (Array.isArray(value)) return value.some(manifestHasInlineCredentials);
-  if (!value || typeof value !== "object") return false;
-  return Object.entries(value as Record<string, unknown>).some(([key, child]) =>
-    ((key === "headers" || key === "env") && child && typeof child === "object" && !Array.isArray(child) && Object.entries(child as Record<string, unknown>).some(([name, entry]) => (secretKey.test(name) && entry !== "<redacted>") || looksSecret(entry))) ||
-    (key === "args" && secretArgs(child)) || (urlField(key) && secretUrl(child)) || manifestHasInlineCredentials(child));
-}
-const sanitizeManifestForClient = <T>(value: T): T => {
-  if (Array.isArray(value)) return value.map(sanitizeManifestForClient) as T;
-  if (!value || typeof value !== "object") return value;
-  const out: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if (urlField(key) && secretUrl(child)) {
-      try { out[key] = sanitizeUrl(String(child)); }
-      catch { out[key] = String(child); }
-    }
-    else if (key === "args" && secretArgs(child)) out[key] = sanitizeArgs(child as unknown[]);
-    else if ((key === "headers" || key === "env") && child && typeof child === "object" && !Array.isArray(child)) {
-      out[key] = Object.fromEntries(Object.entries(child as Record<string, unknown>).map(([name, entry]) => [name, secretKey.test(name) || looksSecret(entry) ? "<redacted>" : entry]));
-    } else out[key] = sanitizeManifestForClient(child);
-  }
-  return out as T;
-};
-const restoreArgs = (next: unknown[], previous: unknown): unknown[] => {
-  const old = Array.isArray(previous) ? previous : [];
-  const sanitizedOld = sanitizeArgs(old);
-  return next.map((value, index) => {
-    if (typeof value !== "string") return value;
-    const eq = value.indexOf("="); const flag = eq < 0 ? value : value.slice(0, eq);
-    const oldValue = old[index];
-    if (eq >= 0 && value.slice(eq + 1) === "<redacted>") {
-      if (oldValue === undefined || typeof oldValue !== "string" || !oldValue.startsWith(`${flag}=`) || !credentialFlag.test(flag)) throw new Error("Redacted argument context changed");
-      return oldValue;
-    }
-    if (value === "<redacted>") {
-      if (index > 0 && isSplitCredentialFlag(next[index - 1]) && old[index - 1] === next[index - 1] && typeof oldValue === "string") return oldValue;
-      if (!(index > 0 && isSplitCredentialFlag(old[index - 1])) && typeof oldValue === "string" && looksSecret(oldValue) && sanitizedOld[index] === "<redacted>") return oldValue;
-      throw new Error("Redacted argument context changed");
-    }
-    if (looksSecret(value) || (isSplitCredentialFlag(value) && next[index + 1] !== undefined && next[index + 1] !== "<redacted>") || (credentialFlag.test(flag) && eq >= 0)) throw new Error("Inline credentials are not accepted; use credential references");
-    return value;
-  });
-};
-const restoreUrl = (value: string, previous: unknown): string => {
-  let url: URL;
-  try { url = new URL(value); } catch { return value; }
-  let old: URL | undefined;
-  if (typeof previous === "string") { try { old = new URL(previous); } catch { return value; } }
-  if (old && (url.origin !== old.origin || url.pathname !== old.pathname)) return value;
-  const queues = new Map<string, { value: string; redacted: boolean }[]>();
-  if (old) {
-    for (const [key, item] of old.searchParams.entries()) {
-      const queue = queues.get(key) ?? [];
-      queue.push({ value: item, redacted: secretKey.test(key) || looksSecret(item) });
-      queues.set(key, queue);
-    }
-  }
-  const entries = [...url.searchParams.entries()];
-  url.search = "";
-  for (const [key, item] of entries) {
-    const prior = queues.get(key)?.shift();
-    if (item !== "redacted" && (secretKey.test(key) || looksSecret(item))) throw new Error("Inline credentials are not accepted; use credential references");
-    if (item === "redacted" && prior?.redacted) { url.searchParams.append(key, prior.value); continue; }
-    if (item === "redacted" && (secretKey.test(key) || looksSecret(item))) throw new Error("Redacted argument context changed");
-    url.searchParams.append(key, item);
-  }
-  return url.toString();
-};
-const preserveRedacted = (next: unknown, previous: unknown): unknown => {
-  if (Array.isArray(next)) return next.map((item, index) => preserveRedacted(item, Array.isArray(previous) ? previous[index] : undefined));
-  if (!next || typeof next !== "object") return next;
-  const result: Record<string, unknown> = {};
-  const prior = previous && typeof previous === "object" && !Array.isArray(previous) ? previous as Record<string, unknown> : {};
-  for (const [field, raw] of Object.entries(next as Record<string, unknown>)) {
-    if (urlField(field) && raw !== "<redacted>" && secretUrl(raw)) throw new Error("Inline credentials are not accepted; use credential references");
-    if (urlField(field) && typeof raw === "string" && raw !== "<redacted>") { result[field] = restoreUrl(raw, prior[field]); continue; }
-    if (urlField(field) && raw !== "<redacted>" && secretUrl(raw)) throw new Error("Inline credentials are not accepted; use credential references");
-    if ((urlField(field) && raw === "<redacted>") || (field === "args" && Array.isArray(raw))) {
-      const old = prior[field];
-      if (urlField(field) && raw === "<redacted>" && old !== undefined) result[field] = old;
-      else if (field === "args" && Array.isArray(raw)) result[field] = restoreArgs(raw, old);
-      else result[field] = raw;
-    } else if ((field === "headers" || field === "env") && raw && typeof raw === "object" && !Array.isArray(raw)) {
-      const old = prior[field] && typeof prior[field] === "object" ? prior[field] as Record<string, unknown> : {};
-      const values: Record<string, unknown> = {};
-      for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-        if (value === "<redacted>" && Object.prototype.hasOwnProperty.call(old, key)) values[key] = old[key];
-        else if (secretKey.test(key) || looksSecret(value)) throw new Error("Inline credentials are not accepted; use header_refs, env_refs, or bearer_env");
-        else values[key] = value;
-      }
-      result[field] = values;
-    } else result[field] = preserveRedacted(raw, prior[field]);
-  }
-  return result;
-};
 const scopePath = (store: string, scope: string) => path.join(store, scope === "shared" ? "shared" : `machines/${scope.slice(8)}`);
 const readJson = async (file: string, fallback: unknown = {}) => { try { return JSON.parse(await fs.readFile(file, "utf8")) as unknown; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return fallback; throw e; } };
 // Keep the label beside the manifest so older clients can read the same scope.
@@ -271,6 +144,14 @@ const recoverPendingUiTransactionsUnlocked = async (stateDir: string, storeRoot:
     const journalPath = path.join(txRoot, name); await txGuard.assertContained(journalPath);
     const tx = decodeUiTransaction(JSON.parse(await fs.readFile(journalPath, "utf8")));
     await storeGuard.assertContained(tx.treePath); await storeGuard.assertContained(tx.manifestPath);
+    try {
+      if (tx.manifest?.kind === "file") decodeUiManifest(JSON.parse(Buffer.from(tx.manifest.bytes, "base64").toString("utf8")) as unknown);
+    } catch {
+      // A journal from an older version can hold a manifest with removed MCP
+      // data. Restoring it would undo the upgrade cleanup, so discard it.
+      await fs.rm(journalPath, { force: true });
+      continue;
+    }
     await rollbackUiTransaction(journalPath, tx);
   }
 };
@@ -347,7 +228,6 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     const uiRestartRequired = overview.machineId !== machineId || (configuredPath !== undefined && path.resolve(configuredPath) !== path.resolve(options.storeRoot));
     return { role: "local", configurable: true, ...overview, uiRestartRequired };
   };
-  const oauthFlows = new Map<string, { flow: Promise<unknown>; controller: AbortController }>();
   const eventListeners = new Set<(event: unknown) => void>();
   const broadcast = async () => {
     const event = { type: "store_updated", revision: await computeStoreRevision(options.storeRoot) };
@@ -393,16 +273,6 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
     const supplied = request.headers.get("x-csrf-token") ?? "";
     const a = Buffer.from(supplied); const b = Buffer.from(session.csrf);
     return a.length === b.length && timingSafeEqual(a, b);
-  };
-  const vaultPath = path.join(options.storeRoot, "vault", "vault.enc.json");
-  const keychain = makeLiveKeychain({ configDir: path.join(options.stateDir, "keychain") });
-  const getVault = async (): Promise<{ api: VaultApi; revision: string; unlocked: boolean } | null> => {
-    let key: string | undefined;
-    try { key = await keychain.getVaultKey(); } catch { return null; }
-    if (!key) return null;
-    await (await containRoot(options.storeRoot)).assertContained(vaultPath);
-    try { await fs.access(vaultPath); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return { api: options.vault ?? makeVaultService(vaultPath, key), revision: "empty", unlocked: true }; throw e; }
-    return { api: options.vault ?? makeVaultService(vaultPath, key), revision: hash(await fs.readFile(vaultPath)), unlocked: true };
   };
   const getContext = async (discoverWhenUnsaved = false): Promise<EngineContext> => {
     const machineConfigPath = path.join(options.stateDir, "machine.json");
@@ -537,28 +407,31 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const { findings: diagnostics } = await runDoctor(context).catch(() => ({ findings: [] }));
       const targets = context.targets ?? await listAdoptionTargets(context);
       return withWriteLock(async () => {
-      const [scope, rev, vault] = await Promise.all([resolveScope(options.storeRoot, machineId), revision(), getVault()]);
-      const sharedManifest = await readJson(path.join(options.storeRoot, "shared", "config.json")) as ScopeManifest;
+      const [scope, rev] = await Promise.all([resolveScope(options.storeRoot, machineId), revision()]);
+      const sharedManifest = decodeUiManifest(await readJson(path.join(options.storeRoot, "shared", "config.json")));
       const peers = options.mode === "hub" ? options.hub?.listPeers?.() ?? [] : [];
       const peerIds = peers.map(peer => peer.machine_id);
       const folderScopes = options.mode === "hub" ? [] : await folderMachineScopes(options.storeRoot, machineId);
       const machineManifests: Record<string, ScopeManifest> = Object.fromEntries(folderScopes.map(({ id, manifest }) => [id, manifest]));
-      const effective: Record<string, { skills: Record<string, { enabled: boolean; targets: readonly never[] }>; mcps: Record<string, { enabled: boolean; targets: readonly never[] }> }> = {};
+      type EffectiveSkills = Record<string, { enabled: boolean; targets: readonly AdapterId[] }>;
+      const effectiveSkills = (skills: Readonly<Record<string, { enabled: boolean; config: { targets?: readonly AdapterId[] } }>>): EffectiveSkills =>
+        Object.fromEntries(Object.entries(skills).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }]));
+      const effective: Record<string, { skills: EffectiveSkills }> = {};
       for (const peerId of peerIds) {
         if (!ID_PATTERN.test(peerId)) continue;
         const peerScope = await resolveScope(options.storeRoot, peerId);
         machineManifests[peerId] = decodeUiManifest(await readJson(path.join(options.storeRoot, "machines", peerId, "config.json")));
-        effective[peerId] = { skills: Object.fromEntries(Object.entries(peerScope.skills).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }>, mcps: Object.fromEntries(Object.entries(peerScope.mcps).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }> };
+        effective[peerId] = { skills: effectiveSkills(peerScope.skills) };
       }
-      if (options.mode !== "hub" || peerIds.length === 0) effective[machineId] = { skills: Object.fromEntries(Object.entries(scope.skills).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }>, mcps: Object.fromEntries(Object.entries(scope.mcps).map(([id, value]) => [id, { enabled: value.enabled, targets: value.config.targets ?? [] }])) as Record<string, { enabled: boolean; targets: readonly never[] }> };
+      if (options.mode !== "hub" || peerIds.length === 0) effective[machineId] = { skills: effectiveSkills(scope.skills) };
       const machines = options.mode === "hub" ? peers.filter(peer => peer.revoked_at === null).map(peer => ({ id: peer.machine_id, name: normalizeMachineDisplayName(peer.label) ?? peer.machine_id, kind: "peer" as const, online: peer.online === 1, drifted: Boolean(peer.drift_summary_json), ...(peer.last_seen_at ? { lastSeen: peer.last_seen_at } : {}) })) : folderScopes.map(({ id, name }) => ({ id, name, kind: id === machineId ? "local" as const : "scope" as const, online: id === machineId, drifted: false }));
       const localMachine = options.mode === "hub" ? peerIds[0] ?? machineId : machineId;
       const adoptionManifest = Object.hasOwn(machineManifests, machineId)
         ? machineManifests[machineId]!
-        : await readJson(path.join(options.storeRoot, "machines", machineId, "config.json")) as ScopeManifest;
+        : decodeUiManifest(await readJson(path.join(options.storeRoot, "machines", machineId, "config.json")));
       const onboardingNeeded = [sharedManifest, adoptionManifest, ...Object.values(machineManifests)].every(manifest =>
-        Object.keys(manifest.skills ?? {}).length === 0 && Object.keys(manifest.mcps ?? {}).length === 0);
-      return json({ mode: options.mode === "hub" ? "hub" : "folder", localMachine, targetMachineId: machineId, revision: rev, vaultRevision: vault?.revision ?? "empty", vaultUnlocked: Boolean(vault), machines, scopes: { shared: sanitizeManifestForClient(sharedManifest), machines: sanitizeManifestForClient(machineManifests) }, effective, targets: Object.fromEntries(targets.map(t => [t.id, t])), doctorSummary: { errors: diagnostics.filter(x => x.level === "error").length, warnings: diagnostics.filter(x => x.level === "warning").length }, onboardingNeeded, onboardingWorkspace: hash(JSON.stringify([path.resolve(options.storeRoot), options.mode, machineId])), adoptionMachine: machineId });
+        Object.keys(manifest.skills ?? {}).length === 0);
+      return json({ mode: options.mode === "hub" ? "hub" : "folder", localMachine, targetMachineId: machineId, revision: rev, machines, scopes: { shared: sharedManifest, machines: machineManifests }, effective, targets: Object.fromEntries(targets.map(t => [t.id, t])), doctorSummary: { errors: diagnostics.filter(x => x.level === "error").length, warnings: diagnostics.filter(x => x.level === "warning").length }, onboardingNeeded, onboardingWorkspace: hash(JSON.stringify([path.resolve(options.storeRoot), options.mode, machineId])), adoptionMachine: machineId });
       });
     }
     if (pathname === "/api/effective" && request.method === "GET") {
@@ -567,7 +440,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       const effectiveMachine = requestedMachine ?? machineId;
       return withWriteLock(async () => {
         const scope = await resolveScope(options.storeRoot, effectiveMachine);
-        return json(sanitizeManifestForClient({ machineId: effectiveMachine, skills: scope.skills, mcps: scope.mcps }));
+        return json({ machineId: effectiveMachine, skills: scope.skills });
       });
     }
     if (pathname === "/api/targets/refresh" && request.method === "POST") {
@@ -644,7 +517,7 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       if (request.method === "PUT") {
         const body = await request.json() as { manifest?: unknown; expectedRevision?: string };
         if (!body.manifest || typeof body.manifest !== "object") return json({ code: "invalid_manifest", message: "Invalid manifest" }, 400);
-        const target = path.join(scopePath(options.storeRoot, scope), "config.json"); const write = await conditionalWrite(body.expectedRevision, async () => { await (await containRoot(options.storeRoot)).assertContained(target); const prior = decodeUiManifest(await readJson(target)); const restored = preserveRedacted(body.manifest, prior); const manifest = decodeUiManifest(restored); await atomicWriteFile(target, canonicalJsonString(manifest)); return revision(); });
+        const target = path.join(scopePath(options.storeRoot, scope), "config.json"); const write = await conditionalWrite(body.expectedRevision, async () => { await (await containRoot(options.storeRoot)).assertContained(target); const manifest = decodeUiManifest(body.manifest); await atomicWriteFile(target, canonicalJsonString(manifest)); return revision(); });
         if (write.conflict) return json({ code: "revision_conflict", revision: write.conflict }, 409);
         await broadcast(); return json({ revision: write.value });
       }
@@ -695,11 +568,11 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       });
       if (write.conflict) return json({ code: "revision_conflict", revision: write.conflict }, 409); await broadcast(); return json({ revision: write.value });
     }
-    const reset = /^\/api\/scopes\/([^/]+)\/(skills|mcps)\/([^/]+)\/reset$/.exec(pathname);
+    const reset = /^\/api\/scopes\/([^/]+)\/(skills)\/([^/]+)\/reset$/.exec(pathname);
     if (reset && request.method === "PUT") {
       const scope = decodeURIComponent(reset[1]!); const kind = reset[2]!; const id = decodeURIComponent(reset[3]!); if (!validScope(scope) || !ID_PATTERN.test(id)) return json({ message: "Invalid scope or item id" }, 400);
       const body = await request.json() as { expectedRevision?: string }; const file = path.join(scopePath(options.storeRoot, scope), "config.json");
-      const write = await conditionalWrite(body.expectedRevision, async () => { const manifest = decodeUiManifest(await readJson(file)); const items = { ...(manifest[kind as "skills" | "mcps"] ?? {}) }; delete items[id]; const next = { ...manifest, [kind]: items }; await (await containRoot(options.storeRoot)).assertContained(file); await atomicWriteFile(file, canonicalJsonString(decodeUiManifest(next))); return revision(); });
+      const write = await conditionalWrite(body.expectedRevision, async () => { const manifest = decodeUiManifest(await readJson(file)); const items = { ...(manifest[kind as "skills"] ?? {}) }; delete items[id]; const next = { ...manifest, [kind]: items }; await (await containRoot(options.storeRoot)).assertContained(file); await atomicWriteFile(file, canonicalJsonString(decodeUiManifest(next))); return revision(); });
       if (write.conflict) return json({ code: "revision_conflict", revision: write.conflict }, 409); await broadcast(); return json({ revision: write.value });
     }
     if (pathname === "/api/skills/import-folder" && request.method === "POST") {
@@ -750,26 +623,13 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
       await withWriteLock(async () => {});
       const temp = path.join(options.stateDir, `export-${randomBytes(8).toString("hex")}.json`); await (await containRoot(options.stateDir)).assertContained(temp);
       try {
-        await exportBundle(options.storeRoot, temp, { includeMachines: url.searchParams.get("includeMachines") !== "false" }); const document = JSON.parse(await fs.readFile(temp, "utf8")) as { version: 1; files: { path: string; data: string; sha256: string }[]; integrity: string };
-        for (const file of document.files ?? []) if (/^(?:shared|machines\/[^/]+)\/config\.json$/.test(file.path)) {
-          const manifest = JSON.parse(Buffer.from(file.data, "base64").toString("utf8"));
-          file.data = Buffer.from(canonicalJsonString(sanitizeManifestForClient(manifest))).toString("base64");
-          file.sha256 = sha256Hex(Buffer.from(file.data, "base64"));
-        }
-        document.integrity = sha256Hex(canonicalJsonString({ version: 1, files: document.files }));
-        await atomicWriteFile(temp, JSON.stringify(document));
+        await exportBundle(options.storeRoot, temp, { includeMachines: url.searchParams.get("includeMachines") !== "false" });
         const bytes = await fs.readFile(temp); return new Response(bytes, { headers: { "content-type": "application/json", "content-disposition": "attachment; filename=trousse-bundle.json" } });
       } finally { await fs.rm(temp, { force: true }); }
     }
     if (pathname === "/api/bundle/import" && request.method === "POST") {
       const body = await request.json() as { bundle?: unknown; overwrite?: boolean }; const file = path.join(options.stateDir, `import-${randomBytes(8).toString("hex")}.json`); await (await containRoot(options.stateDir)).assertContained(file); await fs.mkdir(options.stateDir, { recursive: true }); await atomicWriteFile(file, JSON.stringify(body.bundle ?? body), 0o600);
       try {
-        const bundle = body.bundle ?? body;
-        const files = bundle && typeof bundle === "object" && Array.isArray((bundle as { files?: unknown }).files) ? (bundle as { files: { path?: string; data?: string }[] }).files : [];
-        for (const entry of files) if (typeof entry.path === "string" && /^(?:shared|machines\/[^/]+)\/config\.json$/.test(entry.path) && typeof entry.data === "string") {
-          let manifest: unknown; try { manifest = JSON.parse(Buffer.from(entry.data, "base64").toString("utf8")); } catch { continue; }
-          if (manifestHasInlineCredentials(manifest)) return json({ code: "inline_credentials", message: "Bundle contains inline credentials; replace them with credential references" }, 400);
-        }
         const result = await withWriteLock(() => importBundle(options.storeRoot, file, { overwrite: body.overwrite === true })); await broadcast(); return json(result);
       } finally { await fs.rm(file, { force: true }); }
     }
@@ -875,145 +735,46 @@ export const createUiHandler = (options: UiServerOptions): ((request: Request) =
         const source = target.adapter === "grok" ? { name: ADAPTER_REGISTRY.grok.displayName, targetId: target.id } : { name: target.id };
         return { id: target.adapter ?? target.id, ...source, ...(foundPath ? { path: foundPath } : {}), available: hasConfig || hasSkills };
       });
-      const skills: { id: string; name: string; harness: import("@trousse/core").AdapterId; targetId: string; path: string; adopted: boolean }[] = [];
-      const mcps: { id: string; name: string; harness: import("@trousse/core").AdapterId; targetId: string; path: string; adopted: boolean }[] = [];
-      for (const { target, hasConfig, hasSkills } of targetStates) {
+      const skills: { id: string; name: string; harness: AdapterId; targetId: string; path: string; adopted: boolean }[] = [];
+      for (const { target, hasSkills } of targetStates) {
         const adapterId = target.adapter ?? target.id as keyof typeof ADAPTER_REGISTRY; const adapter = ADAPTER_REGISTRY[adapterId]; if (!adapter) continue;
-        if (hasConfig) {
-          let document; try { document = await adapter.readDocument(target.config); } catch { document = undefined; }
-          for (const entry of document?.readEntries() ?? []) {
-            if (isProviderDefaultMcp(adapter.id, entry, target.id)) continue;
-            const adopted = Boolean(scope.mcps[entry.id]);
-            if (!adopted && (!ID_PATTERN.test(entry.id) || isTrousseManagedNative(entry.value, context.trousseExecutable) || adapter.decodeMcp(entry.id, entry.value) === null)) continue;
-            mcps.push({ id: entry.id, name: entry.id, harness: adapter.id, targetId: target.id, path: target.config, adopted });
-          }
-        }
         if (hasSkills) {
           let dirs: string[] = []; try { dirs = await fs.readdir(target.skills); } catch {}
           for (const id of dirs) { if (!ID_PATTERN.test(id)) continue; const skillFile = path.join(target.skills, id, "SKILL.md"); try { const md = await fs.readFile(skillFile, "utf8"); const frontmatter = validateSkillFrontmatter(md, skillFile); skills.push({ id, name: String(frontmatter.name), harness: adapter.id, targetId: target.id, path: skillFile, adopted: Boolean(scope.skills[id]) }); } catch {} }
         }
       }
-      return json({ harnesses, skills, mcps });
+      return json({ harnesses, skills });
     }
     if (pathname === "/api/adopt" && request.method === "POST") {
-      const body = await request.json() as { items?: readonly { id: string; kind: "skill" | "mcp"; harness: string; targetId?: string; scope: string }[] };
+      const body = await request.json() as { items?: readonly { id: string; kind: "skill"; harness: string; targetId?: string; scope: string }[] };
       const items = body.items ?? [];
       if (!Array.isArray(items)) return json({ message: "Invalid adoption item" }, 400);
-      const groups = new Map<string, { scope: "shared" | "machine"; targetId: string; kind: "skill" | "mcp"; ids: string[] }>();
+      const groups = new Map<string, { scope: "shared" | "machine"; targetId: string; ids: string[] }>();
       for (const item of items) {
         if (typeof item?.id !== "string" || !ID_PATTERN.test(item.id) ||
             (item.scope !== "shared" && item.scope !== `machine:${machineId}`) ||
-            (item.kind !== "skill" && item.kind !== "mcp")) return json({ message: "Invalid adoption item" }, 400);
+            item.kind !== "skill") return json({ message: "Invalid adoption item" }, 400);
         const targetId = item.targetId === undefined ? item.harness : item.targetId;
         if (typeof targetId !== "string" || !TARGET_ID_PATTERN.test(targetId)) return json({ message: "Invalid adoption item" }, 400);
         const scope = item.scope === "shared" ? "shared" : "machine";
-        const key = `${scope}\0${targetId}\0${item.kind}`;
+        const key = `${scope}\0${targetId}`;
         const group = groups.get(key);
         if (group) group.ids.push(item.id);
-        else groups.set(key, { scope, targetId, kind: item.kind, ids: [item.id] });
+        else groups.set(key, { scope, targetId, ids: [item.id] });
       }
       if (groups.size === 0) return json({ adopted: [], skipped: [] });
-      try {
-        const result = await withWriteLock(async () => adoptItemsWithStateLockHeld(await getContext(), {
-          discoverSources: true,
-          groups: [...groups.values()].map(group => ({ ids: group.ids, scope: group.scope, targets: [group.targetId], kind: group.kind })),
-          validateManifest: manifest => { if (manifestHasInlineCredentials(manifest)) throw new AdoptionInlineCredentialsError("inline credentials"); },
-        }), true);
-        await broadcast(); return json(result);
-      } catch (error) {
-        if (error instanceof AdoptionInlineCredentialsError) return json({ code: "inline_credentials", message: "Adoption contains inline credentials; use credential references" }, 400);
-        throw error;
-      }
+      const result = await withWriteLock(async () => adoptItemsWithStateLockHeld(await getContext(), {
+        discoverSources: true,
+        groups: [...groups.values()].map(group => ({ ids: group.ids, scope: group.scope, targets: [group.targetId] })),
+      }), true);
+      await broadcast(); return json(result);
     }
     if (pathname === "/api/doctor" && request.method === "GET") {
       const requestedMachine = url.searchParams.get("machineId") ?? undefined;
       const selectionError = machineSelectionError(requestedMachine); if (selectionError) return selectionError;
       if (requestedMachine && isPeerMachine(requestedMachine)) { let rpc: unknown; try { rpc = await options.hub!.invokePeerRpc(requestedMachine, "doctor"); } catch (error) { return peerFailure(error); } const envelope = peerResult(rpc); if (!envelope.ok) return peerRejected(envelope.error); if (!isValidPeerRpcResult("doctor", envelope.result)) return json({ code: "invalid_peer_response", message: "Peer returned an invalid doctor result" }, 502); const result = envelope.result as { findings: readonly { level: string; message: string }[] }; return json({ diagnostics: result.findings.map(item => ({ severity: item.level, message: item.message })) }); }
-      const [result, proxy] = await Promise.all([getContext().then(context => runDoctor(context)), localDaemonStatus(options.stateDir)]);
-      return json({ diagnostics: result.findings.map(x => ({ severity: x.level, message: x.message })), proxy: { running: proxy.running, port: proxy.port } });
-    }
-    if (pathname === "/api/verify" && request.method === "POST") {
-      const body = await request.json().catch(() => ({})) as { machineId?: string };
-      const selectionError = machineSelectionError(body.machineId); if (selectionError) return selectionError;
-      if (options.mode === "hub") return json({ code: "local_verify_only", message: "Run native verification from the local workbench on the target machine." }, 403);
-      const results = await runVerify(await getContext()); const checked = results.filter(x => x.status !== "skipped").length; const diagnostics = results.map(x => ({ severity: x.status === "failed" ? "error" : "notice", message: `${x.targetId}: ${x.message}` })); return json({ ok: results.every(x => x.status !== "failed"), checked, diagnostics, results });
-    }
-    if (pathname === "/api/vault/status" && request.method === "GET") {
-      const [vault, scope] = await Promise.all([getVault(), resolveScope(options.storeRoot, options.localMachine ?? machineId)]);
-      const sharedScope = options.mode === "hub" ? await resolveScope(options.storeRoot, "shared") : scope;
-      const allScopes = options.mode === "hub" ? [scope, sharedScope, ...await Promise.all((options.hub?.listPeers?.() ?? []).map(peer => resolveScope(options.storeRoot, peer.machine_id)))] : [scope];
-      const configured = [...new Map(allScopes.flatMap(machineScope => Object.entries(machineScope.mcps).flatMap(([mcpId, item]) => {
-        const rows: { mcpId: string; mode: "oauth"; config: McpConfig }[] = [];
-        if (item.config.url && item.config.oauth && item.config.transport !== "stdio") rows.push({ mcpId, mode: "oauth", config: item.config });
-        for (const adapterId of ADAPTER_IDS) {
-          const spec = item.specs[adapterId];
-          if (!spec?.url || !spec.oauth || spec.transport === "stdio") continue;
-          const key = oauthTokenId(mcpId, adapterId, spec, item.config);
-          if (key !== mcpId) rows.push({ mcpId: key, mode: "oauth", config: spec });
-        }
-        return rows;
-      }).map(row => [row.mcpId, row] as const))).values()];
-      if (!vault) return json({ unlocked: false, revision: "empty", secrets: [], oauth: configured.map(({ mcpId, mode }) => ({ mcpId, connected: false, mode })) });
-      const secrets = vault.revision === "empty" ? [] : await Effect.runPromise(vault.api.listSecretNames());
-      const oauth = await Promise.all(configured.map(async ({ mcpId, mode }) => {
-        const token = vault.revision === "empty" ? undefined : await Effect.runPromise(vault.api.getOAuthToken(mcpId));
-        return { mcpId, mode, connected: Boolean(token), ...(token?.expiresAt ? { expiresAt: token.expiresAt } : {}) };
-      }));
-      return json({ unlocked: true, revision: vault.revision, secrets: secrets.map(name => ({ name })), oauth });
-    }
-    if (pathname === "/api/vault/secrets" && request.method === "POST") {
-      const body = await request.json() as { name?: string; value?: string }; if (!body.name || !/^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(body.name) || typeof body.value !== "string") return json({ message: "Invalid secret" }, 400);
-      await (await containRoot(options.storeRoot)).assertContained(vaultPath); const key = await ensureVaultKey(keychain); const vault = options.vault ?? makeVaultService(vaultPath, key); await withWriteLock(() => Effect.runPromise(vault.setSecret(body.name!, body.value!))); await broadcast(); return json({ name: body.name });
-    }
-    const deleteSecret = /^\/api\/vault\/secrets\/([^/]+)$/.exec(pathname);
-    if (deleteSecret && request.method === "DELETE") {
-      const name = decodeURIComponent(deleteSecret[1]!); if (!/^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(name)) return json({ message: "Invalid secret name" }, 400); const vault = await getVault(); if (!vault) return json({ code: "vault_locked", message: "Vault is locked" }, 409); await withWriteLock(() => Effect.runPromise(vault.api.deleteSecret(name))); await broadcast(); return json({ ok: true });
-    }
-    const authMcp = /^\/api\/auth\/mcp\/([^/]+)$/.exec(pathname);
-    if (authMcp && request.method === "POST") {
-      const rawId = decodeURIComponent(authMcp[1]!);
-      const splitAt = rawId.indexOf(":");
-      const id = splitAt < 0 ? rawId : rawId.slice(0, splitAt);
-      const adapterFromPath = splitAt < 0 ? undefined : rawId.slice(splitAt + 1);
-      if (!ID_PATTERN.test(id) || (adapterFromPath !== undefined && !(ADAPTER_IDS as readonly string[]).includes(adapterFromPath))) return json({ message: "Invalid MCP id" }, 400);
-      const authBody = await request.json().catch(() => ({})) as { machineId?: unknown; adapter?: unknown };
-      const bodyAdapter = typeof authBody.adapter === "string" ? authBody.adapter : undefined;
-      if (bodyAdapter && !(ADAPTER_IDS as readonly string[]).includes(bodyAdapter)) return json({ message: "Invalid adapter id" }, 400);
-      const adapterId = adapterFromPath ?? bodyAdapter;
-      const localMachine = options.localMachine ?? machineId;
-      const peers = options.hub?.listPeers?.() ?? [];
-      const selected = typeof authBody.machineId === "string" ? authBody.machineId : undefined;
-      if (selected && (!ID_PATTERN.test(selected) || (selected !== localMachine && !peers.some(peer => peer.machine_id === selected)))) return json({ message: "Invalid machine id" }, 400);
-      const preferredMachine = selected ?? localMachine;
-      const pickOauth = (scope: Awaited<ReturnType<typeof resolveScope>>) => {
-        const item = scope.mcps[id];
-        if (!item) return undefined;
-        const spec = adapterId ? item.specs[adapterId as AdapterId] ?? item.config : item.config;
-        if (!spec?.url || !spec.oauth || spec.transport === "stdio") return undefined;
-        return { spec, base: item.config };
-      };
-      const preferredScope = await resolveScope(options.storeRoot, preferredMachine);
-      let chosen = pickOauth(preferredScope);
-      if (!chosen) {
-        for (const peer of peers) { if (peer.machine_id === preferredMachine) continue; chosen = pickOauth(await resolveScope(options.storeRoot, peer.machine_id)); if (chosen) break; }
-      }
-      if (!chosen) return json({ mode: "native-fallback", instructions: "Configure native MCP authentication." });
-      const mcp = chosen.spec;
-      if (options.mode === "hub" && !["localhost", "127.0.0.1", "[::1]"].includes(new URL(options.publicOrigin ?? request.url).hostname)) return json({ mode: "native-fallback", instructions: `Run \`trousse auth ${id} --machine ${typeof authBody.machineId === "string" ? authBody.machineId : machineId}\` on a local machine (or connect via localhost) so the OAuth redirect can reach the local loopback callback.` });
-      await (await containRoot(options.storeRoot)).assertContained(vaultPath); const key = await ensureVaultKey(keychain); const vault = options.vault ?? makeVaultService(vaultPath, key);
-      const resourceUrl = mcp.oauth!.resource ?? mcp.url!;
-      const tokenId = oauthTokenId(id, adapterId, mcp, chosen.base);
-      oauthFlows.get(tokenId)?.controller.abort();
-      if (oauthFlows.size >= 8) { const oldest = oauthFlows.keys().next().value; if (oldest) oauthFlows.get(oldest)?.controller.abort(); }
-      let resolveUrl!: (value: string) => void; const urlReady = new Promise<string>((resolve) => { resolveUrl = resolve; });
-      const controller = new AbortController();
-      const lockedVault: VaultApi = { ...vault, setOAuthToken: (mcpId, token) => Effect.tryPromise({ try: () => withWriteLock(async () => { await Effect.runPromise(vault.setOAuthToken(mcpId, token)); if (options.hub) { await options.hub.broadcastStoreUpdated(); await options.hub.broadcastVaultUpdated?.(); } else await broadcast(); }), catch: () => new VaultLockedError({ message: "Vault operation failed" }) }) };
-      const flow = authorizeOAuth(tokenId, resourceUrl, lockedVault, { signal: controller.signal, openAuthorizationUrl: async url => { resolveUrl(url); } });
-      const record = { flow, controller }; oauthFlows.set(tokenId, record);
-      void flow.then(() => { if (oauthFlows.get(tokenId) === record) oauthFlows.delete(tokenId); }, () => { if (oauthFlows.get(tokenId) === record) oauthFlows.delete(tokenId); });
-      const outcome = await Promise.race([urlReady.then(url => ({ kind: "url" as const, url })), flow.then(result => ({ kind: "done" as const, result }))]);
-      if (outcome.kind === "url") return json({ mode: "oauth", url: outcome.url });
-      return json("status" in outcome.result ? { mode: "native-fallback", instructions: outcome.result.hints.join(" ") } : { mode: "native-fallback", instructions: "OAuth flow did not start" });
+      const result = await getContext().then(context => runDoctor(context));
+      return json({ diagnostics: result.findings.map(x => ({ severity: x.level, message: x.message })) });
     }
     return json({ code: "not_found", message: "Not found" }, 404);
   };

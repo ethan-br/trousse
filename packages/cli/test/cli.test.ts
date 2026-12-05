@@ -152,29 +152,6 @@ test("CLI config-only remap retains the configured skills path", async () => {
 });
 
 
-test("CLI verify exits nonzero when a native check fails", async () => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-verify-"));
-  try {
-    const state = path.join(directory, "state");
-    const config = path.join(directory, "codex", "config.toml");
-    const binDir = path.join(directory, "bin");
-    await fs.mkdir(state, { recursive: true });
-    await fs.mkdir(binDir, { recursive: true });
-    const executable = path.join(binDir, process.platform === "win32" ? "codex.exe" : "codex");
-    await fs.copyFile(process.execPath, executable);
-    if (process.platform !== "win32") await fs.chmod(executable, 0o755);
-    await fs.writeFile(path.join(state, "machine.json"), JSON.stringify({
-      machine: "m1", sync: { mode: "folder", storePath: path.join(directory, "store") },
-      targets: { codex: { adapter: "codex", config, skills: path.join(directory, "skills") } },
-    }));
-    const result = await runCli(["--state-dir", state, "--json", "verify"], { PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}` });
-    expect(result.code).toBe(1);
-    expect(JSON.parse(result.stdout)[0]).toHaveProperty("status", "failed");
-  } finally {
-    await fs.rm(directory, { recursive: true, force: true });
-  }
-});
-
 test("CLI prints the package version and treats -h as help", async () => {
   for (const flag of ["--version", "-v", "-V"]) {
     const result = await runCli([flag]);
@@ -191,12 +168,12 @@ test("CLI prints the package version and treats -h as help", async () => {
   expect(disabled.code).toBe(0);
   expect(disabled.stdout).toContain("Commands:");
   expect(disabled.stdout.split(/\r?\n/)).not.toContain(cliPackage.version);
-  const execHelp = await runCli(["exec", "--help"]);
-  expect(execHelp.code).toBe(0);
-  expect(execHelp.stdout).toContain("exec MCP");
-  const execShortHelp = await runCli(["exec", "-h"]);
-  expect(execShortHelp.code).toBe(0);
-  expect(execShortHelp.stdout).toContain("--help");
+  const daemonHelp = await runCli(["daemon", "--help"]);
+  expect(daemonHelp.code).toBe(0);
+  expect(daemonHelp.stdout).toContain("daemon start|stop|status|install|uninstall");
+  const daemonShortHelp = await runCli(["daemon", "-h"]);
+  expect(daemonShortHelp.code).toBe(0);
+  expect(daemonShortHelp.stdout).toContain("--help");
   const invalidVersion = await runCli(["discover", "--open", "--version"]);
   expect(invalidVersion.code).toBe(2);
   expect(invalidVersion.stderr).toContain("--open");
@@ -272,7 +249,7 @@ test("init adds Grok Build after an older Cursor-only setup and CLI adoption rea
   const env = { HOME: home, USERPROFILE: home, GROK_HOME: grokHome, PATH: "", T3CODE_HOME: path.join(home, ".t3") };
   try {
     await fs.mkdir(path.join(home, ".cursor"), { recursive: true });
-    await fs.writeFile(path.join(home, ".cursor", "mcp.json"), '{"mcpServers":{"cursor_demo":{"command":"node","args":["cursor.js"]}}}\n');
+    await fs.writeFile(path.join(home, ".cursor", "mcp.json"), "{}\n");
     const firstInit = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "--json", "init"], env);
     expect(firstInit.code).toBe(0);
     expect(JSON.parse(await fs.readFile(path.join(state, "machine.json"), "utf8")).targets).toHaveProperty("cursor");
@@ -280,7 +257,7 @@ test("init adds Grok Build after an older Cursor-only setup and CLI adoption rea
     await fs.mkdir(path.join(grokHome, "skills", "grok_guide"), { recursive: true });
     await fs.writeFile(path.join(grokHome, "skills", "grok_guide", "SKILL.md"), "---\nname: grok_guide\ndescription: Grok fixture skill.\n---\n# Guide\n");
     await fs.mkdir(grokHome, { recursive: true });
-    await fs.writeFile(path.join(grokHome, "config.toml"), '[mcp_servers.grok_demo]\ncommand = "node"\nargs = ["grok.js"]\nenv = { MODE = "fixture" }\n');
+    await fs.writeFile(path.join(grokHome, "config.toml"), "model = \"fixture\"\n");
     const upgradedInit = await runCli(["--store", store, "--state-dir", state, "--config-dir", home, "--json", "init"], env);
     expect(upgradedInit.code).toBe(0);
     expect(JSON.parse(upgradedInit.stdout).targets).toBe(2);
@@ -292,13 +269,11 @@ test("init adds Grok Build after an older Cursor-only setup and CLI adoption rea
     const discovered = await runCli(["--config-dir", home, "--json", "discover"], env);
     expect((JSON.parse(discovered.stdout) as { id: string }[]).map(target => target.id).sort()).toEqual(["cursor", grokId]);
 
-    const adopted = await runCli(["--store", store, "--state-dir", state, "--json", "adopt", "cursor_demo", "grok_demo", "grok_guide"], env);
+    const adopted = await runCli(["--store", store, "--state-dir", state, "--json", "adopt", "grok_guide"], env);
     expect(adopted.code).toBe(0);
-    expect(JSON.parse(adopted.stdout).adopted).toEqual(["cursor/cursor_demo", `${grokId}/grok_demo`, `${grokId}/grok_guide`]);
+    expect(JSON.parse(adopted.stdout).adopted).toEqual([`${grokId}/grok_guide`]);
     const manifest = await fs.readFile(path.join(store, "machines", "default", "config.json"), "utf8");
-    expect(manifest).toContain('"grok_demo"');
     expect(manifest).toContain('"grok_guide"');
-    expect(adopted.stdout).not.toContain('"fixture"');
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
@@ -600,33 +575,6 @@ test("CLI init succeeds under a symlinked parent directory while rejecting inter
     await fs.symlink(realParent, path.join(badStore, "shared", "skills"));
     const rejected = await runCli(["--store", badStore, "--state-dir", path.join(aliasParent, "bad-state"), "--config-dir", aliasParent, "--json", "init"]);
     expect(rejected.code).not.toBe(0);
-  } finally {
-    await fs.rm(directory, { recursive: true, force: true });
-  }
-});
-
-test("exec uses the shell environment when the vault is missing or has no matching secret", async () => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trousse-cli-exec-env-"));
-  const cli = path.resolve("packages/cli/src/index.ts");
-  const run = async (args: readonly string[], env: NodeJS.ProcessEnv, input?: string) => {
-    const child = Bun.spawn([process.execPath, cli, ...args], { stdout: "pipe", stderr: "pipe", stdin: input === undefined ? "ignore" : new Blob([input]), env: { ...process.env, ...env } });
-    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-    return { code, stdout, stderr };
-  };
-  try {
-    const store = path.join(directory, "store");
-    const state = path.join(directory, "state");
-    expect((await run(["--store", store, "--state-dir", state, "init"], {})).code).toBe(0);
-    await fs.writeFile(path.join(store, "shared", "config.json"), JSON.stringify({ mcps: { demo: { command: process.execPath, args: ["-e", "process.stdout.write(process.env.MCP_SECRET ?? 'missing')"], env_refs: ["MCP_SECRET"] } } }));
-    const missingVault = await run(["--store", store, "--state-dir", state, "exec", "demo"], { MCP_SECRET: "from-env" });
-    expect(missingVault.code, missingVault.stderr).toBe(0);
-    expect(missingVault.stdout).toContain("from-env");
-    const seeded = await run(["--store", store, "--state-dir", state, "vault", "set", "OTHER"], {}, "other-value");
-    expect(seeded.code, seeded.stderr).toBe(0);
-    const missingKey = await run(["--store", store, "--state-dir", state, "exec", "demo"], { MCP_SECRET: "from-env-again" });
-    expect(missingKey.code, missingKey.stderr).toBe(0);
-    expect(missingKey.stdout).toContain("from-env-again");
-    expect(missingKey.stdout).not.toContain("missing");
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }

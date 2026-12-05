@@ -494,7 +494,7 @@ describe("path safety", () => {
 
 describe("store revision", () => {
   const seedStore = async (storeRoot: string): Promise<void> => {
-    await writeTextFile(path.join(storeRoot, "shared", "config.json"), '{"mcps":{}}\n');
+    await writeTextFile(path.join(storeRoot, "shared", "config.json"), '{"skills":{}}\n');
     await writeTextFile(path.join(storeRoot, "shared", "skills", "writing", "SKILL.md"), "# writing\n");
     await writeTextFile(path.join(storeRoot, "machines", "m1", "config.json"), '{"machine":"m1"}\n');
     await writeTextFile(path.join(storeRoot, "machines", "m2", "config.json"), '{"machine":"m2"}\n');
@@ -520,7 +520,7 @@ describe("store revision", () => {
       const machineOne = await computeStoreRevision(storeRoot, "m1");
       expect(globalRevision).not.toBe(machineOne);
 
-      await writeTextFile(path.join(storeRoot, "machines", "m2", "config.json"), '{"machine":"m2","proxyPort":1}\n');
+      await writeTextFile(path.join(storeRoot, "machines", "m2", "config.json"), '{"machine":"m2","note":"changed"}\n');
       expect(await computeStoreRevision(storeRoot, "m1")).toBe(machineOne);
       expect(await computeStoreRevision(storeRoot)).not.toBe(globalRevision);
 
@@ -621,7 +621,7 @@ describe("sync conflicts", () => {
       await writeTextFile(path.join(storeRoot, "shared", "notes-draft.md"), "draft\n");
       await writeTextFile(path.join(storeRoot, "shared", "skills", "writing", "SKILL.md"), "# writing\n");
       await writeTextFile(path.join(storeRoot, "shared", "skills", "writing", "SKILL-FAQ.md"), "# faq v1\n");
-      await writeTextFile(path.join(storeRoot, "machines", "m1", "config.json"), '{"mcps":{}}\n');
+      await writeTextFile(path.join(storeRoot, "machines", "m1", "config.json"), '{"skills":{}}\n');
       const before = await computeStoreRevision(storeRoot, "m1");
 
       await writeTextFile(path.join(storeRoot, "shared", "notes-DESKTOP-1A2B3C.md"), "foreign onedrive\n");

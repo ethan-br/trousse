@@ -9,7 +9,7 @@ describe("portable bundles", () => {
     await withTempDir(async (dir) => {
       const source = path.join(dir, "source");
       const destination = path.join(dir, "destination");
-      await createStore(source, { shared: { mcps: { demo: { command: "node", args: ["x"] } } }, sharedSkills: { greet: "---\nname: greet\ndescription: Greeting\n---\n" } });
+      await createStore(source, { shared: { skills: { greet: { enabled: true } } }, sharedSkills: { greet: "---\nname: greet\ndescription: Greeting\n---\n" } });
       await writeTextFile(path.join(source, "shared", "skills", "greet", "config.json"), '{"asset":true}\n');
       const bundle = path.join(dir, "backup.trousse");
       await exportBundle(source, bundle);

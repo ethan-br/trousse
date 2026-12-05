@@ -4,10 +4,9 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/pr
 import os from "node:os";
 import path from "node:path";
 import { generateServiceManifest } from "../src/service";
-import { acquireStateLock, readProxyEndpoint, runDoctor, writeProxyEndpoint } from "@trousse/core";
-import { TrousseDaemon } from "../src/daemon";
+import { acquireStateLock, readProxyEndpoint, writeProxyEndpoint } from "@trousse/core";
+import { startHttpServer, TrousseDaemon } from "../src/daemon";
 import { getSyncRuntimeStatus } from "@trousse/sync";
-import { makeVaultService, generateVaultKey, startHttpProxy } from "@trousse/proxy";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 
 describe("user service manifests", () => {
@@ -32,21 +31,22 @@ describe("user service manifests", () => {
   test.skipIf(process.platform !== "linux" || !Bun.which("systemd-analyze"))("accepts generated systemd unit with a dollar-sign executable path",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-systemd-"));const executable=path.join(dir,"trousse$daemon");const unit=path.join(dir,"trousse.service");try{await writeFile(executable,"#!/bin/sh\nexit 0\n");await chmod(executable,0o755);const manifest=generateServiceManifest({platform:"linux",homeDir:dir,command:[executable,"$HOME"]});await writeFile(unit,manifest.contents);const proc=Bun.spawn(["systemd-analyze","verify","--user",unit],{stdout:"pipe",stderr:"pipe"});const [stdout,stderr,code]=await Promise.all([proc.stdout.text(),proc.stderr.text(),proc.exited]);expect(code,`${stdout}${stderr}`).toBe(0);}finally{await rm(dir,{recursive:true,force:true});}});
 describe("daemon lifecycle", () => {
   test("writes state, serves health and removes state on stop", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-")); const vault = makeVaultService(path.join(dir, "vault.json"), generateVaultKey()); const syncConfig = { mode: "folder" as const, storePath: path.join(dir, "store") }; const daemon = new TrousseDaemon({ stateDir: dir, machineId: "daemon-test", syncConfig, mcps: {}, vault });
+    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-")); const syncConfig = { mode: "folder" as const, storePath: path.join(dir, "store") }; const daemon = new TrousseDaemon({ stateDir: dir, machineId: "daemon-test", syncConfig });
     try {
       const [handle, concurrent] = await Promise.all([daemon.start(), daemon.start()]); expect(concurrent).toBe(handle); const state = JSON.parse(await readFile(handle.statePath, "utf8")); expect(state.port).toBe(handle.port); expect(state.proxyToken).toBe(handle.proxyToken); expect(state.mode).toBe("folder");
       const syncStatus = await getSyncRuntimeStatus(dir, "daemon-test", syncConfig); expect(syncStatus.daemonRunning).toBe(true); expect(syncStatus.restartRequired).toBe(false); expect(syncStatus.connectionState).toBe("active");
-      const response = await fetch(`http://127.0.0.1:${handle.port}/health`); expect(await response.json()).toEqual({ status: "ok", mcps: [] });
+      const response = await fetch(`http://127.0.0.1:${handle.port}/health`); expect(await response.json()).toEqual({ status: "ok" });
+      const identity = await fetch(`http://127.0.0.1:${handle.port}/__trousse/identity`, { headers: { authorization: `Bearer ${handle.proxyToken}` } }); expect(await identity.json()).toEqual({ status: "ok", pid: process.pid });
+      expect((await fetch(`http://127.0.0.1:${handle.port}/__trousse/identity`)).status).toBe(401);
       await handle.stop(); await expect(readFile(handle.statePath, "utf8")).rejects.toThrow();
     } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
-  test("prevents a second daemon instance from replacing owned state",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-daemon-owner-"));const vault=makeVaultService(path.join(dir,"vault"),generateVaultKey());const one=new TrousseDaemon({stateDir:path.join(dir,"state"),mcps:{},vault}),two=new TrousseDaemon({stateDir:path.join(dir,"state"),mcps:{},vault});try{const handle=await one.start();const original=await readFile(handle.statePath,"utf8");await expect(two.start()).rejects.toThrow("already owns");expect(await readFile(handle.statePath,"utf8")).toBe(original);await one.stop();}finally{await one.stop();await two.stop();await rm(dir,{recursive:true,force:true});}}, 15_000);
+  test("prevents a second daemon instance from replacing owned state",async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),"trousse-daemon-owner-"));const one=new TrousseDaemon({stateDir:path.join(dir,"state") }),two=new TrousseDaemon({stateDir:path.join(dir,"state") });try{const handle=await one.start();const original=await readFile(handle.statePath,"utf8");await expect(two.start()).rejects.toThrow("already owns");expect(await readFile(handle.statePath,"utf8")).toBe(original);await one.stop();}finally{await one.stop();await two.stop();await rm(dir,{recursive:true,force:true});}}, 15_000);
   test("reuses the persisted proxy port and token across restarts", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-persist-"));
     const stateDir = path.join(dir, "state");
-    const vault = makeVaultService(path.join(dir, "vault"), generateVaultKey());
-    const first = new TrousseDaemon({ stateDir, mcps: {}, vault });
-    const second = new TrousseDaemon({ stateDir, mcps: {}, vault });
+    const first = new TrousseDaemon({ stateDir });
+    const second = new TrousseDaemon({ stateDir });
     try {
       const started = await first.start();
       expect(started.port).toBeGreaterThan(0);
@@ -66,13 +66,12 @@ describe("daemon lifecycle", () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-ephemeral-"));
     const leftDir = path.join(dir, "left");
     const rightDir = path.join(dir, "right");
-    const vault = (name: string) => makeVaultService(path.join(dir, name), generateVaultKey());
-    const left = new TrousseDaemon({ stateDir: leftDir, mcps: {}, vault: vault("left-vault") });
-    const right = new TrousseDaemon({ stateDir: rightDir, mcps: {}, vault: vault("right-vault") });
+    const left = new TrousseDaemon({ stateDir: leftDir });
+    const right = new TrousseDaemon({ stateDir: rightDir });
     const pinnedDir = path.join(dir, "pinned");
     await mkdir(pinnedDir, { recursive: true });
     await writeFile(path.join(pinnedDir, "proxy.json"), `${JSON.stringify({ port: 1, proxyToken: "persisted-token-value" })}\n`);
-    const pinned = new TrousseDaemon({ stateDir: pinnedDir, mcps: {}, vault: vault("pinned-vault"), proxyPort: 0 });
+    const pinned = new TrousseDaemon({ stateDir: pinnedDir, proxyPort: 0 });
     try {
       const [leftHandle, rightHandle] = await Promise.all([left.start(), right.start()]);
       expect(leftHandle.port).not.toBe(rightHandle.port);
@@ -94,7 +93,7 @@ describe("daemon lifecycle", () => {
     await mkdir(stateDir, { recursive: true });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    const daemon = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault"), generateVaultKey()), proxyPort: freePort, beforeStart: () => gate });
+    const daemon = new TrousseDaemon({ stateDir, proxyPort: freePort, beforeStart: () => gate });
     const starting = daemon.start();
     await writeFile(path.join(stateDir, "proxy.json"), `${JSON.stringify({ port: freePort, proxyToken: token })}\n`);
     release();
@@ -111,7 +110,7 @@ describe("daemon lifecycle", () => {
     await mkdir(stateDir, { recursive: true });
     const file = path.join(stateDir, "proxy.json");
     await writeFile(file, "null\n");
-    const daemon = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault"), generateVaultKey()), proxyPort: 0 });
+    const daemon = new TrousseDaemon({ stateDir, proxyPort: 0 });
     try {
       await expect(daemon.start()).rejects.toThrow(/invalid/);
       const token = "d".repeat(32);
@@ -129,7 +128,7 @@ describe("daemon lifecycle", () => {
     await mkdir(stateDir, { recursive: true });
     const file = path.join(stateDir, "proxy.json");
     await symlinkFallback(file, path.join(dir, "outside"));
-    const daemon = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault"), generateVaultKey()), proxyPort: 0 });
+    const daemon = new TrousseDaemon({ stateDir, proxyPort: 0 });
     try {
       await expect(daemon.start()).rejects.toThrow(/symbolic link|junction|regular file/);
       await rm(file);
@@ -138,27 +137,6 @@ describe("daemon lifecycle", () => {
       const handle = await daemon.start();
       expect(handle.proxyToken).toBe(token);
       await handle.stop();
-    } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
-  }, 15_000);
-  test("warns when the running daemon endpoint does not match proxy.json", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "trousse-daemon-mismatch-"));
-    const stateDir = path.join(dir, "state");
-    const store = path.join(dir, "store");
-    const token = "e".repeat(32);
-    await mkdir(path.join(store, "shared"), { recursive: true });
-    await mkdir(path.join(store, "machines", "m1"), { recursive: true });
-    await mkdir(stateDir, { recursive: true });
-    await writeFile(path.join(store, "shared", "config.json"), JSON.stringify({ mcps: { demo: { url: "https://mcp.example/mcp", oauth: { mode: "proxy" }, targets: ["codex"] } } }));
-    await writeFile(path.join(store, "machines", "m1", "config.json"), "{}\n");
-    await writeFile(path.join(stateDir, "proxy.json"), `${JSON.stringify({ port: 1, proxyToken: token })}\n`);
-    const daemon = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault"), generateVaultKey()), proxyPort: 0 });
-    try {
-      await daemon.start();
-      const doctor = await runDoctor({ storeRoot: store, stateDir, machineId: "m1", targets: [{ id: "codex", adapter: "codex", config: path.join(dir, "codex.toml"), skills: path.join(dir, "skills") }] });
-      const messages = doctor.findings.map((finding) => finding.message).join("\n");
-      expect(messages).toContain("different proxy port or token");
-      expect(messages).not.toContain(token);
-      expect(messages).not.toContain("trousse daemon start");
     } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
   test("keeps the saved proxy endpoint when the requested port is already taken", async () => {
@@ -170,7 +148,7 @@ describe("daemon lifecycle", () => {
     const previous = { port: 32111, proxyToken: "f".repeat(32) };
     const file = path.join(stateDir, "proxy.json");
     await writeFile(file, `${JSON.stringify(previous)}\n`);
-    const daemon = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault"), generateVaultKey()), proxyPort: occupied });
+    const daemon = new TrousseDaemon({ stateDir, proxyPort: occupied });
     try {
       await expect(daemon.start()).rejects.toThrow();
       expect(JSON.parse(await readFile(file, "utf8"))).toEqual(previous);
@@ -198,7 +176,7 @@ describe("daemon lifecycle", () => {
       }
     };
     const releaseHeld = await acquireStateLock(stateDir);
-    const blocked = new TrousseDaemon({ stateDir, mcps: {}, vault: makeVaultService(path.join(dir, "vault-a"), generateVaultKey()), proxyPort: 0 });
+    const blocked = new TrousseDaemon({ stateDir, proxyPort: 0 });
     try {
       await expect(blocked.start()).rejects.toThrow("another Trousse operation holds the state lock");
       expect(JSON.parse(await readFile(file, "utf8"))).toEqual(previous);
@@ -212,22 +190,19 @@ describe("daemon lifecycle", () => {
     probe.stop(true);
     const daemon = new TrousseDaemon({
       stateDir,
-      mcps: {},
-      vault: makeVaultService(path.join(dir, "vault-b"), generateVaultKey()),
       proxyPort: nextPort,
       readProxyEndpoint: async (targetStateDir) => {
         observations.push({ op: "read", token: readLockToken() });
         return readProxyEndpoint(targetStateDir);
       },
-      startHttpProxy: (options) => {
+      startHttpServer: (options) => {
         observations.push({ op: "bind", token: readLockToken() });
-        return startHttpProxy(options);
+        return startHttpServer(options);
       },
       writeProxyEndpoint: async (targetStateDir, endpoint) => {
         observations.push({ op: "write", token: readLockToken() });
         return writeProxyEndpoint(targetStateDir, endpoint);
-      },
-    });
+      } });
     try {
       const handle = await daemon.start();
       expect(observations.map((entry) => entry.op)).toEqual(["read", "bind", "write"]);
@@ -243,6 +218,7 @@ describe("daemon lifecycle", () => {
       await handle.stop();
     } finally { await daemon.stop(); await rm(dir, { recursive: true, force: true }); }
   }, 15_000);
+
 });
 
 const symlinkFallback = async (link: string, target: string): Promise<void> => {

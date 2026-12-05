@@ -20,26 +20,13 @@ describe("HubDatabase", () => {
     } finally { db.close(); await rm(root, { recursive: true, force: true }); }
   });
 
-  test("expires web sessions and grants one refresh lease until it becomes stale", async () => {
+  test("expires web sessions and verifies the owner passphrase", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "trousse-hub-db-"));
-    let now = 1_800_000_000_000;
-    const db = new HubDatabase(path.join(root, "hub.sqlite"), { now: () => now });
+    const db = new HubDatabase(path.join(root, "hub.sqlite"));
     try {
       const session = db.createSession(-1);
       expect(db.verifySession(session.token)).toBe(false);
       expect(db.verifyOwnerPassphrase("unused")).toBe(false);
-      const lease = db.acquireOAuthLease("github", "machine-a", 1);
-      expect(lease).not.toBeNull();
-      expect(db.acquireOAuthLease("github", "machine-b", 60_000)).toBeNull();
-      expect(db.isOAuthLeaseActive("github", "machine-a", lease!.leaseToken)).toBe(true);
-      expect(db.releaseOAuthLease("github", "machine-b", lease!.leaseToken)).toBe(false);
-      now += 2;
-      const replacement = db.acquireOAuthLease("github", "machine-b", 60_000);
-      expect(replacement).not.toBeNull();
-      expect(db.releaseOAuthLease("github", "machine-a", lease!.leaseToken)).toBe(false);
-      expect(db.releaseOAuthLease("github", "machine-b", lease!.leaseToken)).toBe(false);
-      expect(db.isOAuthLeaseActive("github", "machine-b", replacement!.leaseToken)).toBe(true);
-      expect(db.releaseOAuthLease("github", "machine-b", replacement!.leaseToken)).toBe(true);
     } finally { db.close(); await rm(root, { recursive: true, force: true }); }
   });
 

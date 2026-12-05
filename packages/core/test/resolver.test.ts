@@ -2,14 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { StorageError, ValidationError } from "../src/errors";
-import {
-  isEnabledForAdapter,
-  mergeManifests,
-  parseFrontmatter,
-  resolveForAdapter,
-  resolveScope,
-} from "../src/resolver";
-import type { McpConfig } from "../src/schema";
+import { mergeManifests, parseFrontmatter, resolveScope } from "../src/resolver";
 import { createDirectoryLink, createStore, skillMarkdown, withTempDir, writeTextFile } from "./helpers";
 
 const writingSkill = skillMarkdown("writing", "Write clear prose.");
@@ -18,78 +11,60 @@ describe("two-layer resolution", () => {
   test("inherits shared fields and attributes every field to its layer", async () => {
     await withTempDir(async (directory) => {
       await createStore(directory, {
-        shared: {
-          skills: { writing: { enabled: true } },
-          mcps: { github: { command: "shared-github", args: ["--stdio"] } },
-        },
-        machine: {
-          mcps: { github: { targets: ["codex"], args: ["--machine"] } },
-        },
+        shared: { skills: { writing: { enabled: true, targets: ["claude-code"] } } },
+        machine: { skills: { writing: { targets: ["codex"] } } },
         sharedSkills: { writing: writingSkill },
       });
 
       const resolved = await resolveScope(directory, "m1");
       const skill = resolved.skills["writing"]!;
-      const github = resolved.mcps["github"]!;
 
       expect(skill.enabled).toBe(true);
+      expect(skill.config).toEqual({ enabled: true, targets: ["codex"] });
       expect(skill.sources["enabled"]).toBe("shared");
-
-      expect(github.config.command).toBe("shared-github");
-      expect(github.config.args).toEqual(["--machine"]);
-      expect(github.config.targets).toEqual(["codex"]);
-      expect(github.sources["command"]).toBe("shared");
-      expect(github.sources["args"]).toBe("machine:m1");
-      expect(github.sources["targets"]).toBe("machine:m1");
-
-      expect(github.specs.codex?.command).toBe("shared-github");
-      expect(github.specs.codex?.args).toEqual(["--machine"]);
-      expect(github.specs.codex?.transport).toBe("stdio");
-      expect(github.specs["cursor"]).toBeUndefined();
+      expect(skill.sources["targets"]).toBe("machine:m1");
+      expect(skill.directory).toBe(path.join(directory, "shared", "skills", "writing"));
     });
   });
 
   test("machine layer replaces arrays instead of concatenating", async () => {
     await withTempDir(async (directory) => {
       await createStore(directory, {
-        shared: { mcps: { tool: { command: "tool", args: ["--shared"], env_refs: ["SHARED_TOKEN"] } } },
-        machine: { mcps: { tool: { args: ["--machine"], env_refs: [] } } },
+        shared: { skills: { tool: { targets: ["claude-code", "codex"] } } },
+        machine: { skills: { tool: { targets: ["cursor"] } } },
+        sharedSkills: { tool: skillMarkdown("tool", "A tool.") },
       });
 
       const resolved = await resolveScope(directory, "m1");
-      expect(resolved.mcps["tool"]!.config.args).toEqual(["--machine"]);
-      expect(resolved.mcps["tool"]!.config.env_refs).toEqual([]);
+      expect(resolved.skills["tool"]!.config.targets).toEqual(["cursor"]);
     });
   });
 
-  test("disabling an item removes it from validation and adapter specs", async () => {
+  test("disabling an item removes it from validation", async () => {
     await withTempDir(async (directory) => {
       await createStore(directory, {
-        shared: { mcps: { github: { command: "github-mcp", enabled: true } } },
-        machine: { mcps: { github: { enabled: false } } },
+        shared: { skills: { writing: { enabled: true } } },
+        machine: { skills: { writing: { enabled: false } } },
+        sharedSkills: { writing: writingSkill },
       });
 
       const resolved = await resolveScope(directory, "m1");
-      const github = resolved.mcps["github"]!;
-      expect(github.enabled).toBe(false);
-      expect(github.sources["enabled"]).toBe("machine:m1");
-      expect(github.specs).toEqual({});
+      const writing = resolved.skills["writing"]!;
+      expect(writing.enabled).toBe(false);
+      expect(writing.sources["enabled"]).toBe("machine:m1");
+      expect(writing.directory).toBeUndefined();
     });
   });
 
-  test("disabled items need neither skill directories nor commands", async () => {
+  test("disabled items need no skill directories", async () => {
     await withTempDir(async (directory) => {
       await createStore(directory, {
-        shared: {
-          skills: { ghost: { enabled: false } },
-          mcps: { ghost: { enabled: false } },
-        },
+        shared: { skills: { ghost: { enabled: false } } },
       });
 
       const resolved = await resolveScope(directory, "m1");
       expect(resolved.skills["ghost"]!.enabled).toBe(false);
-      expect(resolved.mcps["ghost"]!.enabled).toBe(false);
-      expect(resolved.mcps["ghost"]!.specs).toEqual({});
+      expect(resolved.skills["ghost"]!.directory).toBeUndefined();
     });
   });
 
@@ -126,11 +101,9 @@ describe("two-layer resolution", () => {
     const merged = mergeManifests(
       {
         skills: { writing: { enabled: true, targets: ["claude-code"] } },
-        mcps: { github: { command: "shared", args: ["--a"] } },
       },
       {
         skills: { writing: { targets: ["codex"] } },
-        mcps: { github: { command: "machine" } },
       },
       "workstation",
     );
@@ -139,444 +112,6 @@ describe("two-layer resolution", () => {
     expect(merged.skills["writing"]!.sources).toEqual({
       enabled: "shared",
       targets: "machine:workstation",
-    });
-    expect(merged.mcps["github"]!.config).toEqual({ command: "machine", args: ["--a"] });
-    expect(merged.mcps["github"]!.sources).toEqual({
-      command: "machine:workstation",
-      args: "shared",
-    });
-  });
-});
-
-describe("per-adapter MCP specs", () => {
-  test("overrides merge per adapter and retain field attribution", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: {
-          mcps: {
-            figma: {
-              url: "https://mcp.example.com/figma?region=eu",
-              auth: "auto",
-              overrides: {
-                codex: { transport: "sse", bearer_env: "FIGMA_TOKEN" },
-              },
-            },
-          },
-        },
-        machine: {
-          mcps: {
-            figma: {
-              overrides: {
-                codex: { transport: "streamable-http" },
-                cursor: { bearer_env: "CURSOR_FIGMA_TOKEN" },
-              },
-            },
-          },
-        },
-      });
-
-      const resolved = await resolveScope(directory, "m1");
-      const figma = resolved.mcps["figma"]!;
-
-      expect(figma.sources["url"]).toBe("shared");
-      expect(figma.sources["overrides.codex.transport"]).toBe("machine:m1");
-      expect(figma.sources["overrides.codex.bearer_env"]).toBe("shared");
-      expect(figma.sources["overrides.cursor.bearer_env"]).toBe("machine:m1");
-      expect(figma.sources["overrides.codex"]).toBe("machine:m1");
-
-      expect(figma.specs.codex?.transport).toBe("streamable-http");
-      expect(figma.specs.codex?.bearer_env).toBe("FIGMA_TOKEN");
-      expect(figma.specs.codex?.url).toBe("https://mcp.example.com/figma?region=eu");
-
-      expect(figma.specs.cursor?.transport).toBe("streamable-http");
-      expect(figma.specs.cursor?.bearer_env).toBe("CURSOR_FIGMA_TOKEN");
-    });
-  });
-
-  test("resolveForAdapter applies overrides without leaking them", () => {
-    const mcp: McpConfig = {
-      command: "base-command",
-      args: ["base"],
-      overrides: {
-        codex: { command: "codex-command", args: ["codex"] },
-      },
-    };
-
-    const codex = resolveForAdapter(mcp, "codex");
-    const cursor = resolveForAdapter(mcp, "cursor");
-
-    expect(codex.command).toBe("codex-command");
-    expect(codex.args).toEqual(["codex"]);
-    expect(codex.transport).toBe("stdio");
-    expect("overrides" in codex).toBe(false);
-
-    expect(cursor.command).toBe("base-command");
-    expect(cursor.args).toEqual(["base"]);
-  });
-
-  test("transport defaults from url presence and can be overridden", () => {
-    expect(resolveForAdapter({ url: "https://example.com/mcp" }, "codex").transport).toBe("streamable-http");
-    expect(resolveForAdapter({ command: "x" }, "codex").transport).toBe("stdio");
-    expect(
-      resolveForAdapter({ url: "https://example.com/mcp", overrides: { codex: { transport: "sse" } } }, "codex")
-        .transport,
-    ).toBe("sse");
-  });
-
-  test("targets gate per-adapter enablement", () => {
-    const mcp: McpConfig = { command: "x", targets: ["codex", "cursor"] };
-    expect(isEnabledForAdapter(mcp, "codex")).toBe(true);
-    expect(isEnabledForAdapter(mcp, "opencode")).toBe(false);
-    expect(isEnabledForAdapter({ ...mcp, enabled: false }, "codex")).toBe(false);
-    expect(isEnabledForAdapter({ ...mcp, overrides: { codex: { enabled: false } } }, "codex")).toBe(false);
-  });
-
-  test("a per-adapter override can disable one adapter", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: {
-          mcps: { tool: { command: "tool", overrides: { codex: { enabled: false } } } },
-        },
-      });
-
-      const resolved = await resolveScope(directory, "m1");
-      const tool = resolved.mcps["tool"]!;
-      expect(tool.specs["codex"]).toBeUndefined();
-      expect(tool.specs["cursor"]?.command).toBe("tool");
-    });
-  });
-});
-
-describe("transport switching", () => {
-  test("a machine layer can switch a remote MCP to stdio", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: {
-          mcps: {
-            tool: {
-              url: "https://mcp.example.com/tool?region=eu",
-              headers: { "X-Api-Version": "2026-01-01" },
-              header_refs: { Authorization: "REMOTE_TOKEN" },
-              bearer_env: "REMOTE_TOKEN",
-              oauth: { mode: "proxy" },
-            },
-          },
-        },
-        machine: {
-          mcps: { tool: { command: "local-tool", args: ["--stdio"], env_refs: ["LOCAL_TOKEN"] } },
-        },
-      });
-
-      const resolved = await resolveScope(directory, "m1");
-      const tool = resolved.mcps["tool"]!;
-      const spec = tool.specs["codex"]!;
-
-      expect(spec.transport).toBe("stdio");
-      expect(spec.command).toBe("local-tool");
-      expect(spec.args).toEqual(["--stdio"]);
-      expect(spec.env_refs).toEqual(["LOCAL_TOKEN"]);
-      expect(spec.url).toBeUndefined();
-      expect(spec.headers).toBeUndefined();
-      expect(spec.header_refs).toBeUndefined();
-      expect(spec.bearer_env).toBeUndefined();
-      expect(spec.oauth).toBeUndefined();
-    });
-  });
-
-  test("a machine layer can switch a stdio MCP to remote", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: {
-          mcps: {
-            tool: {
-              command: "local-tool",
-              args: ["--stdio"],
-              cwd: "/tmp/work",
-              env: { NODE_ENV: "production" },
-              env_refs: ["LOCAL_TOKEN"],
-            },
-          },
-        },
-        machine: { mcps: { tool: { url: "https://mcp.example.com/tool", transport: "sse" } } },
-      });
-
-      const resolved = await resolveScope(directory, "m1");
-      const spec = resolved.mcps["tool"]!.specs["codex"]!;
-
-      expect(spec.transport).toBe("sse");
-      expect(spec.url).toBe("https://mcp.example.com/tool");
-      expect(spec.command).toBeUndefined();
-      expect(spec.args).toBeUndefined();
-      expect(spec.cwd).toBeUndefined();
-      expect(spec.env).toBeUndefined();
-      expect(spec.env_refs).toBeUndefined();
-    });
-  });
-
-  test("per-adapter overrides can switch transports in both directions", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: {
-          mcps: {
-            remote: {
-              url: "https://mcp.example.com/remote",
-              headers: { "X-Api-Version": "1" },
-              overrides: { codex: { command: "codex-local" } },
-            },
-            local: {
-              command: "local-base",
-              args: ["--base"],
-              overrides: { codex: { url: "https://mcp.example.com/codex", transport: "sse" } },
-            },
-          },
-        },
-      });
-
-      const resolved = await resolveScope(directory, "m1");
-      const remote = resolved.mcps["remote"]!.specs["codex"]!;
-      expect(remote.transport).toBe("stdio");
-      expect(remote.command).toBe("codex-local");
-      expect(remote.url).toBeUndefined();
-      expect(remote.headers).toBeUndefined();
-
-      const local = resolved.mcps["local"]!.specs["codex"]!;
-      expect(local.transport).toBe("sse");
-      expect(local.url).toBe("https://mcp.example.com/codex");
-      expect(local.command).toBeUndefined();
-      expect(local.args).toBeUndefined();
-    });
-  });
-
-  test("resolveForAdapter clears inherited fields when an override switches transport", () => {
-    const toStdio = resolveForAdapter(
-      {
-        url: "https://mcp.example.com/tool",
-        headers: { "X-Api-Version": "1" },
-        bearer_env: "REMOTE_TOKEN",
-        overrides: { codex: { command: "local-tool" } },
-      },
-      "codex",
-    );
-    expect(toStdio.transport).toBe("stdio");
-    expect(toStdio.command).toBe("local-tool");
-    expect(toStdio.url).toBeUndefined();
-    expect(toStdio.headers).toBeUndefined();
-    expect(toStdio.bearer_env).toBeUndefined();
-
-    const toRemote = resolveForAdapter(
-      {
-        command: "local-tool",
-        args: ["--local"],
-        env_refs: ["LOCAL_TOKEN"],
-        overrides: { codex: { url: "https://mcp.example.com/tool", transport: "streamable-http" } },
-      },
-      "codex",
-    );
-    expect(toRemote.transport).toBe("streamable-http");
-    expect(toRemote.url).toBe("https://mcp.example.com/tool");
-    expect(toRemote.command).toBeUndefined();
-    expect(toRemote.args).toBeUndefined();
-    expect(toRemote.env_refs).toBeUndefined();
-  });
-
-  test("preserves inherited sse transport when machine or adapter override changes only url", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: {
-          mcps: {
-            stream: {
-              transport: "sse",
-              url: "https://mcp.example.com/v1/sse",
-              overrides: {
-                cursor: { url: "https://cursor.example.com/v1/sse" },
-              },
-            },
-          },
-        },
-        machine: {
-          mcps: {
-            stream: {
-              url: "https://machine.example.com/v1/sse",
-            },
-          },
-        },
-      });
-
-      const resolved = await resolveScope(directory, "m1");
-      const codex = resolved.mcps["stream"]!.specs["codex"]!;
-      const cursor = resolved.mcps["stream"]!.specs["cursor"]!;
-      expect(codex.transport).toBe("sse");
-      expect(codex.url).toBe("https://machine.example.com/v1/sse");
-      expect(cursor.transport).toBe("sse");
-      expect(cursor.url).toBe("https://cursor.example.com/v1/sse");
-    });
-  });
-
-  test("preserves inherited sse on a url-only adapter override even when machine base switches to stdio", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: {
-          mcps: {
-            stream: {
-              transport: "sse",
-              url: "https://shared.example.com/sse",
-              overrides: {
-                codex: { url: "https://codex-shared.example.com/sse" },
-              },
-            },
-          },
-        },
-        machine: {
-          mcps: {
-            stream: {
-              command: "local-stdio",
-              overrides: {
-                codex: { url: "https://codex-machine.example.com/sse" },
-              },
-            },
-          },
-        },
-      });
-
-      const resolved = await resolveScope(directory, "m1");
-      const codex = resolved.mcps["stream"]!.specs["codex"]!;
-      const cursor = resolved.mcps["stream"]!.specs["cursor"]!;
-      expect(cursor.transport).toBe("stdio");
-      expect(cursor.command).toBe("local-stdio");
-      expect(codex.transport).toBe("sse");
-      expect(codex.url).toBe("https://codex-machine.example.com/sse");
-      expect(codex.command).toBeUndefined();
-    });
-  });
-
-  test("clears incompatible fields inherited through partial shared adapter overrides", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: {
-          mcps: {
-            remote: {
-              url: "https://mcp.example.com/remote",
-              overrides: {
-                codex: { headers: { "X-Custom": "1" }, bearer_env: "REMOTE_TOKEN" },
-              },
-            },
-            local: {
-              command: "local-base",
-              overrides: {
-                codex: { args: ["--shared"], env_refs: ["LOCAL_TOKEN"] },
-              },
-            },
-          },
-        },
-        machine: {
-          mcps: {
-            remote: {
-              overrides: {
-                codex: { command: "codex-stdio" },
-              },
-            },
-            local: {
-              overrides: {
-                codex: { url: "https://codex.example.com/mcp" },
-              },
-            },
-          },
-        },
-      });
-
-      const resolved = await resolveScope(directory, "m1");
-      const remoteCodex = resolved.mcps["remote"]!.specs["codex"]!;
-      expect(remoteCodex.transport).toBe("stdio");
-      expect(remoteCodex.command).toBe("codex-stdio");
-      expect(remoteCodex.url).toBeUndefined();
-      expect(remoteCodex.headers).toBeUndefined();
-      expect(remoteCodex.bearer_env).toBeUndefined();
-
-      const localCodex = resolved.mcps["local"]!.specs["codex"]!;
-      expect(localCodex.transport).toBe("streamable-http");
-      expect(localCodex.url).toBe("https://codex.example.com/mcp");
-      expect(localCodex.command).toBeUndefined();
-      expect(localCodex.args).toBeUndefined();
-      expect(localCodex.env_refs).toBeUndefined();
-    });
-  });
-
-  test("machine-only empty overrides retain machine provenance", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: { mcps: { tool: { command: "tool" } } },
-        machine: { mcps: { tool: { overrides: { codex: {} } } } },
-      });
-
-      const resolved = await resolveScope(directory, "m1");
-      const tool = resolved.mcps["tool"]!;
-      expect(tool.sources["overrides"]).toBe("machine:m1");
-      expect(tool.sources["overrides.codex"]).toBe("machine:m1");
-    });
-  });
-});
-
-describe("effective item validation", () => {
-  test("rejects an enabled stdio MCP without a command", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, { shared: { mcps: { broken: { enabled: true } } } });
-      await expect(resolveScope(directory, "m1")).rejects.toBeInstanceOf(ValidationError);
-    });
-  });
-
-  test("rejects a remote transport without a url", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: { mcps: { remote: { transport: "streamable-http", enabled: true } } },
-      });
-      await expect(resolveScope(directory, "m1")).rejects.toBeInstanceOf(ValidationError);
-    });
-  });
-
-  test("rejects a stdio transport that also defines a url", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: {
-          mcps: { mixed: { transport: "stdio", url: "https://example.com/mcp", enabled: true } },
-        },
-      });
-      await expect(resolveScope(directory, "m1")).rejects.toBeInstanceOf(ValidationError);
-    });
-  });
-
-  test("rejects a remote transport that also defines a command", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: {
-          mcps: { "command-and-remote": { transport: "sse", command: "x", enabled: true } },
-        },
-      });
-      await expect(resolveScope(directory, "m1")).rejects.toBeInstanceOf(ValidationError);
-    });
-  });
-
-  test("validates the per-adapter override, not just the base spec", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: {
-          mcps: {
-            remote: {
-              url: "https://example.com/mcp",
-              overrides: { codex: { transport: "stdio" } },
-            },
-          },
-        },
-      });
-      await expect(resolveScope(directory, "m1")).rejects.toBeInstanceOf(ValidationError);
-    });
-  });
-
-  test("rejects manifests with unsafe urls while loading", async () => {
-    await withTempDir(async (directory) => {
-      await createStore(directory, {
-        shared: { mcps: { broken: { url: "http://example.com/mcp" } } },
-      });
-      await expect(resolveScope(directory, "m1")).rejects.toBeInstanceOf(ValidationError);
     });
   });
 });
@@ -876,7 +411,7 @@ describe("strict manifest decoding", () => {
   test("rejects unknown root and nested keys", async () => {
     await withTempDir(async (directory) => {
       await createStore(directory, {});
-      await writeTextFile(path.join(directory, "shared", "config.json"), '{"skills":{},"mcps":{},"extra":true}\n');
+      await writeTextFile(path.join(directory, "shared", "config.json"), '{"skills":{},"extra":true}\n');
       await expect(resolveScope(directory, "m1")).rejects.toBeInstanceOf(ValidationError);
     });
 
@@ -884,18 +419,18 @@ describe("strict manifest decoding", () => {
       await createStore(directory, {});
       await writeTextFile(
         path.join(directory, "shared", "config.json"),
-        '{"mcps":{"tool":{"command":"x","unexpected":true}}}\n',
+        '{"skills":{"writing":{"enabled":true,"unexpected":true}}}\n',
       );
       await expect(resolveScope(directory, "m1")).rejects.toBeInstanceOf(ValidationError);
     });
   });
 
-  test("rejects misspelled adapter override keys", async () => {
+  test("rejects removed MCP manifest keys", async () => {
     await withTempDir(async (directory) => {
       await createStore(directory, {});
       await writeTextFile(
         path.join(directory, "shared", "config.json"),
-        '{"mcps":{"tool":{"command":"x","overrides":{"cdoex":{"enabled":false}}}}}\n',
+        '{"mcps":{"tool":{"command":"x"}}}\n',
       );
       await expect(resolveScope(directory, "m1")).rejects.toBeInstanceOf(ValidationError);
     });
@@ -903,33 +438,19 @@ describe("strict manifest decoding", () => {
 });
 
 describe("cross-machine editing", () => {
-  test("does not require local binaries or environment variables", async () => {
-    const envName = "TROUSSE_TEST_ABSENT_TOKEN";
-    const previous = process.env[envName];
-    delete process.env[envName];
-
-    try {
-      await withTempDir(async (directory) => {
-        await createStore(directory, {
-          shared: {
-            mcps: {
-              "remote-tool": {
-                command: "definitely-not-installed-binary",
-                env_refs: [envName],
-                auth: "secrets",
-              },
-            },
-          },
-        });
-
-        const resolved = await resolveScope(directory, "m1");
-        const spec = resolved.mcps["remote-tool"]!.specs["codex"]!;
-        expect(spec.command).toBe("definitely-not-installed-binary");
-        expect(spec.env_refs).toEqual([envName]);
+  test("does not require the target adapter CLI to resolve a skill", async () => {
+    await withTempDir(async (directory) => {
+      await createStore(directory, {
+        shared: {
+          skills: { "remote-skill": { enabled: true, targets: ["codex"] } },
+        },
+        sharedSkills: { "remote-skill": skillMarkdown("remote-skill", "Not installed here.") },
       });
-    } finally {
-      if (previous !== undefined) process.env[envName] = previous;
-    }
+
+      const resolved = await resolveScope(directory, "m1");
+      expect(resolved.skills["remote-skill"]!.enabled).toBe(true);
+      expect(resolved.skills["remote-skill"]!.config.targets).toEqual(["codex"]);
+    });
   });
 
   test("rejects traversal in the machine id before touching the filesystem", async () => {
@@ -944,7 +465,6 @@ describe("cross-machine editing", () => {
       await writeTextFile(path.join(directory, "shared", "config.json"), "{}\n");
       const resolved = await resolveScope(directory, "m1");
       expect(resolved.skills).toEqual({});
-      expect(resolved.mcps).toEqual({});
     });
   });
 });

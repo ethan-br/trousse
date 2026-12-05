@@ -1,39 +1,44 @@
 import { describe, expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { ADAPTER_REGISTRY } from "../src/adapters";
-import { acquireStateLock, adoptItems, applyPlan, listAdoptionTargets, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify, type EngineContext } from "../src/engine";
-import { canonicalJsonString, sha256Hex } from "../src/storage";
+import { acquireStateLock, adoptItems, applyPlan, listAdoptionTargets, planMachine, remapTarget, rollbackApplication, runDoctor, type EngineContext } from "../src/engine";
+import { canonicalJsonString, sha256Hex, snapshotPath } from "../src/storage";
 import { createStore, skillMarkdown, withTempDir, writeTextFile } from "./helpers";
 
 describe("plan/apply/rollback", () => {
-  test("applies a native MCP config, is idempotent, and rolls back", async () => {
+  test("applies a managed skill, is idempotent, and rolls back", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
       const state = path.join(directory, "state");
-      const config = path.join(directory, "codex", "config.toml");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node", args: ["server.js"], enabled: true } } } });
-      const ctx: EngineContext = { storeRoot: store, stateDir: state, machineId, targets: [{ id: "codex", adapter: "codex", config, skills: path.join(directory, "codex", "skills") }] };
+      const skillsRoot = path.join(directory, "codex", "skills");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: skillMarkdown("demo", "Demo skill.") },
+      });
+      const ctx: EngineContext = { storeRoot: store, stateDir: state, machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: skillsRoot }] };
       const plan = await planMachine(ctx);
-      expect(plan.actions.some((item) => item.id === "demo" && item.action === "create")).toBe(true);
+      expect(plan.actions.some((item) => item.kind === "skill" && item.id === "demo" && item.action === "create")).toBe(true);
       const applied = await applyPlan(ctx, { expectedPlanDigest: plan.planDigest });
-      expect(await fs.readFile(config, "utf8")).toContain("[mcp_servers.demo]");
+      expect(await fs.readFile(path.join(skillsRoot, "demo", "SKILL.md"), "utf8")).toContain("name: demo");
       expect((await planMachine(ctx)).actions.some((item) => item.action === "create")).toBe(false);
       await rollbackApplication(ctx, applied.applicationId);
-      await expect(fs.access(config)).rejects.toThrow();
+      await expect(fs.access(path.join(skillsRoot, "demo"))).rejects.toThrow();
     });
   });
 
   test("binds apply to planned destination snapshots", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
-      const config = path.join(directory, "codex", "config.toml");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node" } } } });
-      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [{ id: "codex", adapter: "codex", config, skills: path.join(directory, "codex", "skills") }] };
+      const skillsRoot = path.join(directory, "codex", "skills");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: skillMarkdown("demo", "Demo skill.") },
+      });
+      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: skillsRoot }] };
       const plan = await planMachine(ctx);
-      await writeTextFile(config, "# changed after review\n");
+      await writeTextFile(path.join(skillsRoot, "demo", "SKILL.md"), "changed after review\n");
       await expect(applyPlan(ctx, { expectedPlanDigest: plan.planDigest })).rejects.toThrow("plan changed since confirmation");
-      expect(await fs.readFile(config, "utf8")).toBe("# changed after review\n");
+      expect(await fs.readFile(path.join(skillsRoot, "demo", "SKILL.md"), "utf8")).toBe("changed after review\n");
     });
   });
 
@@ -41,15 +46,18 @@ describe("plan/apply/rollback", () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
       const stateDir = path.join(directory, "state");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node" } } } });
-      const configuredTarget = { id: "codex", adapter: "codex", config: path.join(directory, "configured.toml"), skills: path.join(directory, "configured-skills") };
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: skillMarkdown("demo", "Demo skill.") },
+      });
+      const configuredTarget = { id: "codex", adapter: "codex" as const, config: path.join(directory, "configured.toml"), skills: path.join(directory, "configured-skills") };
       const staleTarget = { id: "codex", adapter: "codex" as const, config: path.join(directory, "stale.toml"), skills: path.join(directory, "stale-skills") };
       const machineConfigPath = path.join(stateDir, "machine.json");
       await writeTextFile(machineConfigPath, JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config: configuredTarget.config, skills: configuredTarget.skills } } }));
       const plan = await planMachine({ storeRoot: store, stateDir, machineId, targets: [staleTarget], machineConfigPath });
       const realDir = await fs.realpath(directory);
-      expect(plan.actions.some((action) => action.path === path.join(realDir, "configured.toml"))).toBe(true);
-      expect(plan.actions.some((action) => action.path === path.join(realDir, "stale.toml"))).toBe(false);
+      expect(plan.actions.some((action) => action.path === path.join(realDir, "configured-skills", "demo"))).toBe(true);
+      expect(plan.actions.some((action) => action.path.startsWith(path.join(realDir, "stale-skills")))).toBe(false);
     });
   });
 
@@ -57,15 +65,18 @@ describe("plan/apply/rollback", () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
       const stateDir = path.join(directory, "state");
-      const config = path.join(directory, "codex", "config.toml");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node" } } } });
-      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [{ id: "codex", adapter: "codex", config, skills: path.join(directory, "codex", "skills") }] };
+      const skillsRoot = path.join(directory, "codex", "skills");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: skillMarkdown("demo", "Demo skill.") },
+      });
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: skillsRoot }] };
       const applied = await applyPlan(ctx);
       const journalPath = path.join(stateDir, "backups", `${applied.applicationId}.json`);
       const journal = JSON.parse(await fs.readFile(journalPath, "utf8")) as { status: string };
       journal.status = "prepared";
       await fs.writeFile(journalPath, JSON.stringify(journal));
-      await fs.appendFile(config, "# intervening edit\n");
+      await fs.appendFile(path.join(skillsRoot, "demo", "SKILL.md"), "intervening edit\n");
       await expect(rollbackApplication(ctx, applied.applicationId)).rejects.toThrow("changed after apply");
     });
   });
@@ -74,18 +85,38 @@ describe("plan/apply/rollback", () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
       const stateDir = path.join(directory, "state");
-      const config = path.join(directory, "codex", "config.toml");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "new" } } } });
-      await writeTextFile(config, '[mcp_servers.demo]\ncommand = "old"\n');
-      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [{ id: "codex", adapter: "codex", config, skills: path.join(directory, "skills") }] };
-      const applied = await applyPlan(ctx, { force: true });
+      const skillsRoot = path.join(directory, "codex", "skills");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: skillMarkdown("demo", "Version one.") },
+      });
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: skillsRoot }] };
+      await applyPlan(ctx);
+      await writeTextFile(path.join(store, "shared", "skills", "demo", "SKILL.md"), skillMarkdown("demo", "Version two."));
+      const applied = await applyPlan(ctx);
       const journalPath = path.join(stateDir, "backups", `${applied.applicationId}.json`);
       const journal = JSON.parse(await fs.readFile(journalPath, "utf8")) as { status: string };
       journal.status = "rolling-back";
       await fs.writeFile(journalPath, JSON.stringify(journal));
-      await fs.rm(config);
+      await fs.rm(path.join(skillsRoot, "demo"), { recursive: true, force: true });
       await rollbackApplication(ctx, applied.applicationId);
-      expect(await fs.readFile(config, "utf8")).toContain('command = "old"');
+      expect(await fs.readFile(path.join(skillsRoot, "demo", "SKILL.md"), "utf8")).toContain("Version one.");
+    });
+  });
+
+  test("rejects a backup journal with a tampered preimage", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const stateDir = path.join(directory, "state");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: skillMarkdown("demo", "Demo skill.") },
+      });
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: path.join(directory, "codex", "skills") }] };
+      const applied = await applyPlan(ctx);
+      const tampered = { kind: "file" as const, bytes: Buffer.from("tampered").toString("base64"), sha256: sha256Hex("tampered"), mode: 0o600 };
+      await fs.writeFile(path.join(stateDir, "backups", applied.applicationId, "0.json"), canonicalJsonString(tampered));
+      await expect(rollbackApplication(ctx, applied.applicationId)).rejects.toThrow("backup does not match journal preimage");
     });
   });
 
@@ -108,11 +139,14 @@ describe("plan/apply/rollback", () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
       const stateDir = path.join(directory, "state");
-      const config = path.join(directory, "config.toml");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node" } } } });
-      const target = { id: "codex", adapter: "codex" as const, config, skills: path.join(directory, "skills") };
+      const skillsRoot = path.join(directory, "skills");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: skillMarkdown("demo", "Demo skill.") },
+      });
+      const target = { id: "codex", adapter: "codex" as const, config: path.join(directory, "config.toml"), skills: skillsRoot };
       await fs.mkdir(stateDir, { recursive: true });
-      await writeTextFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config, skills: target.skills } } }));
+      await writeTextFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config: target.config, skills: target.skills } } }));
       const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [target] };
       const applied = await applyPlan(ctx);
       const journalPath = path.join(stateDir, "backups", `${applied.applicationId}.json`);
@@ -120,7 +154,7 @@ describe("plan/apply/rollback", () => {
       journal.status = "prepared";
       await fs.writeFile(journalPath, JSON.stringify(journal));
       await expect(adoptItems(ctx)).rejects.toThrow("interrupted prepared journal");
-      await expect(remapTarget(ctx, "codex", { config: path.join(directory, "next.toml") })).rejects.toThrow("interrupted prepared journal");
+      await expect(remapTarget(ctx, "codex", { skills: path.join(directory, "next-skills") })).rejects.toThrow("interrupted prepared journal");
     });
   });
 
@@ -156,12 +190,30 @@ describe("plan/apply/rollback", () => {
   test("refuses rollback after an external edit", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
-      const config = path.join(directory, "codex", "config.toml");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node" } } } });
-      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [{ id: "codex", adapter: "codex", config, skills: path.join(directory, "codex", "skills") }] };
+      const skillsRoot = path.join(directory, "codex", "skills");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: skillMarkdown("demo", "Demo skill.") },
+      });
+      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: skillsRoot }] };
       const applied = await applyPlan(ctx);
-      await fs.appendFile(config, "# user edit\n");
+      await fs.appendFile(path.join(skillsRoot, "demo", "SKILL.md"), "user edit\n");
       await expect(rollbackApplication(ctx, applied.applicationId)).rejects.toThrow("changed after apply");
+    });
+  });
+
+  test("reports managed skill content edits as plan conflicts", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const skillsRoot = path.join(directory, "codex", "skills");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: skillMarkdown("demo", "Demo skill.") },
+      });
+      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: skillsRoot }] };
+      await applyPlan(ctx);
+      await fs.appendFile(path.join(skillsRoot, "demo", "SKILL.md"), "user edit\n");
+      expect((await planMachine(ctx)).conflicts).toContainEqual(expect.stringContaining("managed skill content edited or missing"));
     });
   });
 
@@ -169,27 +221,42 @@ describe("plan/apply/rollback", () => {
     if (process.platform === "win32") return;
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
-      const config = path.join(directory, "codex", "config.toml");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node" } } } });
-      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [{ id: "codex", adapter: "codex", config, skills: path.join(directory, "skills") }] };
+      const skillsRoot = path.join(directory, "codex", "skills");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: skillMarkdown("demo", "Demo skill.") },
+      });
+      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: skillsRoot }] };
       const applied = await applyPlan(ctx);
-      await fs.chmod(config, 0o644);
+      const installed = path.join(skillsRoot, "demo");
+      const currentMode = (await fs.stat(installed)).mode & 0o777;
+      await fs.chmod(installed, currentMode === 0o700 ? 0o750 : 0o700);
       await expect(rollbackApplication(ctx, applied.applicationId)).rejects.toThrow("changed after apply");
     });
   });
 
-  test("rolls back existing native config and ownership files", async () => {
+  test("rolls back an existing skill and its ownership entry", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
       const stateDir = path.join(directory, "state");
-      const config = path.join(directory, "codex", "config.toml");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "new" } } } });
-      await writeTextFile(config, '[mcp_servers.demo]\ncommand = "old"\n');
-      await writeTextFile(path.join(stateDir, "ownership.json"), JSON.stringify({ version: 1, entries: [{ id: "demo", targetId: "codex", kind: "mcp", adapter: "codex", path: config, sha256: "0".repeat(64), installedAt: "2026-01-01T00:00:00.000Z" }] }));
-      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [{ id: "codex", adapter: "codex", config, skills: path.join(directory, "skills") }] };
-      const applied = await applyPlan(ctx, { force: true });
+      const skillsRoot = path.join(directory, "codex", "skills");
+      const destination = path.join(skillsRoot, "demo");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: skillMarkdown("demo", "New content.") },
+      });
+      await writeTextFile(path.join(destination, "SKILL.md"), skillMarkdown("demo", "Old content."));
+      const existing = await snapshotPath(destination);
+      const normalizedExisting = existing === null || process.platform !== "win32" ? existing
+        : existing.kind === "file" ? { ...existing, mode: 0 }
+          : { kind: "dir" as const, files: Object.fromEntries(Object.entries(existing.files).map(([name, file]) => [name, { ...file, mode: 0 }])), dirs: existing.dirs };
+      const existingHash = normalizedExisting === null ? undefined : sha256Hex(canonicalJsonString(normalizedExisting));
+      await writeTextFile(path.join(stateDir, "ownership.json"), JSON.stringify({ version: 1, entries: [{ id: "demo", targetId: "codex", kind: "skill", adapter: "codex", path: destination, sha256: existingHash, installedAt: "2026-01-01T00:00:00.000Z" }] }));
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: skillsRoot }] };
+      const applied = await applyPlan(ctx);
+      expect(await fs.readFile(path.join(destination, "SKILL.md"), "utf8")).toContain("New content.");
       await rollbackApplication(ctx, applied.applicationId);
-      expect(await fs.readFile(config, "utf8")).toContain('command = "old"');
+      expect(await fs.readFile(path.join(destination, "SKILL.md"), "utf8")).toContain("Old content.");
       expect(JSON.parse(await fs.readFile(path.join(stateDir, "ownership.json"), "utf8")).entries).toHaveLength(1);
     });
   });
@@ -209,51 +276,54 @@ describe("plan/apply/rollback", () => {
     });
   });
 
-  test("adopts a native MCP and remaps its owned config", async () => {
+  test("adopts a native skill and remaps its owned skills root", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
       const stateDir = path.join(directory, "state");
+      const sourceSkills = path.join(directory, "codex", "skills");
+      const nextSkills = path.join(directory, "codex-next", "skills");
       const config = path.join(directory, "codex", "config.toml");
       await createStore(store, {});
-      await writeTextFile(config, "[mcp_servers.legacy]\ncommand = \"node\"\nargs = []\nenv = {}\n");
-      await writeTextFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "m1", sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config, skills: path.join(directory, "codex", "skills") } } }));
-      const ctx: EngineContext = { storeRoot: store, stateDir, machineId: "m1", targets: [{ id: "codex", adapter: "codex", config, skills: path.join(directory, "codex", "skills") }] };
+      await writeTextFile(path.join(sourceSkills, "legacy", "SKILL.md"), skillMarkdown("legacy", "Legacy skill."));
+      await writeTextFile(path.join(stateDir, "machine.json"), JSON.stringify({ machine: "m1", sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config, skills: sourceSkills } } }));
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId: "m1", targets: [{ id: "codex", adapter: "codex", config, skills: sourceSkills }] };
       const result = await adoptItems(ctx);
       expect(result.adopted).toContain("codex/legacy");
       expect((await planMachine(ctx)).conflicts).toEqual([]);
-      await fs.appendFile(config, "\n[mcp_servers.manual]\ncommand = \"manual\"\n");
-      const nextConfig = path.join(directory, "codex-next", "config.toml");
-      await remapTarget(ctx, "codex", { config: nextConfig });
-      expect(await fs.readFile(nextConfig, "utf8")).toContain("[mcp_servers.legacy]");
-      const oldConfig = await fs.readFile(config, "utf8");
-      expect(oldConfig).not.toContain("[mcp_servers.legacy]");
-      expect(oldConfig).toContain("[mcp_servers.manual]");
+      await writeTextFile(path.join(sourceSkills, "manual", "SKILL.md"), skillMarkdown("manual", "User skill."));
+      await remapTarget(ctx, "codex", { skills: nextSkills });
+      expect(await fs.readFile(path.join(nextSkills, "legacy", "SKILL.md"), "utf8")).toContain("Legacy skill.");
+      expect(await fs.readFile(path.join(sourceSkills, "manual", "SKILL.md"), "utf8")).toContain("User skill.");
+      await expect(fs.access(path.join(sourceSkills, "legacy"))).rejects.toThrow();
       const journals = (await fs.readdir(path.join(stateDir, "backups"))).filter((name) => name.endsWith(".json"));
       const remapJournal = await Promise.all(journals.map(async (name) => ({ name, raw: JSON.parse(await fs.readFile(path.join(stateDir, "backups", name), "utf8")) as { entries?: { originalPath: string }[] } })));
       const remapFile = remapJournal.find((item) => item.raw.entries?.some((entry) => entry.originalPath === path.join(stateDir, "machine.json")))?.name;
       expect(remapFile).toBeDefined();
       await rollbackApplication(ctx, path.basename(remapFile!, ".json"));
-      expect(await fs.readFile(config, "utf8")).toContain("[mcp_servers.legacy]");
-      await expect(fs.access(nextConfig)).rejects.toThrow();
+      expect(await fs.readFile(path.join(sourceSkills, "legacy", "SKILL.md"), "utf8")).toContain("Legacy skill.");
+      await expect(fs.access(path.join(nextSkills, "legacy"))).rejects.toThrow();
     });
   });
 
   test("rolls back earlier skills, manifests, and ownership if a later adoption commit fails", async () => {
     await withTempDir(async (directory) => {
-      const store = path.join(directory, "store"); const stateDir = path.join(directory, "state"); const config = path.join(directory, "config", ".cursor", "mcp.json"); const skills = path.join(directory, "config", ".cursor", "skills");
+      const store = path.join(directory, "store");
+      const stateDir = path.join(directory, "state");
+      const skills = path.join(directory, "config", ".cursor", "skills");
       await createStore(store, { machineId: "test" });
-      await writeTextFile(config, JSON.stringify({ mcpServers: { fixture: { command: "node", args: ["fixture"] } } }));
       await writeTextFile(path.join(skills, "fixture-skill", "SKILL.md"), skillMarkdown("fixture-skill", "Fixture skill."));
-      const machineManifest = path.join(store, "machines", "test", "config.json"); const machineBefore = await fs.readFile(machineManifest, "utf8");
+      await writeTextFile(path.join(skills, "fixture-two", "SKILL.md"), skillMarkdown("fixture-two", "Second fixture."));
+      const machineManifest = path.join(store, "machines", "test", "config.json");
+      const machineBefore = await fs.readFile(machineManifest, "utf8");
       const sharedManifest = path.join(store, "shared", "config.json");
-      const ctx: EngineContext = { storeRoot: store, stateDir, machineId: "test", targets: [{ id: "cursor", adapter: "cursor", config, skills }] };
+      const ctx: EngineContext = { storeRoot: store, stateDir, machineId: "test", targets: [{ id: "cursor", adapter: "cursor", config: path.join(directory, "config", ".cursor", "mcp.json"), skills }] };
       await expect(adoptItems(ctx, {
         groups: [
-          { ids: ["fixture-skill"], scope: "machine", targets: ["cursor"], kind: "skill" },
-          { ids: ["fixture"], scope: "shared", targets: ["cursor"], kind: "mcp" },
+          { ids: ["fixture-skill"], scope: "machine", targets: ["cursor"] },
+          { ids: ["fixture-two"], scope: "shared", targets: ["cursor"] },
         ],
-        validateManifest: async manifest => {
-          if (manifest.mcps?.fixture) {
+        validateManifest: async (manifest) => {
+          if (manifest.skills?.["fixture-two"]) {
             await fs.rm(sharedManifest);
             await fs.mkdir(sharedManifest);
           }
@@ -261,9 +331,9 @@ describe("plan/apply/rollback", () => {
       })).rejects.toThrow("manifest changed during adoption");
       expect(await fs.readFile(machineManifest, "utf8")).toBe(machineBefore);
       expect(await Bun.file(path.join(store, "machines", "test", "skills", "fixture-skill", "SKILL.md")).exists()).toBe(false);
+      expect(await Bun.file(path.join(store, "shared", "skills", "fixture-two", "SKILL.md")).exists()).toBe(false);
       expect(await Bun.file(path.join(stateDir, "ownership.json")).exists()).toBe(false);
       expect((await fs.stat(sharedManifest)).isDirectory()).toBe(true);
-      expect(JSON.parse(await fs.readFile(config, "utf8"))).toMatchObject({ mcpServers: { fixture: { command: "node" } } });
     });
   });
 
@@ -292,46 +362,54 @@ describe("plan/apply/rollback", () => {
     });
   });
 
-
-  test("applies resolved per-adapter MCP specs", async () => {
+  test("applies a skill only to its target adapters", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "base", args: ["base.js"], overrides: { codex: { command: "codex-specific" }, cursor: { enabled: false } } } } } });
-      const codexConfig = path.join(directory, "codex", "config.toml");
-      const cursorConfig = path.join(directory, "cursor", "mcp.json");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: { targets: ["codex"] } } },
+        sharedSkills: { demo: skillMarkdown("demo", "Codex only.") },
+      });
+      const codexSkills = path.join(directory, "codex", "skills");
+      const cursorSkills = path.join(directory, "cursor", "skills");
       const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [
-        { id: "codex", adapter: "codex", config: codexConfig, skills: path.join(directory, "codex", "skills") },
-        { id: "cursor", adapter: "cursor", config: cursorConfig, skills: path.join(directory, "cursor", "skills") },
+        { id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: codexSkills },
+        { id: "cursor", adapter: "cursor", config: path.join(directory, "cursor", "mcp.json"), skills: cursorSkills },
       ] };
       await applyPlan(ctx);
-      expect(await fs.readFile(codexConfig, "utf8")).toContain('command = "codex-specific"');
-      await expect(fs.access(cursorConfig)).rejects.toThrow();
+      expect(await fs.readFile(path.join(codexSkills, "demo", "SKILL.md"), "utf8")).toContain("Codex only.");
+      await expect(fs.access(path.join(cursorSkills, "demo"))).rejects.toThrow();
     });
   });
 
-  test("removes an owned MCP when its target adapter is dropped", async () => {
+  test("removes an owned skill when its target adapter is dropped", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node", targets: ["codex", "cursor"] } } } });
-      const codexConfig = path.join(directory, "codex.toml");
-      const cursorConfig = path.join(directory, "cursor.json");
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: { targets: ["codex", "cursor"] } } },
+        sharedSkills: { demo: skillMarkdown("demo", "Demo skill.") },
+      });
+      const codexSkills = path.join(directory, "codex-skills");
+      const cursorSkills = path.join(directory, "cursor-skills");
       const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [
-        { id: "codex", adapter: "codex", config: codexConfig, skills: path.join(directory, "codex-skills") },
-        { id: "cursor", adapter: "cursor", config: cursorConfig, skills: path.join(directory, "cursor-skills") },
+        { id: "codex", adapter: "codex", config: path.join(directory, "codex.toml"), skills: codexSkills },
+        { id: "cursor", adapter: "cursor", config: path.join(directory, "cursor.json"), skills: cursorSkills },
       ] };
       await applyPlan(ctx);
-      await writeTextFile(path.join(store, "shared", "config.json"), JSON.stringify({ mcps: { demo: { command: "node", targets: ["codex"] } } }));
+      await writeTextFile(path.join(store, "shared", "config.json"), JSON.stringify({ skills: { demo: { targets: ["codex"] } } }));
       expect((await planMachine(ctx)).actions).toContainEqual(expect.objectContaining({ id: "demo", targetId: "cursor", action: "remove" }));
       await applyPlan(ctx);
-      expect((await fs.readFile(codexConfig, "utf8"))).toContain("[mcp_servers.demo]");
-      expect((await fs.readFile(cursorConfig, "utf8"))).not.toContain("demo");
+      expect(await Bun.file(path.join(codexSkills, "demo", "SKILL.md")).exists()).toBe(true);
+      await expect(fs.access(path.join(cursorSkills, "demo"))).rejects.toThrow();
     });
   });
 
   test("supports repeated targets for one adapter without false remap conflicts", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node" } } } });
+      const machineId = await createStore(store, {
+        shared: { skills: { demo: {} } },
+        sharedSkills: { demo: skillMarkdown("demo", "Demo skill.") },
+      });
       const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [
         { id: "cursor-one", adapter: "cursor", config: path.join(directory, "one.json"), skills: path.join(directory, "one-skills") },
         { id: "cursor-two", adapter: "cursor", config: path.join(directory, "two.json"), skills: path.join(directory, "two-skills") },
@@ -357,71 +435,37 @@ describe("plan/apply/rollback", () => {
     });
   });
 
-  test("manages Grok Build and standalone Cursor side by side", async () => {
+  test("manages skills for Grok Build and standalone Cursor side by side", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
-      const cursorConfig = path.join(directory, ".cursor", "mcp.json");
-      const grokConfig = path.join(directory, ".grok", "config.toml");
       const cursorSkills = path.join(directory, ".cursor", "skills");
       const grokSkills = path.join(directory, ".grok", "skills");
-      await writeTextFile(cursorConfig, '{"mcpServers":{"cursor-existing":{"command":"node"}}}\n');
-      await writeTextFile(grokConfig, 'model = "grok-test"\n\n[features]\nfast = true\n');
       const machineId = await createStore(store, {
-        shared: {
-          skills: { shared_guide: { enabled: true } },
-          mcps: { local_tool: { command: "node", args: ["server.js"], env: { MODE: "fixture" }, targets: ["cursor", "grok"] } },
-        },
+        shared: { skills: { shared_guide: { enabled: true } } },
         sharedSkills: { shared_guide: "---\nname: shared_guide\ndescription: Shared fixture.\n---\n# Shared\n" },
       });
       const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, targets: [
-        { id: "cursor", adapter: "cursor", config: cursorConfig, skills: cursorSkills },
-        { id: "grok", adapter: "grok", config: grokConfig, skills: grokSkills },
+        { id: "cursor", adapter: "cursor", config: path.join(directory, ".cursor", "mcp.json"), skills: cursorSkills },
+        { id: "grok", adapter: "grok", config: path.join(directory, ".grok", "config.toml"), skills: grokSkills },
       ] };
       await applyPlan(ctx);
-      expect(JSON.parse(await fs.readFile(cursorConfig, "utf8"))).toMatchObject({ mcpServers: { "cursor-existing": { command: "node" }, local_tool: { command: "node", args: ["server.js"] } } });
-      const grokDoc = await ADAPTER_REGISTRY.grok.readDocument(grokConfig);
-      expect(grokDoc.readEntries().map((entry) => entry.id)).toEqual(["local_tool"]);
-      expect(grokDoc.render()).toContain('model = "grok-test"');
-      expect(grokDoc.render()).toContain("[features]\nfast = true");
-      expect(grokDoc.render()).toContain('enabled = true');
       expect(await fs.readFile(path.join(cursorSkills, "shared_guide", "SKILL.md"), "utf8")).toContain("Shared fixture");
       expect(await fs.readFile(path.join(grokSkills, "shared_guide", "SKILL.md"), "utf8")).toContain("Shared fixture");
     });
   });
 
-  test("verify finds the Grok CLI in its home when it is missing from PATH", async () => {
-    await withTempDir(async (directory) => {
-      const grokHome = path.join(directory, ".grok");
-      const executable = path.join(grokHome, "bin", process.platform === "win32" ? "grok.exe" : "grok");
-      await fs.mkdir(path.dirname(executable), { recursive: true });
-      await fs.writeFile(executable, "fixture executable");
-      if (process.platform !== "win32") await fs.chmod(executable, 0o755);
-      const target = { id: "grok", adapter: "grok" as const, config: path.join(grokHome, "config.toml"), skills: path.join(grokHome, "skills") };
-      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", targets: [target] };
-      let observedCommand: readonly string[] = [];
-      let observedHome: string | undefined;
-      const results = await runVerify(ctx, {
-        resolveExecutable: async () => null,
-        run: async (command, _timeout, env) => { observedCommand = command; observedHome = env?.["GROK_HOME"]; return { code: 0, output: "" }; },
-      });
-      expect(results).toEqual([{ targetId: "grok", status: "verified", message: "native CLI responded" }]);
-      expect(observedCommand[0]).toBe(await fs.realpath(executable));
-      expect(observedCommand.slice(1)).toEqual(["mcp", "list"]);
-      expect(observedHome).toBe(grokHome);
-    });
-  });
-
-  test("doctor and verify stay bounded when installed tools respond", async () => {
+  test("doctor reports missing target paths only for installed adapters", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
       const machineId = await createStore(store, {});
-      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, homeDir: directory, env: { PATH: "" }, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "config.toml"), skills: path.join(directory, "skills") }] };
-      expect((await runDoctor(ctx)).ok).toBe(true);
-      const verified = await runVerify(ctx, { resolveExecutable: async (name) => name === "codex" ? path.join(directory, "codex") : null, run: async (command, _timeout, env) => ({ code: command[0] === path.join(directory, "codex") && env?.["CODEX_HOME"] === path.dirname(path.join(directory, "config.toml")) ? 0 : 1, output: "ok" }) });
-      expect(verified[0]?.status).toBe("verified");
-      const cursor = { ...ctx, targets: [{ id: "cursor", adapter: "cursor" as const, config: path.join(directory, "cursor.json"), skills: path.join(directory, "skills") }] };
-      const cursorVerify = await runVerify(cursor, { resolveExecutable: async (name) => name === "agent" ? path.join(directory, "Cursor", "agent") : null, run: async (command) => command[1] === "--version" ? ({ code: 0, output: "Grok agent 1.0" }) : ({ code: 0, output: "should not run" }) });
-      expect(cursorVerify).toEqual([]);
+      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, homeDir: directory, env: { PATH: "" }, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, "codex", "config.toml"), skills: path.join(directory, "codex", "skills") }] };
+      const absent = await runDoctor(ctx);
+      expect(absent.findings).toEqual([]);
+      expect(absent.ok).toBe(true);
+      const installed = await runDoctor(ctx, { resolveExecutable: async (name) => name === "codex" ? path.join(directory, "codex") : null });
+      expect(installed.ok).toBe(true);
+      expect(installed.findings.some((finding) => finding.message.includes("target config directory is missing: codex"))).toBe(true);
+      expect(installed.findings.some((finding) => finding.message.includes("target skills directory is missing: codex"))).toBe(true);
     });
   });
 
@@ -445,7 +489,7 @@ describe("plan/apply/rollback", () => {
     });
   });
 
-  test("doctor hides stale adapter paths when its CLI is absent, but keeps errors for an installed custom target", async () => {
+  test("doctor hides stale adapter paths when its CLI is absent, but keeps warnings for an installed custom target", async () => {
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
       const machineId = await createStore(store, {});
@@ -459,23 +503,7 @@ describe("plan/apply/rollback", () => {
         resolveExecutable: async (name) => name === "codex" ? "/tools/codex" : null,
       });
       expect(installed.findings.some((finding) => finding.message.includes("target skills directory is missing: codex-custom"))).toBe(true);
-      expect(installed.findings.some((finding) => finding.level === "error" && finding.message.includes("cannot read target config for codex-custom"))).toBe(true);
-    });
-  });
-
-  test("doctor gates native login instructions on whether the configured harness CLI is installed", async () => {
-    await withTempDir(async (directory) => {
-      const store = path.join(directory, "store");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { url: "https://example.test/mcp", oauth: { mode: "native" }, targets: ["codex"] } } } });
-      const target = { id: "codex-custom", adapter: "codex" as const, config: path.join(directory, "custom", "config.toml"), skills: path.join(directory, "custom", "skills") };
-      await fs.mkdir(path.dirname(target.config), { recursive: true });
-      await fs.mkdir(target.skills, { recursive: true });
-      await fs.writeFile(target.config, "\n");
-      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, env: { PATH: "" }, targets: [target] };
-      const absent = await runDoctor(ctx);
-      expect(absent.findings.some((finding) => finding.message.includes("codex mcp login"))).toBe(false);
-      const installed = await runDoctor(ctx, { resolveExecutable: async (name) => name === "codex" ? "/tools/codex" : null });
-      expect(installed.findings.some((finding) => finding.message.includes("codex mcp login"))).toBe(true);
+      expect(installed.findings.some((finding) => finding.level === "error")).toBe(false);
     });
   });
 
@@ -495,7 +523,17 @@ describe("plan/apply/rollback", () => {
     });
   });
 
-  test("doctor and verify inspect installed agents with no existing config using machine home", async () => {
+  test("doctor reports an enabled skill that cannot be resolved", async () => {
+    await withTempDir(async (directory) => {
+      const store = path.join(directory, "store");
+      const machineId = await createStore(store, { shared: { skills: { broken: { enabled: true } } } });
+      const doctor = await runDoctor({ storeRoot: store, stateDir: path.join(directory, "state"), machineId, env: { PATH: "" } });
+      expect(doctor.ok).toBe(false);
+      expect(doctor.findings.some((finding) => finding.message.includes("skill scope is invalid"))).toBe(true);
+    });
+  });
+
+  test("doctor inspects installed agents with no existing config using machine home", async () => {
     if (process.platform === "win32") return;
     await withTempDir(async (directory) => {
       const store = path.join(directory, "store");
@@ -513,88 +551,6 @@ describe("plan/apply/rollback", () => {
       const doctor = await runDoctor(ctx);
       expect(doctor.findings.some((finding) => finding.message.includes("target config directory is missing: codex"))).toBe(true);
       expect(doctor.findings.some((finding) => finding.message.includes("target skills directory is missing: codex"))).toBe(true);
-      const verify = await runVerify(ctx, { run: async (command, _timeout, env) => {
-        expect(command[0]).toBe(await fs.realpath(codex));
-        expect(env?.HOME).toBe(machineHome);
-        return { code: 0, output: "ok" };
-      } });
-      expect(verify).toEqual([{ targetId: "codex", status: "verified", message: "native CLI responded" }]);
-    });
-  });
-
-  test("verify discovers a new CLI through its resolver and looks up its executable once", async () => {
-    await withTempDir(async (directory) => {
-      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", homeDir: directory, env: { PATH: "" } };
-      const lookups: string[] = [];
-      const results = await runVerify(ctx, {
-        resolveExecutable: async (name) => {
-          lookups.push(name);
-          return name === "codex" ? "/tools/codex" : null;
-        },
-        run: async (command, _timeout, env) => {
-          expect(command[0]).toBe("/tools/codex");
-          expect(env?.CODEX_HOME).toBe(path.join(directory, ".codex"));
-          return { code: 0, output: "ok" };
-        },
-      });
-      expect(results).toEqual([{ targetId: "codex", status: "verified", message: "native CLI responded" }]);
-      expect(lookups.filter((name) => name === "codex")).toHaveLength(1);
-    });
-  });
-
-  test("verify stays quiet for a configured adapter whose CLI is not installed", async () => {
-    await withTempDir(async (directory) => {
-      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", homeDir: directory, env: { PATH: "" }, targets: [{ id: "codex", adapter: "codex", config: path.join(directory, ".codex", "config.toml"), skills: path.join(directory, ".codex", "skills") }] };
-      expect(await runVerify(ctx)).toEqual([]);
-    });
-  });
-
-  test("status plan reports harness capability warnings only when the target is installed", async () => {
-    await withTempDir(async (directory) => {
-      const store = path.join(directory, "store");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "example", env: { TOKEN: "${EXAMPLE_TOKEN}" }, targets: ["antigravity"] } } } });
-      const config = path.join(directory, "antigravity", "mcp_config.json");
-      const target = { id: "antigravity", config, skills: path.join(directory, "antigravity", "skills") };
-      const ctx: EngineContext = { storeRoot: store, stateDir: path.join(directory, "state"), machineId, env: { PATH: "" }, targets: [target] };
-      expect((await planMachine(ctx)).warnings).toEqual([]);
-      await fs.mkdir(path.dirname(config), { recursive: true });
-      await fs.writeFile(config, "{}\n");
-      expect((await planMachine(ctx)).warnings).toContain("Antigravity does not interpolate environment variables for demo; use proxy-managed auth or literal values.");
-    });
-  });
-
-  test("verify skips adapter targets whose CLIs cannot read the configured paths", async () => {
-    await withTempDir(async (directory) => {
-      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", env: { PATH: "" }, targets: [
-        { id: "codex-custom", adapter: "codex", config: path.join(directory, "custom.toml"), skills: path.join(directory, "skills") },
-        { id: "opencode-custom", adapter: "opencode", config: path.join(directory, "opencode.json"), skills: path.join(directory, "skills") },
-        { id: "cursor-custom", adapter: "cursor", config: path.join(directory, "mcp.json"), skills: path.join(directory, "skills") },
-        { id: "antigravity", adapter: "antigravity", config: path.join(directory, "mcp_config.json"), skills: path.join(directory, "skills") },
-      ] };
-      const result = await runVerify(ctx, { resolveExecutable: async (name) => ["codex", "opencode", "cursor-agent", "agy"].includes(name) ? "/bin/tool" : null, run: async () => ({ code: 0, output: "ok" }) });
-      expect(result.map((item) => item.status)).toEqual(["skipped", "skipped", "skipped", "skipped"]);
-    });
-  });
-
-  test("verify skips custom Claude files and isolates OpenCode from project config shadowing", async () => {
-    await withTempDir(async (directory) => {
-      const customClaude = { id: "claude-custom", adapter: "claude-code" as const, config: path.join(directory, "custom.json"), skills: path.join(directory, "skills") };
-      const opencodeConfig = path.join(directory, ".config", "opencode", "opencode.json");
-      const ctx: EngineContext = { storeRoot: path.join(directory, "store"), stateDir: path.join(directory, "state"), machineId: "m1", env: { PATH: "" }, targets: [
-        customClaude,
-        { id: "opencode", adapter: "opencode", config: opencodeConfig, skills: path.join(directory, "opencode-skills") },
-      ] };
-      let openCodeCwd = "";
-      const result = await runVerify(ctx, { resolveExecutable: async (name) => ["claude", "opencode"].includes(name) ? "/bin/tool" : null, run: async (_command, _timeout, _env, cwd) => {
-        openCodeCwd = cwd ?? "";
-        expect(cwd).toBeTruthy();
-        expect(await fs.readdir(cwd!)).toEqual([]);
-        return { code: 0, output: "ok" };
-      } });
-      expect(result[0]).toMatchObject({ status: "skipped", message: expect.stringContaining("Claude Code") });
-      expect(result[1]?.status).toBe("verified");
-      expect(openCodeCwd).not.toBe(directory);
-      await expect(fs.access(openCodeCwd)).rejects.toThrow();
     });
   });
 
@@ -637,7 +593,7 @@ describe("plan/apply/rollback", () => {
     });
   });
 
-  test("rolls back across symlinked stateDir spellings, explicit machineConfigPath, and aliased config remaps", async () => {
+  test("rolls back across symlinked stateDir spellings, explicit machineConfigPath, and aliased skills remaps", async () => {
     if (process.platform === "win32") return;
     await withTempDir(async (directory) => {
       const realBase = path.join(directory, "real-base");
@@ -648,73 +604,24 @@ describe("plan/apply/rollback", () => {
       const aliasState = path.join(aliasBase, "state");
       const realState = path.join(realBase, "state");
       const explicitMachinePath = path.join(realBase, "local", "machine.json");
-      const realConfig = path.join(realBase, "codex", "config.toml");
-      const aliasConfig = path.join(aliasBase, "codex", "config.toml");
-      const skills = path.join(realBase, "codex", "skills");
-      const machineId = await createStore(store, { shared: { mcps: { demo: { command: "node" } } } });
-      await writeTextFile(explicitMachinePath, JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config: realConfig, skills } } }));
+      const realSkills = path.join(realBase, "codex", "skills");
+      const aliasRemappedSkills = path.join(aliasBase, "remapped-skills");
+      const machineId = await createStore(store, { shared: { skills: { demo: {} } }, sharedSkills: { demo: "---\nname: demo\ndescription: Demo\n---\n" } });
+      await writeTextFile(explicitMachinePath, JSON.stringify({ machine: machineId, sync: { mode: "folder", storePath: store }, targets: { codex: { adapter: "codex", config: path.join(realBase, "codex", "config.toml"), skills: realSkills } } }));
       const applyCtx: EngineContext = { storeRoot: store, stateDir: aliasState, machineId, machineConfigPath: explicitMachinePath };
       const applied = await applyPlan(applyCtx);
       // Roll back via the physical stateDir spelling after applying through the symlinked alias.
       await rollbackApplication({ storeRoot: store, stateDir: realState, machineId, machineConfigPath: explicitMachinePath }, applied.applicationId);
       await applyPlan(applyCtx);
-      // Remapping to an alternate symlink spelling of the same config file succeeds and can be rolled back.
-      await remapTarget(applyCtx, "codex", { config: aliasConfig });
+      // Remapping to an alternate symlink spelling of the skills root succeeds and can be rolled back.
+      await remapTarget(applyCtx, "codex", { skills: aliasRemappedSkills });
       const backupFiles = (await fs.readdir(path.join(realState, "backups"))).filter((f) => f.endsWith(".json"));
       const parsedBackups = await Promise.all(backupFiles.map(async (f) => ({ id: f.replace(/\.json$/, ""), raw: JSON.parse(await fs.readFile(path.join(realState, "backups", f), "utf8")) as { entries?: { originalPath: string }[] } })));
       const remapId = parsedBackups.find((b) => b.raw.entries?.some((e) => e.originalPath === explicitMachinePath))!.id;
       await rollbackApplication({ storeRoot: store, stateDir: realState, machineId, machineConfigPath: explicitMachinePath }, remapId);
-      const restoredMachine = JSON.parse(await fs.readFile(explicitMachinePath, "utf8")) as { targets: { codex: { config: string } } };
-      expect(restoredMachine.targets.codex.config).toBe(realConfig);
-
-      // Applying across two sibling targets that alias the same physical config succeeds cleanly.
-      const dualCtx: EngineContext = { storeRoot: store, stateDir: path.join(realBase, "dual-state"), machineId, targets: [
-        { id: "codex-a", adapter: "codex", config: realConfig, skills: path.join(realBase, "s1") },
-        { id: "codex-b", adapter: "codex", config: aliasConfig, skills: path.join(realBase, "s2") },
-      ] };
-      const dualApplied = await applyPlan(dualCtx, { force: true });
-      // Replacing a backup snapshot file inside backups/ with a symlink (even pointing inside stateDir) is rejected as a symlink.
-      const backupFile = path.join(realBase, "dual-state", "backups", dualApplied.applicationId, "0.json");
-      const decoy = path.join(realBase, "dual-state", "decoy.json");
-      await fs.copyFile(backupFile, decoy);
-      await fs.rm(backupFile);
-      await fs.symlink(decoy, backupFile);
-      await expect(rollbackApplication(dualCtx, dualApplied.applicationId)).rejects.toThrow(/symbolic link|symlink/i);
-
-      // Incompatible adapters targeting aliases of the same physical config are rejected during planning.
-      const sharedJson = path.join(realBase, "shared.json");
-      const aliasSharedJson = path.join(aliasBase, "shared.json");
-      await expect(planMachine({ storeRoot: store, stateDir: path.join(realBase, "mixed-state"), machineId, targets: [
-        { id: "cursor", adapter: "cursor", config: sharedJson, skills: path.join(realBase, "cs") },
-        { id: "opencode", adapter: "opencode", config: aliasSharedJson, skills: path.join(realBase, "os") },
-      ] })).rejects.toThrow("incompatible adapters");
-
-      // Legacy ownership row without targetId using a symlinked config path is cleanly removed on apply.
-      const legacyState = path.join(realBase, "legacy-state");
-      const legacyStore = path.join(realBase, "legacy-store");
-      await createStore(legacyStore, {});
-      await writeTextFile(realConfig, '[mcp_servers.demo]\ncommand = "node"\n');
-      const legacyHash = sha256Hex(canonicalJsonString({ command: "node" }));
-      await writeTextFile(path.join(legacyState, "ownership.json"), JSON.stringify({
-        version: 1,
-        entries: [{ id: "demo", kind: "mcp", adapter: "codex", path: aliasConfig, sha256: legacyHash, installedAt: "2026-01-01T00:00:00.000Z" }],
-      }));
-      const legacyCtx: EngineContext = { storeRoot: legacyStore, stateDir: legacyState, machineId, targets: [
-        { id: "codex", adapter: "codex", config: realConfig, skills: path.join(realBase, "ls") },
-      ] };
-      await applyPlan(legacyCtx);
-      const afterLegacy = JSON.parse(await fs.readFile(path.join(legacyState, "ownership.json"), "utf8")) as { entries: unknown[] };
-      expect(afterLegacy.entries).toEqual([]);
-
-      // Mixed adapters targeting hard-linked aliases of the same config file are rejected during planning.
-      const hardA = path.join(realBase, "hard-a.json");
-      const hardB = path.join(realBase, "hard-b.json");
-      await writeTextFile(hardA, "{}");
-      await fs.link(hardA, hardB);
-      await expect(planMachine({ storeRoot: store, stateDir: path.join(realBase, "hard-state"), machineId, targets: [
-        { id: "cursor", adapter: "cursor", config: hardA, skills: path.join(realBase, "hcs") },
-        { id: "opencode", adapter: "opencode", config: hardB, skills: path.join(realBase, "hos") },
-      ] })).rejects.toThrow("incompatible adapters");
+      const restoredMachine = JSON.parse(await fs.readFile(explicitMachinePath, "utf8")) as { targets: { codex: { skills: string } } };
+      expect(restoredMachine.targets.codex.skills).toBe(realSkills);
+      await expect(fs.access(path.join(aliasRemappedSkills, "demo"))).rejects.toThrow();
 
       // Legacy skill ownership row without targetId and with a symlinked ancestor is removed when disabled.
       const legacySkillStore = path.join(realBase, "legacy-skill-store");
@@ -858,49 +765,6 @@ describe("plan/apply/rollback", () => {
         await fs.chmod(sourceSkill, 0o755).catch(() => undefined);
         await fs.chmod(sourceNested, 0o755).catch(() => undefined);
       }
-    });
-  });
-
-  test("adopt and doctor ignore provider-default MCPs while preserving them in native configs", async () => {
-    await withTempDir(async (directory) => {
-      const store = path.join(directory, "store");
-      const state = path.join(directory, "state");
-      const config = path.join(directory, "codex", "config.toml");
-      const skills = path.join(directory, "codex", "skills");
-      const machineId = await createStore(store, {});
-      await writeTextFile(
-        config,
-        '[mcp_servers.node_repl]\ncommand = "definitely-not-on-path-node-repl"\nargs = []\n\n'
-        + '[mcp_servers.bundled]\ncommand = "C:\\\\Users\\\\Ethan\\\\AppData\\\\Local\\\\OpenAI\\\\Codex\\\\bin\\\\deadbeef\\\\helper.exe"\nargs = []\n\n'
-        + '[mcp_servers.user_mcp]\ncommand = "node"\nargs = ["server.js"]\n',
-      );
-      await fs.mkdir(skills, { recursive: true });
-      const ctx: EngineContext = {
-        storeRoot: store,
-        stateDir: state,
-        machineId,
-        targets: [{ id: "codex", adapter: "codex", config, skills }],
-      };
-
-      const result = await adoptItems(ctx);
-      expect(result.adopted).toEqual(["codex/user_mcp"]);
-      expect(result.skipped).toEqual([
-        "codex/bundled: provider default MCP",
-        "codex/node_repl: provider default MCP",
-      ]);
-
-      const doctor = await runDoctor(ctx, {
-        resolveExecutable: async name => name === "codex" ? path.join(directory, "codex-cli") : null,
-      });
-      expect(doctor.findings.some(finding => finding.message.includes("node_repl"))).toBe(false);
-      expect(doctor.findings.some(finding => finding.message.includes("codex/user_mcp"))).toBe(true);
-
-      // Applying a new Trousse-managed MCP preserves Codex's untouched default entry.
-      await writeTextFile(path.join(store, "shared", "config.json"), JSON.stringify({ mcps: { added: { command: "node", args: ["added.js"] } } }));
-      await applyPlan(ctx);
-      const rendered = await fs.readFile(config, "utf8");
-      expect(rendered).toContain("[mcp_servers.node_repl]");
-      expect(rendered).toContain("[mcp_servers.added]");
     });
   });
 });

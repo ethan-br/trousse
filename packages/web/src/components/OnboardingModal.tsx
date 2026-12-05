@@ -88,11 +88,11 @@ export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: 
       </div>
 
       <div className="onboarding-intro">
-        <p>Copy skills and MCP servers from your tools into Trousse so you can manage them here.</p>
+        <p>Copy skills from your tools into Trousse so you can manage them here.</p>
         {hasExistingConfig && <p>Your existing Trousse settings stay in place.</p>}
       </div>
 
-      {scan.status === "loading" && <div className="onboarding-loading" role="status"><span className="loader" />Checking for skills and MCP servers…</div>}
+      {scan.status === "loading" && <div className="onboarding-loading" role="status"><span className="loader" />Checking for skills…</div>}
       {scan.status === "failed" && <div className="onboarding-message onboarding-error" role="alert">
         <strong>Couldn’t check your tool configs</strong>
         <p>{scan.message}</p>
@@ -104,8 +104,8 @@ export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: 
           <h3 id="onboarding-items-title">1. Choose what to adopt</h3>
           {items.length ? <>
             <p>{hasAdoptableItems ? "New items start selected. Already adopted items are shown for reference." : "Everything found is already managed by Trousse."}</p>
-            {items.map(({ key, kind, source, sources, adopted, selected }) => {
-              const itemLabel = `${source.name}, ${kind === "skill" ? "skill" : "MCP server"}`;
+            {items.map(({ key, source, sources, adopted, selected }) => {
+              const itemLabel = `${source.name}, skill`;
               const disabled = busy || Boolean(adoptionResult);
               return <div className="adopt-item" key={key}>
                 <label className="adopt-item-main">
@@ -114,7 +114,7 @@ export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: 
                     aria-label={adopted ? `${itemLabel}, already adopted` : itemLabel} />
                   <span className="onboarding-item-copy">
                     <strong>{source.name}</strong>
-                    <small>{kind === "skill" ? "Skill" : "MCP server"} · {source.targetId ?? source.harness}</small>
+                    <small>Skill · {source.targetId ?? source.harness}</small>
                     <code>{source.path}</code>
                   </span>
                 </label>
@@ -134,7 +134,7 @@ export function OnboardingModal({ onClose, machine, isHub, hasExistingConfig }: 
               </div>;
             })}
           </> : <div className="onboarding-message">
-            <strong>No skills or MCP servers found</strong>
+            <strong>No skills found</strong>
             <p>{result.harnesses.length
               ? "Add an item to one of the tools below, then scan again."
               : <>Trousse has no configured tool locations. Run <code>trousse init</code> {isHub ? "on the Hub host" : "for this workspace"} to detect supported tools, then scan again.</>}</p>

@@ -3,11 +3,12 @@
   "version": "0.0.2",
   "private": true,
   "type": "module",
-  "bin": { "trousse": "./src/index.ts" },
+  "bin": {
+    "trousse": "./src/index.ts"
+  },
   "dependencies": {
     "@trousse/core": "workspace:*",
     "@trousse/daemon": "workspace:*",
-    "@trousse/proxy": "workspace:*",
     "@trousse/sync": "workspace:*",
     "effect": "^3.22.5"
   }

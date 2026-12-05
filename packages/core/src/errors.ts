@@ -39,28 +39,11 @@ export class AdapterParseError extends Data.TaggedError("AdapterParseError")<{
 }> {}
 
 /**
- * The store is encrypted and currently locked.
- */
-export class VaultLockedError extends Data.TaggedError("VaultLockedError")<{
-  readonly message: string;
-}> {}
-
-/**
  * The store contains sync conflict copies that must be resolved by hand.
  */
 export class SyncConflictError extends Data.TaggedError("SyncConflictError")<{
   readonly message: string;
   readonly files: readonly string[];
-}> {}
-
-/**
- * An MCP server needs credentials before it can be used.
- */
-export class AuthRequiredError extends Data.TaggedError("AuthRequiredError")<{
-  readonly mcp: string;
-  readonly adapter: string;
-  readonly message: string;
-  readonly hint?: string;
 }> {}
 
 /**

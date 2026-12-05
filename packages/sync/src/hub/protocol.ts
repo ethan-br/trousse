@@ -6,8 +6,8 @@ export const PeerHeartbeat = Schema.Struct({ type: Schema.Literal("heartbeat"), 
 export const PeerRpcResult = Schema.Struct({ type: Schema.Literal("rpc_result"), requestId: StrictString, ok: Schema.Boolean, result: Schema.optional(Schema.Unknown), error: Schema.optional(StrictString) });
 export const PeerMessage = Schema.Union(PeerHello, PeerHeartbeat, PeerRpcResult);
 
-export const HubWelcome = Schema.Struct({ type: Schema.Literal("welcome"), revision: StrictString, vaultRevision: Schema.optional(StrictString), machineId: StrictString });
-export const HubStoreUpdated = Schema.Struct({ type: Schema.Literal("store_updated"), revision: StrictString, vaultRevision: Schema.optional(StrictString) });
+export const HubWelcome = Schema.Struct({ type: Schema.Literal("welcome"), revision: StrictString, machineId: StrictString });
+export const HubStoreUpdated = Schema.Struct({ type: Schema.Literal("store_updated"), revision: StrictString });
 export const PeerRpcMethod = Schema.Literal("plan", "apply", "rollback", "doctor", "history", "apply-reviewed");
 export type PeerRpcMethod = Schema.Schema.Type<typeof PeerRpcMethod>;
 export const HubRpcRequest = Schema.Struct({ type: Schema.Literal("rpc_request"), requestId: StrictString, method: PeerRpcMethod, input: Schema.optional(Schema.Unknown) });

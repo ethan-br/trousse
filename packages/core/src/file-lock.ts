@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants, promises as fs } from "node:fs";
 import path from "node:path";
-import { StorageError } from "@trousse/core";
+import { StorageError } from "./errors";
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const MAX_RECLAIM_DEPTH = 4;

@@ -5,7 +5,6 @@ import {
   ID_PATTERN, atomicWriteFile, canonicalJsonString, computeStoreRevision, containRoot, decodeScopeManifest,
   detectSyncConflicts, isPortableRelativePath, normalizeMachineDisplayName,
 } from "@trousse/core";
-import { decodeVaultEnvelope } from "../backend";
 import { HubDatabase } from "./db";
 import { decodePeerMessage, type PeerRpcMethod } from "./protocol";
 import type { ServerWebSocket } from "bun";
@@ -41,7 +40,6 @@ export interface HubFallbackContext {
   readonly ownerAuthorized: (request: Request, modifying?: boolean) => boolean;
   readonly invokePeerRpc: (machineId: string, method: PeerRpcMethod, input?: unknown) => Promise<unknown>;
   readonly broadcastStoreUpdated: () => Promise<void>;
-  readonly broadcastVaultUpdated: () => Promise<void>;
   readonly subscribeEvents: (listener: (event: unknown) => void) => () => void;
   readonly listPeers: () => ReturnType<HubDatabase["listPeers"]>;
   readonly runWriteLock: <A>(fn: () => Promise<A>) => Promise<A>;
@@ -53,7 +51,6 @@ export interface HubServer {
   readonly db: HubDatabase;
   readonly invokePeerRpc: HubFallbackContext["invokePeerRpc"];
   readonly broadcastStoreUpdated: HubFallbackContext["broadcastStoreUpdated"];
-  readonly broadcastVaultUpdated: HubFallbackContext["broadcastVaultUpdated"];
   readonly subscribeEvents: HubFallbackContext["subscribeEvents"];
   readonly listPeers: HubFallbackContext["listPeers"];
   close(): void;
@@ -124,14 +121,9 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
     }
     return hash.digest("hex");
   };
-  const getVaultRevision = async (): Promise<string> => {
-    const target = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(target);
-    let bytes: Buffer; try { bytes = await fs.readFile(target); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return "empty"; throw error; }
-    return createHash("sha256").update(bytes).digest("hex");
-  };
   const broadcast = async () => {
     const revision = await getRevision();
-    const event = { type: "store_updated", revision, vaultRevision: await getVaultRevision() };
+    const event = { type: "store_updated", revision };
     const payload = JSON.stringify(event);
     publishEvent(event);
     for (const [machineId, peer] of peers) {
@@ -202,7 +194,6 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
     ownerAuthorized: (request, modifying = false) => ownerAuthorized(request, server, modifying),
     invokePeerRpc,
     broadcastStoreUpdated: broadcast,
-    broadcastVaultUpdated: async () => publishEvent({ type: "vault_updated", revision: await getRevision(), vaultRevision: await getVaultRevision() }),
     subscribeEvents: (listener) => { eventListeners.add(listener); return () => eventListeners.delete(listener); },
     listPeers: () => db.listPeers(),
     runWriteLock: <A>(fn: () => Promise<A>) => writes.run(fn),
@@ -279,6 +270,7 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         if (conflicts.length) return json({ error: "sync conflicts", files: conflicts }, 409);
         const files: Record<string, { bytes: string; mode: number }> = Object.create(null) as Record<string, { bytes: string; mode: number }>;
         let nonportable: string | null = null;
+        let invalidManifest: string | null = null;
         for (const prefix of ["shared", `machines/${machineId}`]) {
           const root = path.join(guard.root, ...prefix.split("/"));
           await guard.assertContained(root);
@@ -292,9 +284,14 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
               if (entry.isDirectory()) { await walk(child, childRel); if (nonportable !== null) return; }
               else if (entry.isFile()) {
                 if (!isPortableRelativePath(childRel)) { nonportable = `${prefix}/${childRel}`; return; }
+                const bytes = await fs.readFile(child);
+                if (childRel.toLowerCase() === "config.json") {
+                  try { decodeScopeManifest(JSON.parse(bytes.toString("utf8")) as unknown); }
+                  catch { invalidManifest = `${prefix}/${childRel}`; return; }
+                }
                 const info = await fs.stat(child);
                 Object.defineProperty(files, `${prefix}/${childRel}`, {
-                  value: { bytes: (await fs.readFile(child)).toString("base64"), mode: info.mode & 0o777 },
+                  value: { bytes: bytes.toString("base64"), mode: info.mode & 0o777 },
                   enumerable: true, writable: true, configurable: true,
                 });
               }
@@ -302,14 +299,9 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
           };
           await walk(root, "");
           if (nonportable !== null) return json({ error: "nonportable store path", path: nonportable }, 409);
+          if (invalidManifest !== null) return json({ error: "invalid scope manifest", path: invalidManifest }, 409);
         }
-        const vaultPath = path.join(guard.root, "vault", "vault.enc.json");
-        await guard.assertContained(vaultPath);
-        let vaultBytes: Buffer | undefined;
-        try { vaultBytes = await fs.readFile(vaultPath); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-        const vault = vaultBytes?.toString("utf8");
-        const vaultRevision = vaultBytes === undefined ? "empty" : createHash("sha256").update(vaultBytes).digest("hex");
-        return json({ revision: snapshotRevision(files, machineId), vaultRevision, files, ...(vault === undefined ? {} : { vault }) });
+        return json({ revision: snapshotRevision(files, machineId), files });
         });
       }
 
@@ -332,55 +324,8 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         await atomicWriteFile(target, canonicalJsonString(manifest));
         const nextRevision = await computeStoreRevision(guard.root, bodyMachine || undefined);
         db.recordRevision(nextRevision, bodyMachine, `manifest update ${scopeId}`); await broadcast();
-        return json({ revision: nextRevision, vaultRevision: await getVaultRevision() });
+        return json({ revision: nextRevision });
         });
-      }
-
-      if (url.pathname === "/api/sync/vault" && request.method === "GET") {
-        const machineId = url.searchParams.get("machine") ?? "";
-        if (!authenticatedPeer(request, machineId)) return json({ error: "unauthorized" }, 401);
-        const vaultPath = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(vaultPath);
-        return writes.run(async () => {
-          let bytes: Buffer | null = null;
-          try { bytes = await fs.readFile(vaultPath); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-          return json({ envelope: bytes?.toString("utf8") ?? null, vaultRevision: bytes === null ? "empty" : createHash("sha256").update(bytes).digest("hex") });
-        });
-      }
-      if (url.pathname === "/api/sync/vault" && request.method === "PUT") {
-        const machineId = url.searchParams.get("machine") ?? "";
-        if (!authenticatedPeer(request, machineId)) return json({ error: "unauthorized" }, 401);
-        let body: { envelope?: unknown; expectedRevision?: unknown; oauthLease?: { mcpId?: unknown; leaseToken?: unknown } };
-        try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
-        if (typeof body.envelope !== "string") return json({ error: "invalid envelope" }, 400);
-        try { decodeVaultEnvelope(JSON.parse(body.envelope)); } catch { return json({ error: "invalid envelope" }, 400); }
-        return writes.run(async () => {
-          const conflicts = await detectSyncConflicts(guard.root);
-          if (conflicts.length) return json({ error: "sync conflicts", files: conflicts }, 409);
-          if (body.oauthLease !== undefined) {
-            const { mcpId, leaseToken } = body.oauthLease;
-            if (typeof mcpId !== "string" || typeof leaseToken !== "string" || !db.isOAuthLeaseActive(mcpId, machineId, leaseToken)) return json({ error: "OAuth lease lost" }, 409);
-          }
-          const revision = await getVaultRevision();
-          if (typeof body.expectedRevision === "string" && body.expectedRevision !== revision) return json({ error: "revision conflict", vaultRevision: revision }, 409);
-          const target = path.join(guard.root, "vault", "vault.enc.json"); await guard.assertContained(target);
-          await atomicWriteFile(target, `${body.envelope}\n`, 0o600);
-          const nextRevision = await getVaultRevision(); db.recordRevision(await computeStoreRevision(guard.root, machineId), machineId, "vault update"); await broadcast();
-          return json({ vaultRevision: nextRevision });
-        });
-      }
-
-      const leaseMatch = /^\/api\/sync\/oauth-lease\/([^/]+)\/(acquire|renew|release)$/.exec(url.pathname);
-      if (leaseMatch && request.method === "POST") {
-        const machineId = url.searchParams.get("machine") ?? "";
-        if (!authenticatedPeer(request, machineId)) return json({ error: "unauthorized" }, 401);
-        const mcpId = decodeURIComponent(leaseMatch[1]!);
-        if (leaseMatch[2] === "acquire") return writes.run(async () => { const lease = db.acquireOAuthLease(mcpId, machineId); return lease ? json(lease) : json({ error: "lease held" }, 409); });
-        let body: { leaseToken?: unknown }; try { body = await request.json() as typeof body; } catch { return json({ error: "invalid request" }, 400); }
-        if (typeof body.leaseToken !== "string") return json({ error: "invalid request" }, 400);
-        const leaseToken = body.leaseToken;
-        return writes.run(async () => leaseMatch[2] === "renew"
-          ? db.renewOAuthLease(mcpId, machineId, leaseToken) ? json({ renewed: true }) : json({ error: "lease lost" }, 409)
-          : json({ released: db.releaseOAuthLease(mcpId, machineId, leaseToken) }));
       }
 
       if (url.pathname.startsWith("/api/hub/") && !ownerAuthorized(request, serverRef, request.method !== "GET")) {
@@ -465,8 +410,8 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
         const previous = peers.get(socket.data.machineId);
         if (previous && previous !== socket) { peers.delete(socket.data.machineId); previous.close(4001, "superseded"); rejectSocketRpcs(previous, "peer connection superseded"); }
         peers.set(socket.data.machineId, socket); db.setPeerState(socket.data.machineId, { online: true }); publishEvent({ type: "peer_updated", machineId: socket.data.machineId, online: true });
-        void Promise.all([getRevision(), getVaultRevision()]).then(([revision, vaultRevision]) => {
-          if (peers.get(socket.data.machineId) === socket) socket.send(JSON.stringify({ type: "welcome", revision, vaultRevision, machineId: socket.data.machineId }));
+        void getRevision().then((revision) => {
+          if (peers.get(socket.data.machineId) === socket) socket.send(JSON.stringify({ type: "welcome", revision, machineId: socket.data.machineId }));
         });
       },
       message(socket, message) {
@@ -497,5 +442,5 @@ export const startHubServer = async (options: HubServerOptions): Promise<HubServ
       },
     },
   });
-  return { server, db, invokePeerRpc, broadcastStoreUpdated: broadcast, broadcastVaultUpdated: async () => publishEvent({ type: "vault_updated", revision: await getRevision(), vaultRevision: await getVaultRevision() }), subscribeEvents: (listener) => { eventListeners.add(listener); return () => eventListeners.delete(listener); }, listPeers: () => db.listPeers(), close: () => { eventListeners.clear(); for (const pending of rpc.values()) { clearTimeout(pending.timer); pending.reject(new Error("server closed")); } rpc.clear(); server.stop(true); db.close(); } };
+  return { server, db, invokePeerRpc, broadcastStoreUpdated: broadcast, subscribeEvents: (listener) => { eventListeners.add(listener); return () => eventListeners.delete(listener); }, listPeers: () => db.listPeers(), close: () => { eventListeners.clear(); for (const pending of rpc.values()) { clearTimeout(pending.timer); pending.reject(new Error("server closed")); } rpc.clear(); server.stop(true); db.close(); } };
 };

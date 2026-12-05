@@ -3,15 +3,13 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { Effect } from "effect";
 import cliPackage from "../package.json" with { type: "json" };
 import {
   adoptItems, applyPlan, atomicWriteFile, canonicalJsonString, discoverTargets, exportBundle,
-  importBundle, planMachine, remapTarget, rollbackApplication, runDoctor, runVerify,
-  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, ADAPTER_IDS, containRoot, withStateLock, DEFAULT_PROXY_PORT, readProxyEndpoint, newTargetMappings, type AdapterId, type EngineContext,
+  importBundle, planMachine, remapTarget, rollbackApplication, runDoctor,
+  resolveScope, decodeMachineLocalConfig, decodeScopeManifest, decodeStoreMeta, ID_PATTERN, containRoot, withStateLock, DEFAULT_PROXY_PORT, readProxyEndpoint, newTargetMappings, type EngineContext,
 } from "@trousse/core";
 import { TrousseDaemon, createUiHandler, generateServiceManifest, recoverPendingUiTransactions, startLocalUiServer } from "@trousse/daemon";
-import { authorizeOAuth, ensureVaultKey, execStdioMcp, makeLiveKeychain, makeVaultService, oauthTokenId } from "@trousse/proxy";
 import { HubDatabase, configureFolderSync, configureHubSync, dedicatedHubCachePath, defaultFolderStorePath, getSyncOverview, readMachineSyncConfig, startHubServer, validateFolderStorePath, type HubFallbackContext } from "@trousse/sync";
 
 interface Args { readonly command: string; readonly positional: readonly string[]; readonly options: Readonly<Record<string, string | boolean>>; }
@@ -21,8 +19,8 @@ class CliArgumentError extends Error { readonly exitCode = 2; }
 const parseArgs = (argv: readonly string[]): Args => {
   const options: Record<string, string | boolean> = Object.create(null) as Record<string, string | boolean>;
   const positional: string[] = [];
-  const booleanFlags = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "trousse-managed"]);
-  const known = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "trousse-managed", "store", "config-dir", "state-dir", "machine", "config", "skills", "digest", "port", "host", "db", "passphrase-env", "public-origin", "public-url", "token", "token-env", "label", "hub-url", "adapter"]);
+  const booleanFlags = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run"]);
+  const known = new Set(["json", "force", "help", "version", "overwrite", "include-machines", "shared", "adopt", "open", "trust-localhost", "trust-proxy", "allow-insecure-remote", "token-stdin", "dry-run", "store", "config-dir", "state-dir", "machine", "config", "skills", "digest", "port", "host", "db", "passphrase-env", "public-origin", "public-url", "token", "token-env", "label", "hub-url"]);
   for (let i = 0; i < argv.length; i += 1) {
     const value = argv[i]!;
     if (value === "-h") { options.help = true; continue; }
@@ -191,23 +189,16 @@ const browserOpen = async (url: string): Promise<void> => {
   const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
   await new Promise<void>((resolve, reject) => { const child = spawn(command, args, { stdio: "ignore", detached: true }); child.once("error", reject); child.once("spawn", () => { child.unref(); resolve(); }); });
 };
-const vaultAccess = async (storeRoot: string, stateDir: string) => {
-  const keychain = makeLiveKeychain({ configDir: path.join(stateDir, "keychain") }); const key = await ensureVaultKey(keychain);
-  const file = path.join(storeRoot, "vault", "vault.enc.json"); return { keychain, key, api: makeVaultService(file, key) };
-};
 const runServiceCommand = async (command: readonly string[]): Promise<void> => {
   await new Promise<void>((resolve, reject) => { const child = spawn(command[0]!, command.slice(1), { stdio: "inherit" }); child.once("error", reject); child.once("close", code => code === 0 ? resolve() : reject(new Error(`service command exited ${code ?? 1}`))); });
 };
-const helpText = `Trousse — manage skills and MCPs across harnesses
+const helpText = `Trousse — manage and sync skills across harnesses
 
 Commands:
-  init | discover | adopt | remap | effective | plan | apply | status | rollback | doctor | verify | version
+  init | discover | adopt | remap | effective | plan | apply | status | rollback | doctor | version
   export FILE | import FILE
   ui [--port N] [--host 127.0.0.1] [--open]  Start the local Web UI
   daemon start|stop|status|install|uninstall [--port N]
-  auth MCP [--adapter ID]               Authenticate an OAuth MCP
-  exec MCP [--adapter ID]               Run a configured stdio MCP
-  vault status|key|set NAME|delete NAME|list
   sync status|folder [--store PATH]       Inspect sync or switch back to Folder mode
   serve [--port N] [--host H] [--db PATH] [--passphrase-env ENV] [--trust-localhost]
         [--public-origin URL] [--public-url URL] [--trust-proxy]
@@ -220,8 +211,7 @@ Global options: --store PATH --config-dir PATH --state-dir PATH --machine ID --j
 const runIntegrated = async (args: Args): Promise<boolean> => {
   const initial = defaults(args); let storeRoot = initial.storeRoot; const { stateDir } = initial; let { machineId } = initial; let savedMachine: ReturnType<typeof decodeMachineLocalConfig> | undefined;
   const daemonAction = args.positional[0] ?? "status";
-  if (["vault", "auth", "exec"].includes(args.command) ||
-      (args.command === "daemon" && ["start", "install"].includes(daemonAction))) {
+  if (args.command === "daemon" && ["start", "install"].includes(daemonAction)) {
     savedMachine = await readMachineSyncConfig(stateDir);
     if (typeof args.options.machine !== "string" && savedMachine) machineId = savedMachine.machine;
     if (typeof args.options.store !== "string" && savedMachine) storeRoot = path.resolve(savedMachine.sync.mode === "hub" ? savedMachine.sync.cachePath : savedMachine.sync.storePath);
@@ -290,53 +280,13 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
     if (action === "install") { if (args.options["dry-run"] === true) { print(args, { command, manifest: manifest.contents }); return true; } await fs.mkdir(path.dirname(manifest.path), { recursive: true }); await atomicWriteFile(manifest.path, manifest.contents, 0o600); for (const cmd of manifest.installCommands) await runServiceCommand(cmd); print(args, { installed: manifest.path }); return true; }
     if (action === "uninstall") { for (const cmd of manifest.uninstallCommands) await runServiceCommand(cmd).catch(() => undefined); await fs.rm(manifest.path, { force: true }); print(args, { uninstalled: true }); return true; }
     if (action !== "start") throw new CliArgumentError("daemon expects start, stop, status, install, or uninstall");
-    const daemonRoot = sync?.mode === "hub" && hubCachePath ? hubCachePath : storeRoot;
-    const vault = await vaultAccess(daemonRoot, stateDir);
-    const loadScope = () => resolveScope(daemonRoot, machineId);
     const daemonSyncConfig = sync?.mode === "hub" && hubCachePath && credentials
       ? { ...sync, hubUrl: credentials.hubUrl, cachePath: hubCachePath }
       : { mode: "folder" as const, storePath: storeRoot };
     // Older Hub joins required an explicit opt-in for remote HTTP but did not save it. A credential file alone does not.
     const allowInsecureRemote = sync?.mode === "hub" ? sync.allowInsecureRemote ?? sync.folderPath === undefined : false;
-    const daemon = new TrousseDaemon({ stateDir, machineId, mcps: async () => { const scope = await loadScope(); return Object.fromEntries(Object.entries(scope.mcps).filter(([, item]) => item.enabled).map(([id, item]) => [id, item.config])); }, resolveMcp: async (id, adapterId) => { const item = (await loadScope()).mcps[id]; if (!item?.enabled) return undefined; if (adapterId && (ADAPTER_IDS as readonly string[]).includes(adapterId)) { const spec = item.specs[adapterId as AdapterId]; if (spec) return spec; } return item.config; }, vault: vault.api, proxyPort: daemonPort, syncConfig: daemonSyncConfig, hub: credentials && hubCachePath ? { ...credentials, cachePath: hubCachePath, allowInsecureRemote } : undefined });
+    const daemon = new TrousseDaemon({ stateDir, machineId, proxyPort: daemonPort, syncConfig: daemonSyncConfig, hub: credentials && hubCachePath ? { ...credentials, cachePath: hubCachePath, allowInsecureRemote } : undefined });
     const handle = await daemon.start(); print(args, { running: true, port: handle.port, statePath: handle.statePath }); await new Promise<void>(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); }); await daemon.stop(); return true;
-  }
-  if (args.command === "vault") {
-    const [action = "status", name] = args.positional; const vaultFile = path.join(storeRoot, "vault", "vault.enc.json");
-    if (action === "status") { try { const key = await makeLiveKeychain({ configDir: path.join(stateDir, "keychain") }).getVaultKey(); if (!key) { print(args, { unlocked: false, secrets: [], oauth: [] }); return true; } const api = makeVaultService(vaultFile, key); print(args, { unlocked: true, secrets: await Effect.runPromise(api.listSecretNames()), oauth: await Effect.runPromise(api.listOAuthMcps()) }); } catch { print(args, { unlocked: false, secrets: [], oauth: [] }); } return true; }
-    if (action === "key") { const { key } = await vaultAccess(storeRoot, stateDir); print(args, key); return true; }
-    if (action === "list") { const { api } = await vaultAccess(storeRoot, stateDir); print(args, await Effect.runPromise(api.listSecretNames())); return true; }
-    if (action === "set") { if (!name || !/^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(name)) throw new CliArgumentError("vault set requires a valid secret name"); const secret = await Bun.stdin.text(); const { api } = await vaultAccess(storeRoot, stateDir); await Effect.runPromise(api.setSecret(name, secret.replace(/\r?\n$/, ""))); print(args, { name, stored: true }); return true; }
-    if (action === "delete") { if (!name || !/^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(name)) throw new CliArgumentError("vault delete requires a valid secret name"); const { api } = await vaultAccess(storeRoot, stateDir); await Effect.runPromise(api.deleteSecret(name)); print(args, { name, deleted: true }); return true; }
-    throw new CliArgumentError("vault expects status, key, set NAME, delete NAME, or list");
-  }
-  if (args.command === "exec" || args.command === "auth") {
-    const id = args.positional[0]; if (!id || !ID_PATTERN.test(id)) throw new CliArgumentError(`${args.command} requires a valid MCP id`);
-    const scope = await resolveScope(storeRoot, machineId); const item = scope.mcps[id]; if (!item) throw new Error(`MCP not found: ${id}`);
-    const adapterId = typeof args.options.adapter === "string" ? args.options.adapter : undefined;
-    if (adapterId && !(ADAPTER_IDS as readonly string[]).includes(adapterId)) throw new CliArgumentError("--adapter must be a known adapter id");
-    const spec = adapterId ? item.specs[adapterId as AdapterId] ?? item.config : item.config;
-    if (args.command === "exec") {
-      const names = spec.env_refs ?? [];
-      const secrets: Record<string, string> = {};
-      if (names.length) {
-        try {
-          const { api } = await vaultAccess(storeRoot, stateDir);
-          for (const name of names) {
-            const value = await Effect.runPromise(api.getSecret(name));
-            if (value !== undefined) secrets[name] = value;
-          }
-        } catch { /* A missing or locked vault leaves the shell environment as the fallback. */ }
-      }
-      const code = await execStdioMcp(spec, { secrets });
-      if (typeof code === "number") process.exitCode = code;
-      return true;
-    }
-    if (!spec.url || !spec.oauth) throw new Error("MCP does not use Trousse-managed OAuth");
-    const { api } = await vaultAccess(storeRoot, stateDir);
-    const result = await authorizeOAuth(oauthTokenId(id, adapterId, spec, item.config), spec.oauth.resource ?? spec.url, api, { openAuthorizationUrl: browserOpen });
-    print(args, "status" in result ? result : { connected: true });
-    return true;
   }
   if (args.command === "join") {
     const hubUrl = args.positional[0]; let inviteToken = "";
@@ -388,7 +338,6 @@ const runIntegrated = async (args: Args): Promise<boolean> => {
       ownerAuthorized: (request, modifying) => hubContext?.ownerAuthorized(request, modifying) ?? false,
       invokePeerRpc: (id, method, input) => hubContext ? hubContext.invokePeerRpc(id, method, input) : Promise.reject(new Error("Hub is not ready")),
       broadcastStoreUpdated: () => hubContext?.broadcastStoreUpdated() ?? Promise.resolve(),
-      broadcastVaultUpdated: () => hubContext?.broadcastVaultUpdated() ?? Promise.resolve(),
       subscribeEvents: listener => hubContext?.subscribeEvents(listener) ?? (() => {}),
       listPeers: () => hubContext?.listPeers() ?? [],
       runWriteLock: fn => hubContext ? hubContext.runWriteLock(fn) : fn(),
@@ -440,11 +389,6 @@ const run = async (args: Args): Promise<void> => {
       await rollbackApplication(ctx, applicationId); print(args, { applicationId, rolledBack: true }); return;
     }
     case "doctor": print(args, await runDoctor(ctx)); return;
-    case "verify": {
-      const results = await runVerify(ctx); print(args, results);
-      if (results.some((result) => result.status === "failed")) process.exitCode = 1;
-      return;
-    }
     case "export": {
       const output = args.positional[0]; if (!output) throw new Error("usage: export OUTPUT.trousse");
       print(args, await exportBundle(ctx.storeRoot, output, { includeMachines: args.options["include-machines"] !== false })); return;
@@ -460,20 +404,16 @@ const run = async (args: Args): Promise<void> => {
 try {
   const args = parseArgs(process.argv.slice(2));
   const count = args.positional.length;
-  const minMax: Record<string, [number, number]> = { help: [0, 0], version: [0, 0], init: [0, 0], discover: [0, 0], adopt: [0, Number.MAX_SAFE_INTEGER], remap: [1, 1], effective: [0, 0], plan: [0, 0], apply: [0, 0], status: [0, 0], rollback: [1, 1], doctor: [0, 0], verify: [0, 0], export: [1, 1], import: [1, 1], ui: [0, 0], daemon: [0, 1], auth: [1, 1], exec: [1, 1], vault: [0, 2], serve: [0, 0], join: [1, 1], sync: [1, 1], hub: [1, 2] };
+  const minMax: Record<string, [number, number]> = { help: [0, 0], version: [0, 0], init: [0, 0], discover: [0, 0], adopt: [0, Number.MAX_SAFE_INTEGER], remap: [1, 1], effective: [0, 0], plan: [0, 0], apply: [0, 0], status: [0, 0], rollback: [1, 1], doctor: [0, 0], export: [1, 1], import: [1, 1], ui: [0, 0], daemon: [0, 1], serve: [0, 0], join: [1, 1], sync: [1, 1], hub: [1, 2] };
   const range = minMax[args.command];
   if (!range) throw new CliArgumentError(`unknown command: ${args.command}`);
   const allowedOptions: Record<string, readonly string[]> = {
     help: ["json", "help", "version"], version: ["json", "help", "version"], init: ["store", "config-dir", "state-dir", "machine", "json", "help"], discover: ["config-dir", "json", "help"],
     adopt: ["store", "config-dir", "state-dir", "machine", "shared", "json", "help"], remap: ["state-dir", "machine", "config", "skills", "json", "help"],
     effective: ["store", "machine", "json", "help"], plan: ["store", "state-dir", "machine", "json", "help"], apply: ["store", "state-dir", "machine", "digest", "force", "json", "help"],
-    status: ["store", "state-dir", "machine", "json", "help"], rollback: ["state-dir", "machine", "json", "help"], doctor: ["store", "state-dir", "machine", "json", "help"], verify: ["state-dir", "machine", "json", "help"],
-    export: ["store", "include-machines", "json", "help"], import: ["store", "overwrite", "json", "help"],
+    status: ["store", "state-dir", "machine", "json", "help"], rollback: ["state-dir", "machine", "json", "help"], doctor: ["store", "state-dir", "machine", "json", "help"],     export: ["store", "include-machines", "json", "help"], import: ["store", "overwrite", "json", "help"],
     ui: ["store", "state-dir", "machine", "port", "host", "open", "json", "help"],
     daemon: ["store", "state-dir", "machine", "port", "dry-run", "json", "help"],
-    auth: ["store", "state-dir", "machine", "config-dir", "adapter", "json", "help"],
-    exec: ["store", "state-dir", "machine", "config-dir", "adapter", "trousse-managed", "json", "help"],
-    vault: ["store", "state-dir", "config-dir", "json", "help"],
     serve: ["store", "state-dir", "machine", "port", "host", "db", "passphrase-env", "trust-localhost", "public-origin", "public-url", "trust-proxy", "json", "help"],
     join: ["store", "state-dir", "machine", "token-env", "token-stdin", "allow-insecure-remote", "label", "json", "help"],
     sync: ["store", "state-dir", "machine", "json", "help"],
@@ -489,7 +429,7 @@ try {
   else await run(args);
 } catch (error) {
   const tagged = error as { _tag?: string; message?: string; conflicts?: readonly string[] };
-  const code = (error as { exitCode?: number }).exitCode ?? (tagged._tag === "ValidationError" || tagged._tag === "ConflictError" || tagged._tag === "SyncConflictError" || tagged._tag === "AuthRequiredError" || tagged._tag === "AdapterParseError" || tagged._tag === "LockError" ? 2 : 1);
+  const code = (error as { exitCode?: number }).exitCode ?? (tagged._tag === "ValidationError" || tagged._tag === "ConflictError" || tagged._tag === "SyncConflictError" || tagged._tag === "AdapterParseError" || tagged._tag === "LockError" ? 2 : 1);
   const payload = { error: tagged._tag ?? "Error", message: tagged.message ?? String(error), conflicts: tagged.conflicts };
   const jsonRequested = process.argv.slice(2).some((arg) => arg === "--json" || arg === "--json=true");
   if (jsonRequested) process.stderr.write(`${canonicalJsonString(payload)}`);
